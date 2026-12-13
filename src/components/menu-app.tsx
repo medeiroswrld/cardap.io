@@ -562,8 +562,8 @@ export function MenuApp() {
         onOpenChange={setCheckoutOpen}
         title="Falta pouco para matar a fome"
         description={
-          online && !hasTable
-            ? "Confira seus dados. O pagamento é feito na entrega ou retirada."
+          online
+            ? "Confira seus dados e escolha se é na mesa, retirada ou entrega."
             : "Confira seus dados. O pagamento é feito no local."
         }
       >
@@ -975,9 +975,11 @@ function ProductDetail({
 function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
   const router = useRouter();
   const { state, checkout, mode, slug, online, restaurantId } = useDemo();
-  // The flow is fixed when the checkout opens; a catalog refresh must not
-  // silently turn an online order into a table order (or vice versa).
-  const [useOnline] = useState(() => !!online && !hasTable);
+  // The customer picks Mesa, Retirada or Entrega; a catalog refresh never
+  // switches the choice by itself. A QR code link (?mesa=) starts on Mesa.
+  const canTable = state.settings.tables > 0;
+  const [onTable, setOnTable] = useState(() => !online || (hasTable && canTable));
+  const useOnline = !onTable && !!online;
   const [draft, setDraft] = useState(() =>
     online ? initialDraft(online) : null,
   );
@@ -985,10 +987,11 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
     const reconciled = reconcileDraft(draft, online);
     if (reconciled !== draft) setDraft(reconciled);
   }
-  const onlineGone = useOnline && !online;
+  const onlineGone = !onTable && !online;
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
-  const [chosenTable, setChosenTable] = useState(table);
+  // Without a QR code the customer picks the table on purpose (no silent "Mesa 01").
+  const [chosenTable, setChosenTable] = useState(() => (hasTable || !online ? table : 0));
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1003,6 +1006,23 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
     subtotal: total,
     fee,
   });
+  const tableSelect = (
+    <label className="form-label">
+      Mesa
+      <select
+        required
+        value={chosenTable || ""}
+        onChange={(e) => setChosenTable(Number(e.target.value))}
+      >
+        {!chosenTable && <option value="">Escolha sua mesa</option>}
+        {Array.from({ length: state.settings.tables }, (_, i) => (
+          <option key={i} value={i + 1}>
+            Mesa {String(i + 1).padStart(2, "0")}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
   const discount = coupon.effective
     ? { code: coupon.effective.code, cents: coupon.discount }
     : null;
@@ -1108,21 +1128,7 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
             onChange={(e) => setPhone(e.target.value)}
           />
         </label>
-        {!useOnline && (
-          <label className="form-label">
-            Mesa
-            <select
-              value={chosenTable}
-              onChange={(e) => setChosenTable(Number(e.target.value))}
-            >
-              {Array.from({ length: state.settings.tables }, (_, i) => (
-                <option key={i} value={i + 1}>
-                  Mesa {String(i + 1).padStart(2, "0")}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+        {onTable && !online && tableSelect}
       </div>
       {onlineGone && (
         <p className="notice small" role="alert">
@@ -1130,9 +1136,15 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           agora.
         </p>
       )}
-      {useOnline && draft && online && (
-        <FulfillmentFields options={online} draft={draft} onChange={setDraft} />
+      {draft && online && (
+        <FulfillmentFields
+          options={online}
+          draft={draft}
+          onChange={setDraft}
+          table={canTable ? { chosen: onTable, onChoose: setOnTable } : undefined}
+        />
       )}
+      {onTable && online && tableSelect}
       <div className="checkout-summary">
         {state.bag.map((i, index) => (
           <div key={index}>
@@ -1156,7 +1168,7 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
             discount={discount}
           />
         ) : (
-          !useOnline && (
+          onTable && (
             <>
               {discount && (
                 <div>

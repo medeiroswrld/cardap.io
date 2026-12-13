@@ -12,47 +12,68 @@ export function FulfillmentFields({
   options,
   draft,
   onChange,
+  table,
 }: {
   options: OnlineOptions;
   draft: FulfillmentDraft;
   onChange: (draft: FulfillmentDraft) => void;
+  // When given, "Mesa" is offered next to pickup/delivery (order at the table, pay there).
+  table?: { chosen: boolean; onChoose: (chosen: boolean) => void };
 }) {
+  const atTable = !!table?.chosen;
   const set = (patch: Partial<FulfillmentDraft>) => onChange({ ...draft, ...patch });
-  const unavailable = unavailableModeMessage(draft, options);
+  const pick = (fulfillment: FulfillmentDraft["fulfillment"]) => {
+    table?.onChoose(false);
+    set({ fulfillment });
+  };
+  const unavailable = atTable ? "" : unavailableModeMessage(draft, options);
   const delivering = draft.fulfillment === "entrega" && options.delivery;
   return (
     <div className="form-stack fulfillment-fields">
       <fieldset className="choice-group fulfillment-choice segmented-choice">
         <legend>Como você quer receber?</legend>
         <div className="segmented-track">
+          {table && (
+            <label className={`checkbox-label${atTable ? " is-checked" : ""}`}>
+              <input
+                type="radio"
+                name="fulfillment"
+                checked={atTable}
+                onChange={() => table.onChoose(true)}
+              />
+              <span>Mesa</span>
+            </label>
+          )}
           {options.pickup && (
             <label
-              className={`checkbox-label${draft.fulfillment === "retirada" ? " is-checked" : ""}`}
+              className={`checkbox-label${!atTable && draft.fulfillment === "retirada" ? " is-checked" : ""}`}
             >
               <input
                 type="radio"
                 name="fulfillment"
-                checked={draft.fulfillment === "retirada"}
-                onChange={() => set({ fulfillment: "retirada" })}
+                checked={!atTable && draft.fulfillment === "retirada"}
+                onChange={() => pick("retirada")}
               />
               <span>Retirada</span>
             </label>
           )}
           {options.delivery && (
             <label
-              className={`checkbox-label${draft.fulfillment === "entrega" ? " is-checked" : ""}`}
+              className={`checkbox-label${!atTable && draft.fulfillment === "entrega" ? " is-checked" : ""}`}
             >
               <input
                 type="radio"
                 name="fulfillment"
-                checked={draft.fulfillment === "entrega"}
-                onChange={() => set({ fulfillment: "entrega" })}
+                checked={!atTable && draft.fulfillment === "entrega"}
+                onChange={() => pick("entrega")}
               />
               <span>Entrega</span>
             </label>
           )}
         </div>
       </fieldset>
+      {atTable ? null : (
+        <>
       {unavailable && (
         <p className="notice small" role="alert">
           {unavailable}
@@ -147,6 +168,8 @@ export function FulfillmentFields({
             onChange={(e) => set({ changeFor: e.target.value })}
           />
         </label>
+      )}
+        </>
       )}
     </div>
   );
