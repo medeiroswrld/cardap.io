@@ -980,6 +980,8 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
   const canTable = state.settings.tables > 0;
   const [onTable, setOnTable] = useState(() => !online || (hasTable && canTable));
   const useOnline = !onTable && !!online;
+  // At the table name and WhatsApp are optional, and the restaurant may hide them.
+  const showContact = !onTable || state.settings.tableAskContact !== false;
   const [draft, setDraft] = useState(() =>
     online ? initialDraft(online) : null,
   );
@@ -1076,10 +1078,10 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           if (!key.current) key.current = crypto.randomUUID();
           couponSent = !!coupon.effective;
           const order = await checkout({
-            name,
-            phone,
+            name: showContact ? name : "",
+            phone: showContact ? phone : "",
             table: chosenTable,
-            consent,
+            consent: showContact && consent,
             key: key.current,
             online: choice,
             coupon: coupon.effective
@@ -1102,11 +1104,12 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           dados fictícios para testar.
         </div>
       )}
+      {showContact && (
       <label className="form-label">
-        Como podemos chamar você?
+        {onTable ? "Seu nome (opcional)" : "Como podemos chamar você?"}
         <input
-          required
-          minLength={2}
+          required={!onTable}
+          minLength={onTable ? undefined : 2}
           maxLength={80}
           autoComplete="given-name"
           placeholder="Seu nome"
@@ -1114,11 +1117,13 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           onChange={(e) => setName(e.target.value)}
         />
       </label>
+      )}
       <div className="form-columns">
+        {showContact && (
         <label className="form-label">
-          WhatsApp com DDD
+          {onTable ? "WhatsApp com DDD (opcional)" : "WhatsApp com DDD"}
           <input
-            required
+            required={!onTable}
             type="tel"
             inputMode="tel"
             autoComplete="tel-national"
@@ -1128,6 +1133,7 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
             onChange={(e) => setPhone(e.target.value)}
           />
         </label>
+        )}
         {onTable && !online && tableSelect}
       </div>
       {onlineGone && (
@@ -1189,6 +1195,8 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
       {useOnline && draft && online && (
         <MinimumNotice options={online} draft={draft} subtotal={total} />
       )}
+      {/* Offers need a WhatsApp: at the table the box shows once one is typed. */}
+      {(!onTable || (showContact && phone.trim() !== "")) && (
       <label className="checkbox-label">
         <input
           type="checkbox"
@@ -1201,9 +1209,10 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           <small>Opcional. Isso não interfere no seu pedido.</small>
         </span>
       </label>
+      )}
       <p className="privacy-note">
-        Seu nome e WhatsApp serão usados para atender este pedido. O número
-        informado não é verificado.{" "}
+        {showContact &&
+          "Seu nome e WhatsApp serão usados para atender este pedido. O número informado não é verificado. "}
         {useOnline &&
           draft?.fulfillment === "entrega" &&
           "O endereço é usado apenas para entregar este pedido. "}

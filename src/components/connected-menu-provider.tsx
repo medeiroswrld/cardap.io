@@ -173,11 +173,14 @@ export function ConnectedMenuProvider({
       removed_ingredients: [...(i.removedIngredients || [])].sort(),
       option_ids: (i.addOns || []).map((o) => o.id).sort(),
     }));
-    if (data.name.trim().length < 2) throw new Error("Informe seu nome.");
+    // At the table name and WhatsApp are optional; a typed WhatsApp must be valid.
+    const atTable = !data.online;
+    const phone = atTable && !data.phone.trim() ? "" : phoneForOrder(data.phone);
+    if (!atTable && data.name.trim().length < 2) throw new Error("Informe seu nome.");
     const customer = {
       name: data.name.trim(),
-      phone: phoneForOrder(data.phone),
-      marketing_consent: data.consent,
+      ...(phone ? { phone } : {}),
+      marketing_consent: data.consent && !!phone,
     };
     const campaign: Record<string, unknown> = {};
     if (data.coupon) {

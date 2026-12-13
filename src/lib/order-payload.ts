@@ -44,7 +44,14 @@ const change = z.number().int().min(1).max(10000000).nullable().optional();
 export const orderPayload = z
   .union([
   z
-    .object({ ...common, fulfillment: z.literal("mesa").default("mesa"), table_id: z.uuid() })
+    .object({
+      ...common,
+      // At the table the customer may leave name and WhatsApp blank.
+      name: z.string().trim().max(80).default(""),
+      phone: z.string().regex(/^(\d{10,11})?$/).default(""),
+      fulfillment: z.literal("mesa").default("mesa"),
+      table_id: z.uuid(),
+    })
     .strict(),
   z
     .object({
