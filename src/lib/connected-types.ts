@@ -29,6 +29,7 @@ export type RestaurantRow = {
   crm_lapsed_days: number;
   bag_suggestions: string[];
   menu_start_view?: "lista" | "reels";
+  table_ask_contact?: boolean;
   ifood_fee_percent?: number | string;
 };
 export type DeliveryZone = {
@@ -253,6 +254,7 @@ export function catalogState(catalog: Catalog): {
       closedMessage: openingMessage(catalog.restaurant),
       weeklyHours: weeklyHours(catalog.restaurant.opening_hours),
       startView: catalog.restaurant.menu_start_view ?? "lista",
+      tableAskContact: catalog.restaurant.table_ask_contact ?? true,
     },
   };
 }

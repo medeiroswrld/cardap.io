@@ -37,3 +37,18 @@ test("a number without DDD or too short gets a clear message", () => {
   for (const typed of ["99999-9999", "3333-4444", "123", ""])
     assert.throws(() => phoneForOrder(typed), { message: PHONE_MESSAGE }, typed);
 });
+
+test("table orders may leave name and WhatsApp blank; pickup still needs both", () => {
+  const item = { product_id: "00000000-0000-4000-8000-000000000001", quantity: 1, expected_price: 100, note: "" };
+  const table = { key: "00000000-0000-4000-8000-000000000002", table_id: "00000000-0000-4000-8000-000000000003", marketing_consent: false, items: [item] };
+  const blank = orderPayload.safeParse(table);
+  assert.ok(blank.success);
+  assert.equal(blank.data.name, "");
+  assert.equal(blank.data.phone, "");
+  assert.ok(orderPayload.safeParse({ ...table, name: "A", phone: "15999999999" }).success);
+  assert.ok(!orderPayload.safeParse({ ...table, phone: "123" }).success, "a typed WhatsApp must be valid");
+  const pickup = { ...table, table_id: undefined, fulfillment: "retirada", payment_method: "pix" };
+  delete pickup.table_id;
+  assert.ok(!orderPayload.safeParse(pickup).success);
+  assert.ok(orderPayload.safeParse({ ...pickup, name: "Ana", phone: "15999999999" }).success);
+});

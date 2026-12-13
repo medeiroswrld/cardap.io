@@ -84,6 +84,8 @@ export type Settings = {
   closedMessage?: string | null;
   weeklyHours?: string;
   startView?: "lista" | "reels";
+  // Table checkout shows the (optional) name and WhatsApp fields.
+  tableAskContact?: boolean;
   theme?: MenuTheme;
 };
 export type DemoState = {

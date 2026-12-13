@@ -92,6 +92,7 @@ const schema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("settings"),
     menu_start_view: z.enum(["lista", "reels"]).optional(),
+    table_ask_contact: z.boolean().optional(),
     ifood_fee_percent: z.number().min(0).max(60).optional(),
     name: z.string().trim().min(2).max(80),
     subtitle: z.string().max(100),
@@ -268,7 +269,7 @@ async function handlePOST(
       });
       if (error) throw error;
     } else if (body.action === "settings") {
-      const { action: _, tables, menu_start_view, ifood_fee_percent, ...values } = body;
+      const { action: _, tables, menu_start_view, ifood_fee_percent, table_ask_contact, ...values } = body;
       void _;
       const { error } = await supabase.rpc("save_restaurant_settings", {
         p_restaurant: id,
@@ -282,6 +283,13 @@ async function handlePOST(
           p_view: menu_start_view,
         });
         if (view.error) throw view.error;
+      }
+      if (table_ask_contact !== undefined) {
+        const ask = await supabase.rpc("set_table_ask_contact", {
+          p_restaurant: id,
+          p_ask: table_ask_contact,
+        });
+        if (ask.error) throw ask.error;
       }
       if (ifood_fee_percent !== undefined) {
         const fee = await supabase.rpc("set_ifood_fee", {

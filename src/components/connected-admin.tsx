@@ -1168,6 +1168,7 @@ function SettingsForm({
             tables: Number(form.get("tables")),
             accepting_orders: form.has("accepting_orders"),
             menu_start_view: form.get("menu_start_view") === "lista" ? "lista" : "reels",
+            table_ask_contact: form.has("table_ask_contact"),
             ifood_fee_percent: Number(String(form.get("ifood_fee_percent") || "27").replace(",", ".")),
             pickup_enabled: form.has("pickup_enabled"),
             delivery_enabled: form.has("delivery_enabled"),
@@ -1323,6 +1324,14 @@ function SettingsForm({
           defaultChecked={r.accepting_orders}
         />{" "}
         Habilitar pedidos nos horários acima
+      </label>
+      <label className="checkbox-label">
+        <input
+          name="table_ask_contact"
+          type="checkbox"
+          defaultChecked={r.table_ask_contact ?? true}
+        />{" "}
+        Pedir nome e WhatsApp nos pedidos na mesa (o cliente preenche só se quiser)
       </label>
       <label className="checkbox-label">
         <input

@@ -202,11 +202,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
       )
         throw new Error("Escolha uma mesa válida.");
       if (!s.bag.length) throw new Error("Sua sacola está vazia.");
-      if (
-        data.name.trim().length < 2 ||
-        !isValidPhone(normalizePhone(data.phone))
-      )
-        throw new Error("Informe seu nome e WhatsApp com DDD.");
+      // Demo orders are table orders: name and WhatsApp are optional.
+      if (data.phone.trim() && !isValidPhone(normalizePhone(data.phone)))
+        throw new Error("Confira o WhatsApp com DDD ou deixe o campo vazio.");
       const items = s.bag.map((b) => {
         const p = s.products.find((p) => p.id === b.productId);
         if (
@@ -245,7 +243,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
         ...s,
         bag: [],
         orders: [result, ...s.orders],
-        contacts: saveContact(s, data.name, data.phone, data.consent, "Pedido"),
+        contacts: data.phone.trim()
+          ? saveContact(s, data.name, data.phone, data.consent, "Pedido")
+          : s.contacts,
       };
     });
     if (!result) throw new Error("Não foi possível salvar. Tente novamente.");

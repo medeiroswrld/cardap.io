@@ -111,7 +111,7 @@ export function OrderBoard({
                         )}
                       </div>
                       <p>
-                        {order.customer_name} ·{" "}
+                        {order.customer_name || "Sem nome"} ·{" "}
                         {new Date(order.created_at).toLocaleTimeString(
                           "pt-BR",
                           { hour: "2-digit", minute: "2-digit" },
