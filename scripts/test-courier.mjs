@@ -1,0 +1,93 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { loader } from "./lib/ts-loader.mjs";
+
+const load = loader();
+const c = load("src/lib/courier.ts");
+const flow = load("src/lib/order-flow.ts");
+const norm = (s) => s.replace(/\u00a0/g, " ");
+
+const T0 = "2026-12-17T12:00:00.000Z";
+const at = (min) => new Date(new Date(T0).getTime() + min * 60000);
+const order = (over = {}) => ({
+  id: "o1", number: 104, status: "saiu_para_entrega", created_at: T0, estimate_minutes: 40,
+  out_at: at(20).toISOString(), delivery_issue: null, zone_name: "Centro", ...over,
+});
+
+test("expectedBy uses created_at + estimate", () => {
+  assert.equal(c.expectedBy({ created_at: T0, estimate_minutes: 40 }).toISOString(), at(40).toISOString());
+  assert.equal(c.expectedBy({ created_at: T0, estimate_minutes: null }), null);
+});
+
+test("late only when out and past expected", () => {
+  assert.equal(c.isLate(order(), at(41)), true);
+  assert.equal(c.isLate(order(), at(40)), false);
+  assert.equal(c.isLate(order({ status: "pronto" }), at(90)), false);
+  assert.equal(c.isLate(order({ estimate_minutes: null }), at(90)), false);
+});
+
+test("no signal after 3 min only em_rota", () => {
+  const seen = at(0).toISOString();
+  assert.equal(c.isNoSignal(seen, "em_rota", at(3.5)), true);
+  assert.equal(c.isNoSignal(seen, "em_rota", at(2)), false);
+  assert.equal(c.isNoSignal(seen, "atribuida", at(30)), false);
+  assert.equal(c.isNoSignal(null, "em_rota", at(30)), true);
+});
+
+test("alertsFor lists late, no signal and problem", () => {
+  const courier = {
+    id: "c1", name: "Rui Silva", last_lat: 1, last_lng: 2, last_seen_at: at(0).toISOString(),
+    run: { id: "r1", status: "em_rota", started_at: at(20).toISOString(), orders: [order(), order({ id: "o2", number: 107, delivery_issue: "Cliente ausente", estimate_minutes: 200 })] },
+  };
+  assert.deepEqual(c.alertsFor(courier, at(45)), [
+    { kind: "atrasado", courierId: "c1", orderId: "o1" },
+    { kind: "problema", courierId: "c1", orderId: "o2" },
+    { kind: "sem_sinal", courierId: "c1" },
+  ]);
+  assert.deepEqual(c.alertsFor({ ...courier, run: null }, at(45)), []);
+});
+
+test("settlement text positive and negative", () => {
+  const base = { deliveries: 8, fees_cents: 4800, cash_received_cents: 23000, cash_to_return_cents: 18200, fee_per_delivery_cents: 600 };
+  assert.equal(norm(c.settlementText(base)), "8 entregas × R$ 6,00 = R$ 48,00 · dinheiro recebido R$ 230,00 · devolver R$ 182,00");
+  assert.equal(norm(c.settlementText({ ...base, deliveries: 1, fees_cents: 600, cash_received_cents: 0, cash_to_return_cents: -600 })),
+    "1 entrega × R$ 6,00 = R$ 6,00 · dinheiro recebido R$ 0,00 · pagar ao motoboy R$ 6,00");
+});
+
+test("whatsapp link encodes numbers and zones", () => {
+  const url = c.dispatchWhatsAppLink("(15) 99999-1234", "Rui Silva", [{ number: 104, zone_name: "Centro" }, { number: 107, zone_name: "Vila Nova" }, { number: 109, zone_name: null }]);
+  assert.ok(url.startsWith("https://wa.me/5515999991234?text="));
+  assert.equal(decodeURIComponent(url.split("text=")[1]), "Olá Rui, nova saída: #104 Centro, #107 Vila Nova, #109. Abra o app Fome Play Entregador.");
+});
+
+test("normalizePoints caps 50 and drops invalid", () => {
+  const ok = { lat: -23.5, lng: -47.4, accuracy_m: 12, recorded_at: "2026-12-17T12:00:00Z" };
+  assert.deepEqual(c.normalizePoints([ok, { lat: 91, lng: 0, recorded_at: ok.recorded_at }, { lat: 0, lng: 181, recorded_at: ok.recorded_at }]), [ok]);
+  assert.deepEqual(c.normalizePoints([{ lat: 1, lng: 2, recorded_at: ok.recorded_at }]), [{ lat: 1, lng: 2, accuracy_m: null, recorded_at: ok.recorded_at }]);
+  assert.deepEqual(c.normalizePoints([null, "x", 3, { lat: "1", lng: 2, recorded_at: ok.recorded_at }, { lat: 1, lng: NaN, recorded_at: ok.recorded_at }, { lat: 1, lng: 2, recorded_at: "nope" }, { lat: 1, lng: 2 }]), []);
+  assert.equal(c.normalizePoints(Array.from({ length: 80 }, () => ok)).length, 50);
+  assert.deepEqual(c.normalizePoints("x"), []);
+  assert.deepEqual(c.normalizePoints(undefined), []);
+});
+
+test("tracking hides courier after delivery", () => {
+  const courier = { name: "Rui Silva", last_lat: -23.5, last_lng: -47.4, last_seen_at: T0 };
+  const input = { status: "saiu_para_entrega", runStatus: "em_rota", plan: "profissional", courier };
+  assert.deepEqual(c.courierForCustomer(input), { first_name: "Rui", lat: -23.5, lng: -47.4, last_seen_at: T0 });
+  assert.equal(c.courierForCustomer({ ...input, plan: "agencia" }).first_name, "Rui");
+  assert.equal(c.courierForCustomer({ ...input, status: "entregue" }), null);
+  assert.equal(c.courierForCustomer({ ...input, status: "pronto" }), null);
+  assert.equal(c.courierForCustomer({ ...input, runStatus: "atribuida" }), null);
+  assert.equal(c.courierForCustomer({ ...input, runStatus: null }), null);
+  assert.equal(c.courierForCustomer({ ...input, plan: "essencial" }), null);
+  assert.equal(c.courierForCustomer({ ...input, courier: null }), null);
+  assert.equal(c.courierForCustomer({ ...input, courier: { ...courier, last_lat: null } }), null);
+  assert.equal(c.courierForCustomer({ ...input, courier: { ...courier, last_seen_at: null } }), null);
+});
+
+test("order flow: cancel from pronto, return to store only when out", () => {
+  assert.equal(flow.canCancel("pronto"), true);
+  assert.equal(flow.canCancel("entregue"), false);
+  assert.equal(flow.canReturnToStore("saiu_para_entrega"), true);
+  assert.equal(flow.canReturnToStore("pronto"), false);
+});

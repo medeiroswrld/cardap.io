@@ -23,6 +23,7 @@ import {
   Compass,
   Wallet,
   CreditCard,
+  Truck,
   Lock,
   type LucideIcon,
 } from "lucide-react";
@@ -106,6 +107,7 @@ const pages = [
 const SECTION_ICONS: Record<SectionKey, LucideIcon> = {
   resumo: LayoutDashboard,
   pedidos: ShoppingBag,
+  entregas: Truck,
   cardapio: Utensils,
   clientes: Users,
   relatorios: BarChart3,
