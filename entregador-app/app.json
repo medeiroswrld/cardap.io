@@ -1,0 +1,47 @@
+{
+  "expo": {
+    "name": "Fome Play Entregador",
+    "slug": "fomeplay-entregador",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "android": {
+      "package": "br.com.fomeplay.entregador",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "POST_NOTIFICATIONS"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "extra": {
+      "apiUrl": "https://cardap-io-lilac.vercel.app"
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-location",
+        {
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true,
+          "locationAlwaysAndWhenInUsePermission": "O Fome Play envia sua localização ao restaurante enquanto você está em uma entrega, mesmo com a tela apagada.",
+          "locationWhenInUsePermission": "O Fome Play usa sua localização durante as entregas."
+        }
+      ],
+      [
+        "expo-camera",
+        { "cameraPermission": "A câmera é usada só para ler o QR de pareamento do restaurante." }
+      ]
+    ]
+  }
+}
