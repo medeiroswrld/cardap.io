@@ -64,7 +64,7 @@ function DeliveryProgress({ order }: { order: RealOrder }) {
     <section className="delivery-progress" aria-label="Acompanhamento da entrega">
       {recent && courier && (
         <>
-          <LiveMap markers={markers} height={200} fitKey={fitKey} />
+          <LiveMap markers={markers} height={200} fitKey={fitKey} follow />
           <p>
             <strong>{courier.first_name}</strong> está a caminho
           </p>

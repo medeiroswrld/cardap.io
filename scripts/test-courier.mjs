@@ -157,3 +157,11 @@ test("board: new transitions", () => {
   assert.equal(flow.canReturnToStore("saiu_para_entrega"), true);
   assert.equal(flow.canReturnToStore("pronto"), false);
 });
+
+test("needsRefit flags a courier near or outside the view", () => {
+  const box = { south: 0, west: 0, north: 10, east: 10 };
+  assert.equal(c.needsRefit(box, [{ lat: 5, lng: 5 }]), false);
+  assert.equal(c.needsRefit(box, [{ lat: 5, lng: 10.5 }]), true);
+  assert.equal(c.needsRefit(box, [{ lat: 9.8, lng: 5 }]), true);
+  assert.equal(c.needsRefit(box, []), false);
+});

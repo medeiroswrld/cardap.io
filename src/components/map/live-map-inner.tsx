@@ -3,6 +3,7 @@
 import "leaflet/dist/leaflet.css";
 import L from "leaflet";
 import { useEffect, useRef } from "react";
+import { needsRefit } from "@/lib/courier";
 
 export type LiveMapMarker = {
   id: string;
@@ -17,6 +18,8 @@ export type LiveMapProps = {
   trails?: [number, number][][];
   height: number;
   fitKey: string;
+  // Re-fit when a courier marker leaves the visible area (customer tracking).
+  follow?: boolean;
   // When set, a click on the map reports the point (used to place the restaurant pin).
   onPick?: (lat: number, lng: number) => void;
 };
@@ -55,7 +58,7 @@ function reducedMotion() {
   return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-export default function LiveMapInner({ markers, trails, height, fitKey, onPick }: LiveMapProps) {
+export default function LiveMapInner({ markers, trails, height, fitKey, follow, onPick }: LiveMapProps) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const layer = useRef<L.LayerGroup | null>(null);
@@ -97,15 +100,23 @@ export default function LiveMapInner({ markers, trails, height, fitKey, onPick }
     for (const mk of markers) {
       L.marker([mk.lat, mk.lng], { icon: markerIcon(mk), keyboard: false }).addTo(group);
     }
-    if (lastFit.current !== fitKey) {
+    const points: L.LatLngTuple[] = markers.map((x) => [x.lat, x.lng]);
+    const b = m.getBounds();
+    const drifted =
+      !!follow &&
+      lastFit.current === fitKey &&
+      needsRefit(
+        { south: b.getSouth(), west: b.getWest(), north: b.getNorth(), east: b.getEast() },
+        markers.filter((x) => x.kind !== "restaurant"),
+      );
+    if (lastFit.current !== fitKey || drifted) {
       lastFit.current = fitKey;
-      const points: L.LatLngTuple[] = markers.map((x) => [x.lat, x.lng]);
       const animate = !reducedMotion();
       if (points.length === 1) m.setView(points[0], 15, { animate });
       else if (points.length > 1)
         m.fitBounds(L.latLngBounds(points), { padding: [32, 32], maxZoom: 16, animate });
     }
-  }, [markers, trails, fitKey]);
+  }, [markers, trails, fitKey, follow]);
 
   if (!TILES_URL)
     return (

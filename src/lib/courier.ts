@@ -142,3 +142,17 @@ export function courierForCustomer(input: {
   if (!first_name) return null;
   return { first_name, lat: courier.last_lat, lng: courier.last_lng, last_seen_at: courier.last_seen_at };
 }
+
+// True when any point lies outside the box (south, west, north, east) shrunk by `pad` (fraction of each side).
+export function needsRefit(
+  box: { south: number; west: number; north: number; east: number },
+  points: { lat: number; lng: number }[],
+  pad = 0.1,
+): boolean {
+  const dLat = (box.north - box.south) * pad;
+  const dLng = (box.east - box.west) * pad;
+  return points.some(
+    (p) =>
+      p.lat < box.south + dLat || p.lat > box.north - dLat || p.lng < box.west + dLng || p.lng > box.east - dLng,
+  );
+}
