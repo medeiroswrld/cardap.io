@@ -141,10 +141,16 @@ create policy owner_read on public.courier_settlements for select to authenticat
 -- Shared transition rule: staff (advance_order) and couriers (security definer RPCs) both go through it.
 create or replace function public.apply_order_transition(p_restaurant uuid,p_order uuid,p_expected text,p_status text,p_reason text,p_estimate integer,p_actor uuid,p_courier uuid) returns jsonb
 language plpgsql security definer set search_path=public as $$
-declare existing orders; with_reason boolean; v_run delivery_runs; sibling record;
+declare existing orders; with_reason boolean; v_run delivery_runs; sibling record; pre_run uuid;
 begin
+ -- Fixed lock order (run, then its orders by id, then the order) so concurrent calls on orders of one run cannot deadlock.
+ select run_id into pre_run from orders where id=p_order and restaurant_id=p_restaurant;
+ if pre_run is not null then
+  perform 1 from delivery_runs where id=pre_run and restaurant_id=p_restaurant for update;
+  perform 1 from orders where run_id=pre_run and restaurant_id=p_restaurant order by id for update;
+ end if;
  select * into existing from orders where id=p_order and restaurant_id=p_restaurant for update;
- if not found or existing.status<>p_expected then raise exception 'STALE_ORDER'; end if;
+ if not found or existing.status<>p_expected or existing.run_id is distinct from pre_run then raise exception 'STALE_ORDER'; end if;
  with_reason:=length(trim(coalesce(p_reason,'')))>=3;
  if not (
   (existing.status='aguardando_pagamento' and p_status='recebido')
@@ -175,7 +181,7 @@ begin
   select * into v_run from delivery_runs where id=existing.run_id and restaurant_id=p_restaurant for update;
   if found and v_run.status='atribuida' then
    update delivery_runs set status='em_rota',started_at=now() where id=v_run.id;
-   for sibling in select id from orders where run_id=v_run.id and restaurant_id=p_restaurant and status='pronto' and id<>p_order order by created_at,id for update loop
+   for sibling in select id from orders where run_id=v_run.id and restaurant_id=p_restaurant and status='pronto' and id<>p_order order by id loop
     update orders set status='saiu_para_entrega',out_at=now() where id=sibling.id;
     insert into order_status_events(restaurant_id,order_id,status,actor_id,actor_courier_id) values(p_restaurant,sibling.id,'saiu_para_entrega',p_actor,p_courier);
    end loop;

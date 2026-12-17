@@ -199,32 +199,62 @@ await ok("anon cannot read couriers, devices, runs, locations, settlements", asy
   for (const t of ["couriers", "courier_devices", "delivery_runs", "courier_locations", "courier_settlements", "courier_pairing_codes", "courier_pair_attempts"])
     await rejects(() => db.query(`select 1 from ${t}`), "permission denied");
 });
-await ok("staff reads couriers and runs, not settlements/devices/pairing", async () => {
+const otherOwner = "29000000-0000-4000-8000-0000000000b1",
+  otherRest = "19000000-0000-4000-8000-0000000000b1";
+await root();
+await db.query("insert into auth.users values($1)", [otherOwner]);
+await db.query("insert into restaurants(id,name,slug,accepting_orders,timezone) values($1,'Casa B','cour-b',true,'America/Sao_Paulo')", [otherRest]);
+await db.query("insert into restaurant_members values($1,$2,'owner')", [otherRest, otherOwner]);
+await db.query(
+  "insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,'abc','android')",
+  [courier, a],
+);
+await db.query(
+  "insert into courier_settlements(restaurant_id,courier_id,fee_from_cash,paid_failed_runs,failed_runs,cash_received_cents,day,deliveries,fees_cents,cash_to_return_cents,settled_by) values($1,$2,false,true,0,0,current_date,0,0,0,$3)",
+  [a, courier, ownerA],
+);
+const locRun = (await db.query("select id from delivery_runs limit 1")).rows[0].id;
+await db.query(
+  "insert into courier_locations(run_id,restaurant_id,courier_id,lat,lng,recorded_at) values($1,$2,$3,-23.5,-46.6,now())",
+  [locRun, a, courier],
+);
+const n = async (t) => (await db.query(`select 1 from ${t}`)).rows.length;
+await ok("anon reads nothing (rows exist)", async () => {
+  await anon();
+  for (const t of ["couriers", "courier_devices", "delivery_runs", "courier_locations", "courier_settlements"])
+    await rejects(() => db.query(`select 1 from ${t}`), "permission denied");
+});
+await ok("staff reads couriers, runs and locations, not settlements/devices/pairing", async () => {
   await login(staffA);
-  assert.equal((await db.query("select id from couriers")).rows.length, 1);
-  assert.ok((await db.query("select id from delivery_runs")).rows.length > 0);
-  assert.equal((await db.query("select id from courier_locations")).rows.length, 0);
-  assert.equal((await db.query("select id from courier_settlements")).rows.length, 0);
-  assert.equal((await db.query("select id from courier_devices")).rows.length, 0);
+  assert.equal(await n("couriers"), 1);
+  assert.ok((await n("delivery_runs")) > 0);
+  assert.equal(await n("courier_locations"), 1);
+  assert.equal(await n("courier_settlements"), 0);
+  assert.equal(await n("courier_devices"), 0);
   await rejects(() => db.query("select 1 from courier_pairing_codes"), "permission denied");
   await rejects(() => db.query("insert into couriers(restaurant_id,name) values($1,'Xx')", [a]), "permission denied");
 });
 await ok("owner reads devices and settlements but never token_hash", async () => {
-  await root();
-  await db.query(
-    "insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,'abc','android')",
-    [courier, a],
-  );
-  await db.query(
-    "insert into courier_settlements(restaurant_id,courier_id,fee_from_cash,paid_failed_runs,failed_runs,cash_received_cents,day,deliveries,fees_cents,cash_to_return_cents,settled_by) values($1,$2,false,true,0,0,current_date,0,0,0,$3)",
-    [a, courier, ownerA],
-  );
   await login(ownerA);
-  assert.equal((await db.query("select id,platform from courier_devices")).rows.length, 1);
-  assert.equal((await db.query("select id from courier_settlements")).rows.length, 1);
+  assert.equal(await n("courier_devices"), 1);
+  assert.equal(await n("courier_settlements"), 1);
   await rejects(() => db.query("select token_hash from courier_devices"), "permission denied");
+});
+await ok("member of another restaurant reads nothing", async () => {
+  await login(otherOwner);
+  for (const t of ["couriers", "delivery_runs", "courier_locations", "courier_settlements", "courier_devices"])
+    assert.equal(await n(t), 0, t);
+});
+await ok("transition on a run order keeps working run-first (lock order)", async () => {
+  await root();
+  await db.query("update delivery_runs set status='concluida' where status in ('atribuida','em_rota')");
+  const run = await newRun();
+  const A = await order({ run, fee: 600 });
+  const B = await order({ run, fee: 600 });
   await login(staffA);
-  assert.equal((await db.query("select id from courier_devices")).rows.length, 0);
+  await advance(B, "pronto", "saiu_para_entrega");
+  assert.equal((await get("orders", A)).status, "saiu_para_entrega");
+  await rejects(() => advance(A, "pronto", "saiu_para_entrega"), "STALE_ORDER");
 });
 
 await root();
