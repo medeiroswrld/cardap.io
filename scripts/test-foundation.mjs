@@ -165,3 +165,17 @@ test("CSP allows only the Turnstile script and frame host beyond self", () => {
   assert.match(csp, /frame-src https:\/\/challenges\.cloudflare\.com;/);
   assert.match(csp, /frame-ancestors 'none'/);
 });
+
+test("CSP adds the map tile host to img-src only when configured", () => {
+  const img = (csp) => csp.match(/img-src ([^;]*)/)[1];
+  const off = security.contentSecurityPolicy(base);
+  assert.doesNotMatch(img(off), /tile/);
+  const fixed = security.contentSecurityPolicy({ ...base, mapTilesUrl: "https://tiles.example.org/{z}/{x}/{y}.png" });
+  assert.match(img(fixed), /https:\/\/tiles\.example\.org(?:\s|$)/);
+  const sub = security.contentSecurityPolicy({ ...base, mapTilesUrl: "https://{s}.tile.example.org/{z}/{x}/{y}.png" });
+  assert.match(img(sub), /https:\/\/\*\.tile\.example\.org(?:\s|$)/);
+  for (const bad of ["", "not a url", "javascript:alert(1)", "http://insecure.example.org/{z}.png"]) {
+    const csp = security.contentSecurityPolicy({ ...base, mapTilesUrl: bad });
+    assert.equal(img(csp), img(off), `ignored: ${bad}`);
+  }
+});
