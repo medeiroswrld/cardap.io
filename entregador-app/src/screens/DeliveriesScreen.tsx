@@ -6,6 +6,7 @@ import {
   currentPermissionMode,
   isTracking,
   requestLocationPermissions,
+  requestNotificationPermission,
   startTracking,
   stopTracking,
   type TrackingMode,
@@ -75,6 +76,7 @@ export default function DeliveriesScreen({ onUnpaired, onPrivacy }: { onUnpaired
       }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
+        await stopTracking(false);
         await clearPairing();
         return onUnpaired();
       }
@@ -126,6 +128,12 @@ export default function DeliveriesScreen({ onUnpaired, onPrivacy }: { onUnpaired
             "Sem a permissão \"o tempo todo\", a posição só é enviada com o app aberto na tela. Mantenha o app aberto durante a entrega.",
           );
         }
+      }
+      if (m !== "none" && !(await requestNotificationPermission())) {
+        Alert.alert(
+          "Notificação desativada",
+          "A notificação fixa de entrega em andamento pode não aparecer. O envio da posição continua normalmente.",
+        );
       }
       await startRun(token, run.id);
       if (m !== "none") await startTracking(run.id, m);

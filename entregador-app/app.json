@@ -40,7 +40,7 @@
       ],
       [
         "expo-camera",
-        { "cameraPermission": "A câmera é usada só para ler o QR de pareamento do restaurante." }
+        { "cameraPermission": "A câmera é usada só para ler o QR de pareamento do restaurante.", "recordAudioAndroid": false }
       ]
     ]
   }

@@ -1,3 +1,4 @@
+import { PermissionsAndroid, Platform } from "react-native";
 import * as Location from "expo-location";
 import * as TaskManager from "expo-task-manager";
 import { pushLocations } from "./api";
@@ -48,6 +49,13 @@ export async function requestLocationPermissions(): Promise<TrackingMode> {
   if (!fg.granted) return "none";
   const bg = await Location.requestBackgroundPermissionsAsync();
   return bg.granted ? "background" : "foreground";
+}
+
+/** Android 13+: without this the foreground-service notification is hidden. Returns false when denied. */
+export async function requestNotificationPermission(): Promise<boolean> {
+  if (Platform.OS !== "android" || Number(Platform.Version) < 33) return true;
+  const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+  return res === PermissionsAndroid.RESULTS.GRANTED;
 }
 
 /** Same as above without prompting (to resume after the app restarts). */
