@@ -344,3 +344,69 @@ test.describe("entregas na gestão", () => {
     expect(patches[0]).toMatchObject({ status: "cancelado", expected_status: "pronto", reason: "Cliente desistiu" });
   });
 });
+
+// The customer tracking page is public, but the server reads the catalog of a real restaurant, so the page
+// only renders against a configured Supabase. The order GET is mocked with the real response shape.
+const trackingSlug = process.env.PLAYWRIGHT_TRACKING_SLUG;
+
+test.describe("acompanhamento do cliente", () => {
+  test.skip(!trackingSlug, "Configure PLAYWRIGHT_TRACKING_SLUG com o slug de um restaurante existente (catálogo lido no servidor).");
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  const orderId = "40000000-0000-4000-8000-000000000001";
+  const created = new Date(Date.now() - 10 * 60000).toISOString();
+  function order(status: string, courier: unknown) {
+    return {
+      id: orderId,
+      number: 77,
+      table_id: null,
+      status,
+      fulfillment: "entrega",
+      delivery_fee_cents: 500,
+      payment_method: "pix",
+      change_for_cents: null,
+      coupon_code: null,
+      discount_cents: 0,
+      total_cents: 4500,
+      created_at: created,
+      estimate_minutes: 40,
+      cancellation_reason: null,
+      dining_tables: null,
+      order_addresses: { zone_name: "Centro", street: "Rua A", number: "10", complement: "", reference: "" },
+      order_items: [],
+      order_status_events: [],
+      courier,
+      google_review_url: "",
+      feedback_enabled: true,
+    };
+  }
+
+  test("customer sees courier while out and not after delivery", async ({ page }) => {
+    let phase: "no-position" | "out" | "delivered" = "no-position";
+    await page.route(`**/api/restaurants/*/orders/${orderId}`, (route) => {
+      const courier = {
+        first_name: "João",
+        lat: -23.5,
+        lng: -47.4,
+        last_seen_at: new Date(Date.now() - 10000).toISOString(),
+        restaurant: { lat: -23.51, lng: -47.41 },
+      };
+      if (phase === "no-position") return route.fulfill({ json: order("saiu_para_entrega", null) });
+      if (phase === "out") return route.fulfill({ json: order("saiu_para_entrega", courier) });
+      return route.fulfill({ json: order("entregue", null) });
+    });
+    await page.goto(`/r/${trackingSlug}/pedido/${orderId}`);
+    await expect(page.getByText(/^Chega até \d{2}:\d{2}$/)).toBeVisible();
+    await expect(page.getByText("está a caminho")).toHaveCount(0);
+
+    phase = "out";
+    await expect(page.getByText("João está a caminho")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText(/Atualizado há \d+ s · Chega até \d{2}:\d{2}/)).toBeVisible();
+    await expect(page.getByRole("img", { name: "João" }).or(page.getByText("Mapa indisponível"))).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    phase = "delivered";
+    await expect(page.getByText("João está a caminho")).toHaveCount(0, { timeout: 15000 });
+    await expect(page.getByText(/Chega até/)).toHaveCount(0);
+  });
+});

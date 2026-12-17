@@ -77,7 +77,7 @@ async function handleGET(_request: Request, { params }: Context) {
       };
     }
     // Courier only while this guest's order is out for delivery in an active run; first name and last position, never phone.
-    let courier: ReturnType<typeof courierForCustomer> = null;
+    let courier: (NonNullable<ReturnType<typeof courierForCustomer>> & { restaurant: { lat: number; lng: number } | null }) | null = null;
     if (data.status === "saiu_para_entrega" && data.run_id) {
       const { data: run, error: runError } = await client
         .from("delivery_runs")
@@ -88,12 +88,28 @@ async function handleGET(_request: Request, { params }: Context) {
       if (runError) logFailure(runError, "supabase.orders");
       const person = Array.isArray(run?.couriers) ? run.couriers[0] : run?.couriers;
       if (run && person) {
-        courier = courierForCustomer({
+        const visible = courierForCustomer({
           status: data.status,
           runStatus: run.status,
           plan: await restaurantPlan(id, client),
           courier: person,
         });
+        if (visible) {
+          // The restaurant pin is exposed only together with a visible courier.
+          const { data: pin, error: pinError } = await client
+            .from("restaurants")
+            .select("location_lat,location_lng")
+            .eq("id", id)
+            .maybeSingle();
+          if (pinError) logFailure(pinError, "supabase.orders");
+          courier = {
+            ...visible,
+            restaurant:
+              pin?.location_lat != null && pin?.location_lng != null
+                ? { lat: pin.location_lat, lng: pin.location_lng }
+                : null,
+          };
+        }
       }
     }
     const { run_id: _runId, ...order } = data;

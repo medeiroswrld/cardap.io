@@ -120,6 +120,14 @@ export type RealOrder = {
   run_status?: string | null;
   courier_id?: string | null;
   courier_name?: string | null;
+  // Present only while out for delivery on a plan with tracking (first name only, never the trail).
+  courier?: {
+    first_name: string;
+    lat: number;
+    lng: number;
+    last_seen_at: string;
+    restaurant: { lat: number; lng: number } | null;
+  } | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
   pix_code?: string | null;

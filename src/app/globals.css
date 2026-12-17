@@ -4501,6 +4501,18 @@ tr:last-child > td {
   background: var(--surface);
   margin-top: 26px;
 }
+.delivery-progress {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+.delivery-progress p {
+  margin: 0;
+}
+.delivery-progress-meta {
+  color: var(--muted);
+  font-size: 14px;
+}
 .connected-order h2 {
   font-size: 21px;
   margin: 0;

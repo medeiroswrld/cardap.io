@@ -51,6 +51,10 @@ function markerIcon(m: LiveMapMarker) {
   });
 }
 
+function reducedMotion() {
+  return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 export default function LiveMapInner({ markers, trails, height, fitKey, onPick }: LiveMapProps) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
@@ -63,7 +67,11 @@ export default function LiveMapInner({ markers, trails, height, fitKey, onPick }
 
   useEffect(() => {
     if (!TILES_URL || !host.current) return;
-    const m = L.map(host.current, { zoomControl: true, attributionControl: true });
+    const m = L.map(host.current, {
+      zoomControl: true,
+      attributionControl: true,
+      ...(reducedMotion() ? { zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false } : {}),
+    });
     L.tileLayer(TILES_URL, { attribution: ATTRIBUTION, maxZoom: 19 }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     m.setView([-14.2, -51.9], 4);
@@ -92,8 +100,10 @@ export default function LiveMapInner({ markers, trails, height, fitKey, onPick }
     if (lastFit.current !== fitKey) {
       lastFit.current = fitKey;
       const points: L.LatLngTuple[] = markers.map((x) => [x.lat, x.lng]);
-      if (points.length === 1) m.setView(points[0], 15);
-      else if (points.length > 1) m.fitBounds(L.latLngBounds(points), { padding: [32, 32], maxZoom: 16 });
+      const animate = !reducedMotion();
+      if (points.length === 1) m.setView(points[0], 15, { animate });
+      else if (points.length > 1)
+        m.fitBounds(L.latLngBounds(points), { padding: [32, 32], maxZoom: 16, animate });
     }
   }, [markers, trails, fitKey]);
 

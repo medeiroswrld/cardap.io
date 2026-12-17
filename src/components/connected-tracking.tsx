@@ -1,6 +1,6 @@
 "use client";
 import { OrderChoices } from "./order-choices";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Check, Clock3, Utensils } from "lucide-react";
 import type { RealOrder } from "@/lib/connected-types";
@@ -19,6 +19,63 @@ import { PixPayment } from "./pix-payment";
 import { ModeToggle } from "./mode-toggle";
 import { useMenuTheme } from "./use-menu-theme";
 import { hasOwnStyle, type MenuTheme } from "@/lib/menu-theme";
+import { LiveMap } from "./map/live-map";
+import { expectedBy } from "@/lib/courier";
+
+const STALE_MS = 3 * 60 * 1000;
+
+function arrivalText(order: RealOrder) {
+  const by = expectedBy(order);
+  return by
+    ? `Chega até ${by.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+    : "";
+}
+
+function ageText(seconds: number) {
+  return seconds < 60 ? `Atualizado há ${seconds} s` : `Atualizado há ${Math.floor(seconds / 60)} min`;
+}
+
+// Courier on the map while the order is out for delivery. Without a recent position only the ETA shows.
+function DeliveryProgress({ order }: { order: RealOrder }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const courier = order.courier ?? null;
+  const arrival = arrivalText(order);
+  const age = courier ? Math.max(0, Math.round((now - new Date(courier.last_seen_at).getTime()) / 1000)) : 0;
+  const recent = courier !== null && age * 1000 <= STALE_MS;
+  const markers = useMemo(
+    () =>
+      courier && recent
+        ? [
+            ...(courier.restaurant
+              ? [{ id: "restaurant", ...courier.restaurant, label: "Restaurante", kind: "restaurant" as const }]
+              : []),
+            { id: "courier", lat: courier.lat, lng: courier.lng, label: courier.first_name, kind: "courier" as const },
+          ]
+        : [],
+    [courier, recent],
+  );
+  const fitKey = `${order.id}:${recent ? "on" : "off"}:${courier?.restaurant ? "pin" : "nopin"}`;
+  if (!arrival && !recent) return null;
+  return (
+    <section className="delivery-progress" aria-label="Acompanhamento da entrega">
+      {recent && courier && (
+        <>
+          <LiveMap markers={markers} height={200} fitKey={fitKey} />
+          <p>
+            <strong>{courier.first_name}</strong> está a caminho
+          </p>
+        </>
+      )}
+      <p className="delivery-progress-meta">
+        {[recent ? ageText(age) : "", arrival].filter(Boolean).join(" · ")}
+      </p>
+    </section>
+  );
+}
 export function ConnectedTracking({
   restaurantId,
   slug,
@@ -147,6 +204,7 @@ export function ConnectedTracking({
               ))}
             </ol>
           )}
+          {order.status === "saiu_para_entrega" && <DeliveryProgress order={order} />}
           {order.status === "aguardando_pagamento" && <PixPayment order={order} />}
           {order.status !== "aguardando_pagamento" && paysFirst(order) &&
             !["cancelado", "recusado"].includes(order.status) && (
