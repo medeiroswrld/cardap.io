@@ -113,6 +113,13 @@ export type RealOrder = {
   created_at: string;
   estimate_minutes: number | null;
   cancellation_reason: string | null;
+  // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
+  run_id?: string | null;
+  out_at?: string | null;
+  delivery_issue?: string | null;
+  run_status?: string | null;
+  courier_id?: string | null;
+  courier_name?: string | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
   pix_code?: string | null;

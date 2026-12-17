@@ -105,3 +105,55 @@ test("bearer parsing rejects missing/short tokens", () => {
   assert.equal(auth.parseBearer(`Basic ${token}`), null);
   assert.equal(auth.parseBearer(token), null);
 });
+
+const board = load("src/lib/order-board.ts");
+const bo = (over = {}) => ({ id: "a", status: "pronto", fulfillment: "entrega", run_id: null, run_status: null, courier_id: null, ...over });
+
+test("board: despachar needs a ready delivery order without run and an active courier", () => {
+  const active = [{ active: true }];
+  assert.equal(board.canDispatch(bo(), active), true);
+  assert.equal(board.canDispatch(bo(), [{ active: false }]), false);
+  assert.equal(board.canDispatch(bo(), []), false);
+  assert.equal(board.canDispatch(bo({ fulfillment: "retirada" }), active), false);
+  assert.equal(board.canDispatch(bo({ status: "em_preparo" }), active), false);
+  assert.equal(board.canDispatch(bo({ run_id: "r1" }), active), false);
+});
+
+test("board: candidates are other ready delivery orders without run", () => {
+  const list = [bo({ id: "a" }), bo({ id: "b" }), bo({ id: "c", run_id: "r" }), bo({ id: "d", fulfillment: "mesa" }), bo({ id: "e", status: "recebido" })];
+  assert.deepEqual(board.dispatchCandidates(list, "a").map((o) => o.id), ["b"]);
+  assert.deepEqual(board.dispatchCandidates([bo()], "a"), []);
+});
+
+test("board: busy couriers are those with an open run", () => {
+  const list = [
+    bo({ id: "a", run_id: "r1", run_status: "atribuida", courier_id: "c1" }),
+    bo({ id: "b", run_id: "r2", run_status: "em_rota", courier_id: "c2" }),
+    bo({ id: "c", run_id: "r3", run_status: "concluida", courier_id: "c3" }),
+  ];
+  assert.deepEqual([...board.busyCourierIds(list)].sort(), ["c1", "c2"]);
+});
+
+test("board: unassign only while atribuida", () => {
+  assert.equal(board.canUnassign(bo({ run_id: "r", run_status: "atribuida" })), true);
+  assert.equal(board.canUnassign(bo({ run_id: "r", run_status: "em_rota", status: "saiu_para_entrega" })), false);
+  assert.equal(board.canUnassign(bo()), false);
+});
+
+test("board: alerts for a card include the courier's no signal", () => {
+  const alerts = [
+    { kind: "atrasado", courierId: "c1", orderId: "a" },
+    { kind: "problema", courierId: "c1", orderId: "b" },
+    { kind: "sem_sinal", courierId: "c1" },
+    { kind: "sem_sinal", courierId: "c9" },
+  ];
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "a", courier_id: "c1" }), ["atrasado", "sem_sinal"]);
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "b", courier_id: "c1" }), ["problema", "sem_sinal"]);
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "z", courier_id: null }), []);
+});
+
+test("board: new transitions", () => {
+  assert.equal(flow.canCancel("pronto"), true);
+  assert.equal(flow.canReturnToStore("saiu_para_entrega"), true);
+  assert.equal(flow.canReturnToStore("pronto"), false);
+});

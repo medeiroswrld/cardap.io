@@ -502,6 +502,9 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     change={change}
                     restaurantName={data.restaurant.name}
                     onPrint={(order) => void printing.print(order)}
+                    restaurantId={id}
+                    trackingEnabled={allows(plan, "courier_tracking")}
+                    onChanged={refresh}
                   />
                 </>
               )}

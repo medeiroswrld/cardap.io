@@ -137,4 +137,210 @@ test.describe("entregas na gestão", () => {
     await page.waitForTimeout(11000); // longer than the 10 s poll
     expect(live.length).toBe(probes);
   });
+  const COURIER_A = "20000000-0000-4000-8000-00000000000a";
+  const COURIER_B = "20000000-0000-4000-8000-00000000000b";
+  const RUN_B = "40000000-0000-4000-8000-00000000000b";
+  const courierRow = (id: string, name: string, phone: string, active = true) => ({
+    id,
+    name,
+    phone,
+    fee_cents: 600,
+    active,
+    created_at: "2026-12-17T10:00:00.000Z",
+    last_seen_at: null,
+  });
+  const boardOrder = (n: number, over: Record<string, unknown> = {}) => ({
+    id: `50000000-0000-4000-8000-0000000001${n}`,
+    number: n,
+    table_id: null,
+    customer_name: `Cliente ${n}`,
+    customer_phone: "15988887777",
+    total_cents: 4500,
+    status: "pronto",
+    fulfillment: "entrega",
+    delivery_fee_cents: 500,
+    payment_method: "dinheiro",
+    change_for_cents: null,
+    origin: null,
+    order_addresses: { zone_name: `Bairro ${n}`, street: "Rua A", number: String(n), complement: null, reference: null },
+    first_order: false,
+    created_at: new Date(Date.now() - 10 * 60000).toISOString(),
+    estimate_minutes: 40,
+    cancellation_reason: null,
+    dining_tables: null,
+    order_items: [],
+    order_status_events: [],
+    run_id: null,
+    out_at: null,
+    delivery_issue: null,
+    run_status: null,
+    courier_id: null,
+    courier_name: null,
+    ...over,
+  });
+
+  // The real workspace is read; only the plan and the orders are replaced.
+  async function mockBoard(page: Page, orders: () => unknown[]) {
+    await page.route("**/api/restaurants/*/workspace", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, role: "owner", plan: "profissional", orders: orders() } });
+    });
+    await page.route("**/api/restaurants/*/couriers/live", (route) =>
+      route.fulfill({ json: { restaurant: { lat: null, lng: null }, couriers: [], trails: [] } }),
+    );
+  }
+
+  test("dispatch two ready orders to one courier", async ({ page }) => {
+    let runBody: { courier_id: string; order_ids: string[] } | null = null;
+    const first = boardOrder(101);
+    const second = boardOrder(102);
+    const rows = () => {
+      const assigned = (o: ReturnType<typeof boardOrder>) =>
+        runBody?.order_ids.includes(o.id)
+          ? { ...o, run_id: "40000000-0000-4000-8000-000000000001", run_status: "atribuida", courier_id: COURIER_A, courier_name: "Rui Silva" }
+          : o;
+      return [
+        assigned(first),
+        assigned(second),
+        boardOrder(103, { status: "saiu_para_entrega", run_id: RUN_B, run_status: "em_rota", courier_id: COURIER_B, courier_name: "Ana Souza", out_at: new Date().toISOString() }),
+      ];
+    };
+    await mockBoard(page, rows);
+    await page.route("**/api/restaurants/*/couriers", (route) =>
+      route.fulfill({
+        json: {
+          couriers: [
+            courierRow(COURIER_A, "Rui Silva", "15999990000"),
+            courierRow(COURIER_B, "Ana Souza", "15999991111"),
+            courierRow("20000000-0000-4000-8000-00000000000c", "Inativo", "15999992222", false),
+          ],
+          devices: [],
+        },
+      }),
+    );
+    await page.route("**/api/restaurants/*/runs", async (route) => {
+      runBody = route.request().postDataJSON();
+      return route.fulfill({ json: { id: "40000000-0000-4000-8000-000000000001" } });
+    });
+
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+    const card = page.locator("article.order-card", { hasText: "#101" });
+    await expect(card.getByRole("button", { name: "Despachar" })).toBeVisible();
+    await expect(card.getByRole("button", { name: "Saiu para entrega" })).toBeVisible();
+    await card.getByRole("button", { name: "Despachar" }).click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("radio", { name: /Ana Souza/ })).toBeDisabled();
+    await expect(dialog.getByText("em rota")).toBeVisible();
+    await expect(dialog.getByText("Inativo")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Confirmar despacho" })).toBeDisabled();
+    await dialog.getByRole("radio", { name: /Rui Silva/ }).check();
+    await dialog.getByRole("checkbox", { name: /#102/ }).check();
+    await dialog.getByRole("button", { name: "Confirmar despacho" }).click();
+
+    expect(runBody).toEqual({ courier_id: COURIER_A, order_ids: [first.id, second.id] });
+    const link = dialog.getByRole("link", { name: "Avisar no WhatsApp" });
+    await expect(link).toHaveAttribute("href", /^https:\/\/wa\.me\/5515999990000\?text=/);
+    await dialog.getByRole("button", { name: "Concluir" }).click();
+    await expect(page.locator("article.order-card", { hasText: "#101" }).getByText("🛵 Rui Silva")).toBeVisible();
+    await expect(page.locator("article.order-card", { hasText: "#102" }).getByRole("button", { name: "Desfazer" })).toBeVisible();
+  });
+
+  test("dispatch shows the server message when the courier became busy", async ({ page }) => {
+    await mockBoard(page, () => [boardOrder(101)]);
+    await page.route("**/api/restaurants/*/couriers", (route) =>
+      route.fulfill({ json: { couriers: [courierRow(COURIER_A, "Rui Silva", "15999990000")], devices: [] } }),
+    );
+    await page.route("**/api/restaurants/*/runs", (route) =>
+      route.fulfill({ status: 409, json: { error: "Este entregador já está em uma saída." } }),
+    );
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+    await page.getByRole("button", { name: "Despachar" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("Nenhum outro pedido pronto para entrega.")).toBeVisible();
+    await dialog.getByRole("radio", { name: /Rui Silva/ }).check();
+    await dialog.getByRole("button", { name: "Confirmar despacho" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText("Este entregador já está em uma saída.");
+  });
+
+  test("no active courier means no Despachar", async ({ page }) => {
+    await mockBoard(page, () => [boardOrder(101)]);
+    await page.route("**/api/restaurants/*/couriers", (route) => route.fulfill({ json: { couriers: [], devices: [] } }));
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+    const card = page.locator("article.order-card", { hasText: "#101" });
+    await expect(card.getByRole("button", { name: "Saiu para entrega" })).toBeVisible();
+    await expect(card.getByRole("button", { name: "Cancelar pedido" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Despachar" })).toHaveCount(0);
+  });
+
+  test("issue offers retry, return, cancel", async ({ page }) => {
+    const patches: Record<string, unknown>[] = [];
+    let retried = 0;
+    const issue = boardOrder(201, {
+      status: "saiu_para_entrega",
+      run_id: RUN_B,
+      run_status: "em_rota",
+      courier_id: COURIER_B,
+      courier_name: "Ana Souza",
+      out_at: new Date().toISOString(),
+      delivery_issue: "Cliente ausente",
+    });
+    await mockBoard(page, () => [issue]);
+    await page.route("**/api/restaurants/*/couriers", (route) =>
+      route.fulfill({ json: { couriers: [courierRow(COURIER_B, "Ana Souza", "15999991111")], devices: [] } }),
+    );
+    await page.route(`**/api/restaurants/*/orders/${issue.id}/delivery-issue`, (route) => {
+      retried++;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.route(`**/api/restaurants/*/orders/${issue.id}`, (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      patches.push(route.request().postDataJSON());
+      return route.fulfill({ json: { id: issue.id } });
+    });
+
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+    const card = page.locator("article.order-card", { hasText: "#201" });
+    await expect(card.getByText("Cliente ausente")).toBeVisible();
+    await expect(card.getByText("🛵 Ana Souza")).toBeVisible();
+
+    await card.getByRole("button", { name: "Tentar de novo" }).click();
+    await expect.poll(() => retried).toBe(1);
+
+    await card.getByRole("button", { name: "Voltar para a loja" }).click();
+    await expect.poll(() => patches.length).toBe(1);
+    expect(patches[0]).toMatchObject({ status: "pronto", expected_status: "saiu_para_entrega", reason: "Cliente ausente" });
+
+    await card.getByRole("button", { name: "Cancelar", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Motivo do cancelamento").fill("Cliente não atende");
+    await dialog.getByRole("button", { name: "Confirmar atualização" }).click();
+    await expect.poll(() => patches.length).toBe(2);
+    expect(patches[1]).toMatchObject({ status: "cancelado", expected_status: "saiu_para_entrega", reason: "Cliente não atende" });
+  });
+
+  test("ready order can be cancelled", async ({ page }) => {
+    const patches: Record<string, unknown>[] = [];
+    const ready = boardOrder(301);
+    await mockBoard(page, () => [ready]);
+    await page.route("**/api/restaurants/*/couriers", (route) => route.fulfill({ json: { couriers: [], devices: [] } }));
+    await page.route(`**/api/restaurants/*/orders/${ready.id}`, (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      patches.push(route.request().postDataJSON());
+      return route.fulfill({ json: { id: ready.id } });
+    });
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+    await page.getByRole("button", { name: "Cancelar pedido" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Motivo do cancelamento").fill("Cliente desistiu");
+    await dialog.getByRole("button", { name: "Confirmar atualização" }).click();
+    await expect.poll(() => patches.length).toBe(1);
+    expect(patches[0]).toMatchObject({ status: "cancelado", expected_status: "pronto", reason: "Cliente desistiu" });
+  });
 });

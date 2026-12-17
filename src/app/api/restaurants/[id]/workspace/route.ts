@@ -5,7 +5,7 @@ import { syncVideoAsset } from "@/lib/sync-video";
 import { z } from "zod";
 import { requireMember } from "@/lib/supabase/server";
 import { apiError, noStore } from "@/lib/server-security";
-import { withOrderAddress } from "@/lib/embed";
+import { withCourierRun } from "@/lib/embed";
 import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
 async function handleGET(
@@ -55,7 +55,7 @@ async function handleGET(
       supabase
         .from("orders")
         .select(
-          "*,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at)",
+          "*,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at),delivery_runs(status,courier_id,couriers(name))",
         )
         .eq("restaurant_id", id)
         .order("created_at", { ascending: false })
@@ -225,7 +225,7 @@ async function handleGET(
         media: media.data,
         tables: tables.data,
         zones: zones.data,
-        orders: (orders.data || []).map(withOrderAddress),
+        orders: (orders.data || []).map(withCourierRun),
         metrics,
         photoMetrics,
         feedback,

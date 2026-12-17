@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ShoppingBag } from "lucide-react";
 import type { RealOrder } from "@/lib/connected-types";
 import {
@@ -12,13 +12,26 @@ import {
   statusTone,
   type OrderStatus,
 } from "@/lib/order-flow";
-import { boardColumns, columnTitle, minutesWaiting, modalKind } from "@/lib/order-board";
+import {
+  alertLabels,
+  alertsForOrder,
+  boardColumns,
+  busyCourierIds,
+  canDispatch,
+  canUnassign,
+  columnTitle,
+  minutesWaiting,
+  modalKind,
+  type BoardCourier,
+} from "@/lib/order-board";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
-import { ApiRequestError } from "@/lib/client-api";
+import { ApiRequestError, requestJson } from "@/lib/client-api";
 import { Button } from "./ui/button";
 import { Modal } from "./ui/dialog";
 import { OrderChoices } from "./order-choices";
+import { DispatchDialog } from "./couriers/dispatch-dialog";
+import { useCourierAlerts } from "./couriers/use-courier-alerts";
 
 type Change = (
   order: RealOrder,
@@ -33,12 +46,19 @@ export function OrderBoard({
   change,
   restaurantName,
   onPrint,
+  restaurantId,
+  trackingEnabled,
+  onChanged,
 }: {
   orders: RealOrder[];
   busy: boolean;
   change: Change;
   restaurantName: string;
   onPrint?: (order: RealOrder) => void;
+  restaurantId: string;
+  // Plan with courier_tracking: alerts poll /couriers/live (they play their own sound).
+  trackingEnabled: boolean;
+  onChanged: () => Promise<void>;
 }) {
   const [selected, setSelected] = useState<RealOrder | null>(null);
   const [status, setStatus] = useState<OrderStatus>("em_preparo");
@@ -46,6 +66,37 @@ export function OrderBoard({
   const [history, setHistory] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState("");
+  const [couriers, setCouriers] = useState<BoardCourier[]>([]);
+  const [dispatching, setDispatching] = useState<RealOrder | null>(null);
+  const [acting, setActing] = useState("");
+  const { alerts } = useCourierAlerts(restaurantId, trackingEnabled);
+  const loadCouriers = useCallback(async () => {
+    try {
+      const data = await requestJson<{ couriers: BoardCourier[] }>(`/api/restaurants/${restaurantId}/couriers`);
+      setCouriers(data.couriers);
+    } catch {
+      // Without the list "Despachar" simply does not show; the manual flow keeps working.
+      setCouriers([]);
+    }
+  }, [restaurantId]);
+  useEffect(() => {
+    queueMicrotask(() => void loadCouriers());
+  }, [loadCouriers]);
+  const busyIds = busyCourierIds(orders);
+  // Runs one card action (Desfazer, Tentar de novo, Voltar para a loja) with its own busy/error state.
+  async function act(key: string, run: () => Promise<void>) {
+    setActing(key);
+    setNotice("");
+    try {
+      await run();
+      await onChanged();
+    } catch (err) {
+      setNotice((err as Error).message);
+      await onChanged();
+    } finally {
+      setActing("");
+    }
+  }
   // The order changed elsewhere (realtime or another device) while the modal
   // was open: close it so nobody confirms an action on a stale status.
   const current = selected ? orders.find((o) => o.id === selected.id) : undefined;
@@ -92,6 +143,9 @@ export function OrderBoard({
                   const next = nextAction(order.status, order.fulfillment);
                   const online = order.fulfillment !== "mesa";
                   const address = order.order_addresses;
+                  const dispatchable = canDispatch(order, couriers);
+                  const issue = order.status === "saiu_para_entrega" ? order.delivery_issue : null;
+                  const cardAlerts = alertsForOrder(alerts, order);
                   return (
                     <article className="order-card" key={order.id}>
                       <div className="panel-heading">
@@ -167,6 +221,65 @@ export function OrderBoard({
                         </p>
                       )}
                       <strong>{money(order.total_cents)}</strong>
+                      {order.courier_name && order.run_id && (
+                        <p>
+                          <span className="live-tag">🛵 {order.courier_name}</span>
+                          {order.run_status === "atribuida" && " aguardando sair"}
+                        </p>
+                      )}
+                      {cardAlerts.length > 0 && (
+                        <p className="board-alerts">
+                          {cardAlerts.map((kind) => (
+                            <span
+                              key={kind}
+                              className={`live-tag ${kind === "atrasado" ? "live-tag-warn" : kind === "problema" ? "live-tag-danger" : "live-tag-warn"}`}
+                            >
+                              {alertLabels[kind]}
+                            </span>
+                          ))}
+                        </p>
+                      )}
+                      {issue && (
+                        <div className="notice delivery-issue" role="alert">
+                          <p>
+                            <strong>Problema na entrega:</strong> {issue}
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              onClick={() =>
+                                void act(`retry:${order.id}`, async () => {
+                                  await requestJson(
+                                    `/api/restaurants/${restaurantId}/orders/${order.id}/delivery-issue`,
+                                    {},
+                                  );
+                                })
+                              }
+                            >
+                              Tentar de novo
+                            </Button>
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              onClick={() =>
+                                void act(`return:${order.id}`, async () => {
+                                  await change(order, "pronto", issue);
+                                })
+                              }
+                            >
+                              Voltar para a loja
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              onClick={() => open(order, "cancelado")}
+                            >
+                              Cancelar
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                       {order.cancellation_reason && (
                         <p className="notice">{order.cancellation_reason}</p>
                       )}
@@ -192,8 +305,27 @@ export function OrderBoard({
                               Imprimir
                             </Button>
                           )}
+                          {dispatchable && (
+                            <Button disabled={busy} onClick={() => setDispatching(order)}>
+                              Despachar
+                            </Button>
+                          )}
+                          {canUnassign(order) && (
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              onClick={() =>
+                                void act(`undo:${order.id}`, async () => {
+                                  await requestJson(`/api/restaurants/${restaurantId}/runs?id=${order.run_id}`, undefined, "DELETE");
+                                })
+                              }
+                            >
+                              Desfazer
+                            </Button>
+                          )}
                           {next && (
                             <Button
+                              variant={dispatchable ? "outline" : "default"}
                               disabled={busy}
                               onClick={() => open(order, next.status)}
                             >
@@ -229,7 +361,7 @@ export function OrderBoard({
                                 </a>
                               </Button>
                             )}
-                          {canCancel(order.status) && (
+                          {canCancel(order.status) && !issue && (
                             <Button
                               variant="ghost"
                               disabled={busy}
@@ -253,6 +385,18 @@ export function OrderBoard({
           </section>
         ))}
       </div>
+      <DispatchDialog
+        restaurantId={restaurantId}
+        order={dispatching}
+        orders={orders}
+        couriers={couriers}
+        busyIds={busyIds}
+        onClose={() => setDispatching(null)}
+        onDone={async () => {
+          await onChanged();
+          await loadCouriers();
+        }}
+      />
       <Modal
         open={!!selected}
         onOpenChange={(isOpen) => {
