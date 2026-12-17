@@ -23,6 +23,8 @@ export const MIGRATIONS = [
   "019_coupons_origins.sql",
   "020_finance.sql",
   "021_billing.sql",
+  "022_table_optional_contact.sql",
+  "023_couriers.sql",
 ];
 
 // Supabase-owned schemas/roles are represented locally; business SQL is unchanged.
