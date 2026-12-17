@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiErrorCode, requestJson } from "@/lib/client-api";
+import { ApiRequestError, apiErrorCode, apiErrorMessages, requestJson } from "@/lib/client-api";
 import { alertsFor, type CourierAlert, type CouriersLive } from "@/lib/courier";
 import { chime, MUTE_KEY } from "../use-order-alerts";
 
@@ -30,13 +30,18 @@ export function useCourierAlerts(restaurantId: string, enabled: boolean) {
       const data = await requestJson<CouriersLive>(`/api/restaurants/${restaurantId}/couriers/live`);
       if (mine !== ticket.current) return;
       stopped.current = false;
+      setLocked(false);
       setLive(data);
       setError("");
       setNow(Date.now());
     } catch (err) {
       if (mine !== ticket.current) return;
       // A plan without tracking will not change by itself: stop asking.
-      if (apiErrorCode(err) === "PLAN_REQUIRED") {
+      // The API sends the Portuguese text of PLAN_REQUIRED, so requestJson cannot attach the code.
+      const planLocked =
+        apiErrorCode(err) === "PLAN_REQUIRED" ||
+        (err instanceof ApiRequestError && err.status === 403 && err.message.startsWith(apiErrorMessages.PLAN_REQUIRED));
+      if (planLocked) {
         stopped.current = true;
         setLocked(true);
       }

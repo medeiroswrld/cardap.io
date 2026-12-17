@@ -115,6 +115,7 @@ test.describe("entregas na gestão", () => {
   });
 
   test("staff on essencial sees notice and makes no live requests", async ({ page }) => {
+    test.setTimeout(60000);
     const live: string[] = [];
     page.on("request", (request) => {
       if (request.url().includes("/couriers/live")) live.push(request.url());
@@ -125,13 +126,15 @@ test.describe("entregas na gestão", () => {
       await route.fulfill({ response, json: { ...body, role: "operations", plan: undefined } });
     });
     await page.route("**/couriers/live", (route) =>
-      route.fulfill({ status: 403, json: { error: "PLAN_REQUIRED" } }),
+      route.fulfill({ status: 403, json: { error: "Disponível no plano Profissional." } }),
     );
     await page.goto(`/gestao/${restaurantId}`);
     await page.getByRole("button", { name: "Entregas", exact: true }).click();
     await expect(page.getByText("Peça ao dono do restaurante para ativar")).toBeVisible();
     await expect(page.getByText("Carregando entregas…")).toHaveCount(0);
-    await page.waitForTimeout(500);
-    expect(live.length).toBeLessThanOrEqual(1); // staff cannot know the plan: one probe, then it stops
+    const probes = live.length;
+    expect(probes).toBeLessThanOrEqual(2); // staff cannot know the plan: a probe (two under StrictMode), then it stops
+    await page.waitForTimeout(11000); // longer than the 10 s poll
+    expect(live.length).toBe(probes);
   });
 });
