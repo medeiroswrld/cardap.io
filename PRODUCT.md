@@ -54,6 +54,8 @@ Um cardápio que facilita escolher e pedir, com vídeos que o restaurante conseg
 ## Limites do MVP
 Sem integração com PDV, cobrança automática da assinatura, campanhas automáticas de WhatsApp, previsão de preparo por IA, aplicativo nativo, painel de agência ou editor de vídeo. Adicionais simples com preço por unidade e retirada de ingredientes sem desconto fazem parte do MVP; regras complexas de complementos e combos ficam para uma segunda etapa. Observações livres continuam disponíveis sem cobrança adicional.
 
+Entregadores (desde 17/12/2026): cadastro de motoboys, despacho de saídas, app Android e link web do motoboy, mapa ao vivo, acompanhamento da entrega para o cliente e Acerto (Profissional); detalhes em `docs/superpowers/specs/2026-12-17-p-entregadores-design.md`. Próximos passos, fora do escopo atual: app iPhone, geocodificação do endereço do cliente (pino de destino e previsão por distância) e roteirização automática das paradas.
+
 Pedidos para retirada e entrega (pagamento na entrega/retirada, taxa por bairro, aceite pelo restaurante) fazem parte do produto desde 24/10/2026; pagamento online, agendamento e integração com marketplaces continuam fora.
 
 ## Princípios

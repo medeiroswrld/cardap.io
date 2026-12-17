@@ -102,3 +102,13 @@ Roteiro:
 12. [ ] Revogar o celular na gestão: o app volta para a tela de parear.
 
 Observações: ______________________
+
+## Publicação do módulo Entregadores (subprojeto P)
+
+Ordem:
+
+1. Aplicar `supabase/migrations/023_couriers.sql` no Supabase de produção ANTES do código.
+2. Configurar na Vercel: `CRON_SECRET` (segredo longo e aleatório, usado pelo cron diário de limpeza), `NEXT_PUBLIC_MAP_TILES_URL` e `NEXT_PUBLIC_MAP_TILES_ATTRIBUTION` (provedor de mapas com termos que permitam o uso; sem isso o mapa não carrega). `NEXT_PUBLIC_*` entram no build: refazer o deploy depois de definir.
+3. Publicar o site; testar despacho e o link `/e` num celular.
+4. Gerar o APK, concluir o teste manual acima no Android real e só então publicar o link em `/entregador`.
+5. Conta Google Play e declaração de uso de localização em segundo plano (pode correr em paralelo): justificar que a localização é coletada só durante a entrega em andamento, com notificação fixa visível, para que o restaurante e o cliente acompanhem a entrega; anexar o vídeo da tela de aviso e do pedido de permissão "o tempo todo". O texto de privacidade do restaurante já descreve a coleta.
