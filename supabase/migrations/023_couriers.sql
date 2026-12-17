@@ -216,3 +216,139 @@ begin
 end $$;
 revoke all on function public.advance_order(uuid,uuid,text,text,text,integer) from public,anon;
 grant execute on function public.advance_order(uuid,uuid,text,text,text,integer) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Owner and staff RPCs. Lock order everywhere: run, then the run's orders by id, then other orders by id.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.save_courier(p_restaurant uuid,p_id uuid,p_name text,p_phone text,p_fee integer,p_active boolean) returns uuid
+language plpgsql security definer set search_path=public as $$
+declare v_name text:=trim(coalesce(p_name,'')); v_phone text:=nullif(trim(coalesce(p_phone,'')),''); v_id uuid;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if length(v_name) not between 2 and 60 or p_fee is null or p_fee not between 0 and 100000
+  or p_active is null or (v_phone is not null and length(v_phone) not between 8 and 20) then raise exception 'INVALID_INPUT'; end if;
+ if p_id is null then
+  insert into couriers(restaurant_id,name,phone,fee_cents,active) values(p_restaurant,v_name,v_phone,p_fee,p_active) returning id into v_id;
+ else
+  update couriers set name=v_name,phone=v_phone,fee_cents=p_fee,active=p_active where id=p_id and restaurant_id=p_restaurant returning id into v_id;
+  if v_id is null then raise exception 'INVALID_INPUT'; end if;
+ end if;
+ return v_id;
+end $$;
+
+create or replace function public.remove_courier(p_restaurant uuid,p_id uuid) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ perform 1 from couriers where id=p_id and restaurant_id=p_restaurant for update;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ if exists(select 1 from delivery_runs where courier_id=p_id and restaurant_id=p_restaurant and status in ('atribuida','em_rota')) then raise exception 'COURIER_BUSY'; end if;
+ -- Anonymise instead of deleting: orders, runs and status events keep their references.
+ update couriers set name='Entregador removido',phone=null,active=false,last_lat=null,last_lng=null,last_accuracy_m=null,last_seen_at=null where id=p_id;
+ update courier_devices set revoked_at=coalesce(revoked_at,now()) where courier_id=p_id and restaurant_id=p_restaurant;
+ delete from courier_pairing_codes where courier_id=p_id;
+end $$;
+
+create or replace function public.create_pairing_code(p_restaurant uuid,p_courier uuid) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare v_code text; v_exp timestamptz:=now()+interval '10 minutes'; tries int:=0;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if not exists(select 1 from couriers where id=p_courier and restaurant_id=p_restaurant and active) then raise exception 'INVALID_INPUT'; end if;
+ -- code is the primary key, so only live (unexpired, unused) codes may remain.
+ delete from courier_pairing_codes where expires_at<=now() or used_at is not null;
+ loop
+  tries:=tries+1;
+  if tries>20 then raise exception 'INVALID_INPUT'; end if;
+  v_code:=lpad((('x'||substr(gen_random_uuid()::text,1,8))::bit(32)::bigint % 1000000)::text,6,'0');
+  insert into courier_pairing_codes(code,courier_id,restaurant_id,expires_at) values(v_code,p_courier,p_restaurant,v_exp) on conflict (code) do nothing;
+  exit when found;
+ end loop;
+ return jsonb_build_object('code',v_code,'expires_at',v_exp);
+end $$;
+
+create or replace function public.revoke_courier_device(p_restaurant uuid,p_device uuid) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ update courier_devices set revoked_at=coalesce(revoked_at,now()) where id=p_device and restaurant_id=p_restaurant;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+end $$;
+
+create or replace function public.assign_run(p_restaurant uuid,p_courier uuid,p_orders uuid[]) returns uuid
+language plpgsql security definer set search_path=public as $$
+declare v_ids uuid[]; v_fee integer; v_run uuid; v_ok integer;
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ select array_agg(distinct x) into v_ids from unnest(coalesce(p_orders,'{}')) x;
+ if v_ids is null or cardinality(v_ids)>50 then raise exception 'INVALID_INPUT'; end if;
+ select fee_cents into v_fee from couriers where id=p_courier and restaurant_id=p_restaurant and active;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ -- No run exists yet: lock the requested orders by id, then create the run.
+ perform 1 from orders where id=any(v_ids) and restaurant_id=p_restaurant order by id for update;
+ select count(*) into v_ok from orders where id=any(v_ids) and restaurant_id=p_restaurant and fulfillment='entrega' and status='pronto' and run_id is null;
+ if v_ok<>cardinality(v_ids) then raise exception 'ORDER_NOT_DISPATCHABLE'; end if;
+ if exists(select 1 from delivery_runs where restaurant_id=p_restaurant and courier_id=p_courier and status in ('atribuida','em_rota')) then raise exception 'COURIER_BUSY'; end if;
+ begin
+  insert into delivery_runs(restaurant_id,courier_id) values(p_restaurant,p_courier) returning id into v_run;
+ exception when unique_violation then raise exception 'COURIER_BUSY';
+ end;
+ update orders set run_id=v_run,courier_fee_cents=v_fee where id=any(v_ids) and restaurant_id=p_restaurant;
+ return v_run;
+end $$;
+
+create or replace function public.unassign_run(p_restaurant uuid,p_run uuid) returns void
+language plpgsql security definer set search_path=public as $$
+declare v_run delivery_runs;
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ select * into v_run from delivery_runs where id=p_run and restaurant_id=p_restaurant for update;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ if v_run.status<>'atribuida' then raise exception 'RUN_NOT_ACTIVE'; end if;
+ perform 1 from orders where run_id=p_run and restaurant_id=p_restaurant order by id for update;
+ update orders set run_id=null,courier_fee_cents=null where run_id=p_run and restaurant_id=p_restaurant;
+ update delivery_runs set status='cancelada',finished_at=now() where id=p_run;
+end $$;
+
+create or replace function public.retry_delivery_issue(p_restaurant uuid,p_order uuid) returns void
+language plpgsql security definer set search_path=public as $$
+declare v_run uuid;
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ select run_id into v_run from orders where id=p_order and restaurant_id=p_restaurant;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ if v_run is not null then
+  perform 1 from delivery_runs where id=v_run and restaurant_id=p_restaurant for update;
+  perform 1 from orders where run_id=v_run and restaurant_id=p_restaurant order by id for update;
+ else
+  perform 1 from orders where id=p_order and restaurant_id=p_restaurant for update;
+ end if;
+ update orders set delivery_issue=null where id=p_order and restaurant_id=p_restaurant;
+end $$;
+
+create or replace function public.save_courier_rules(p_restaurant uuid,p_fee_from_cash boolean,p_paid_failed boolean) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if p_fee_from_cash is null or p_paid_failed is null then raise exception 'INVALID_INPUT'; end if;
+ update restaurants set courier_fee_from_cash=p_fee_from_cash,courier_paid_failed_runs=p_paid_failed where id=p_restaurant;
+end $$;
+
+create or replace function public.save_restaurant_location(p_restaurant uuid,p_lat double precision,p_lng double precision) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if (p_lat is null)<>(p_lng is null) or (p_lat is not null and (p_lat not between -90 and 90 or p_lng not between -180 and 180)) then raise exception 'INVALID_INPUT'; end if;
+ update restaurants set location_lat=p_lat,location_lng=p_lng where id=p_restaurant;
+end $$;
+
+do $$ declare f text; begin
+ foreach f in array array[
+  'save_courier(uuid,uuid,text,text,integer,boolean)','remove_courier(uuid,uuid)','create_pairing_code(uuid,uuid)',
+  'revoke_courier_device(uuid,uuid)','assign_run(uuid,uuid,uuid[])','unassign_run(uuid,uuid)','retry_delivery_issue(uuid,uuid)',
+  'save_courier_rules(uuid,boolean,boolean)','save_restaurant_location(uuid,double precision,double precision)'] loop
+  execute format('revoke all on function public.%s from public, anon', f);
+  execute format('grant execute on function public.%s to authenticated', f);
+ end loop;
+end $$;

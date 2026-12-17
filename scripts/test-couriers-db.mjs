@@ -257,5 +257,192 @@ await ok("transition on a run order keeps working run-first (lock order)", async
   await rejects(() => advance(A, "pronto", "saiu_para_entrega"), "STALE_ORDER");
 });
 
+// ---- Task 2: owner and staff RPCs ----
+const mk = async (name, fee = 500, active = true) => {
+  await login(ownerA);
+  return rpc("save_courier", a, null, name, "11 90000-0000", fee, active);
+};
+await ok("save and remove courier", async () => {
+  await login(ownerA);
+  const id = await rpc("save_courier", a, null, " Beto ", " 11999990000 ", 700, true);
+  let c = await get("couriers", id);
+  assert.equal(c.name, "Beto");
+  assert.equal(c.phone, "11999990000");
+  assert.equal(c.fee_cents, 700);
+  await login(ownerA);
+  assert.equal(await rpc("save_courier", a, id, "Beto Silva", null, 800, false), id);
+  c = await get("couriers", id);
+  assert.equal(c.name, "Beto Silva");
+  assert.equal(c.phone, null);
+  assert.equal(c.active, false);
+  await login(ownerA);
+  await rejects(() => rpc("save_courier", a, null, "A", null, 0, true), "INVALID_INPUT");
+  await rejects(() => rpc("save_courier", a, null, "Ok", null, 100001, true), "INVALID_INPUT");
+  await rejects(() => rpc("save_courier", a, null, "Ok", "123", 0, true), "INVALID_INPUT");
+  await rejects(() => rpc("save_courier", a, "00000000-0000-4000-8000-000000000000", "Ok", null, 0, true), "INVALID_INPUT");
+  // removal with an open run is refused
+  const busy = await mk("Carlos");
+  await login(staffA);
+  const o1 = await order();
+  await rpc("assign_run", a, busy, [o1]);
+  await login(ownerA);
+  await rejects(() => rpc("remove_courier", a, busy), "COURIER_BUSY");
+  // removal anonymises and keeps history
+  const gone = await mk("Dora");
+  await login(staffA);
+  const o2 = await order();
+  const run = await rpc("assign_run", a, gone, [o2]);
+  await advance(o2, "pronto", "saiu_para_entrega");
+  await advance(o2, "saiu_para_entrega", "entregue");
+  assert.equal((await get("delivery_runs", run)).status, "concluida");
+  await root();
+  await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,'dev-gone','web')", [gone, a]);
+  await db.query("update couriers set last_lat=1,last_lng=2,last_accuracy_m=3,last_seen_at=now() where id=$1", [gone]);
+  await login(staffA);
+  await rejects(() => rpc("remove_courier", a, gone), "FORBIDDEN");
+  await login(ownerA);
+  await rpc("remove_courier", a, gone);
+  const g = await get("couriers", gone);
+  assert.equal(g.name, "Entregador removido");
+  assert.equal(g.phone, null);
+  assert.equal(g.active, false);
+  assert.equal(g.last_lat, null);
+  assert.equal(g.last_seen_at, null);
+  await root();
+  assert.equal((await db.query("select count(*)::int n from courier_devices where courier_id=$1 and revoked_at is null", [gone])).rows[0].n, 0);
+  assert.equal((await get("orders", o2)).run_id, run);
+  assert.equal((await db.query("select count(*)::int n from delivery_runs where courier_id=$1", [gone])).rows[0].n, 1);
+});
+await ok("pairing code is 6 digits, unique, expires in 10 min", async () => {
+  const c1 = await mk("Eva"), c2 = await mk("Fabio");
+  await login(ownerA);
+  const r1 = await rpc("create_pairing_code", a, c1);
+  const r2 = await rpc("create_pairing_code", a, c2);
+  assert.match(r1.code, /^[0-9]{6}$/);
+  assert.notEqual(r1.code, r2.code);
+  const secs = (new Date(r1.expires_at) - Date.now()) / 1000;
+  assert.ok(secs > 590 && secs <= 601, String(secs));
+  await login(staffA);
+  await rejects(() => rpc("create_pairing_code", a, c1), "FORBIDDEN");
+  await login(ownerA);
+  await rejects(() => rpc("create_pairing_code", a, "00000000-0000-4000-8000-000000000000"), "INVALID_INPUT");
+  await root();
+  await db.query("update courier_pairing_codes set expires_at=now()-interval '1 minute' where code=$1", [r1.code]);
+  await db.query("update courier_pairing_codes set used_at=now() where code=$1", [r2.code]);
+  await login(ownerA);
+  for (let i = 0; i < 5; i++) await rpc("create_pairing_code", a, c1);
+  await root();
+  const left = (await db.query("select count(*)::int n from courier_pairing_codes where code in ($1,$2)", [r1.code, r2.code])).rows[0].n;
+  assert.equal(left, 0);
+});
+await ok("revoke_courier_device is owner only", async () => {
+  const c = await mk("Gil");
+  await root();
+  const d = (await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,'dev-gil','android') returning id", [c, a])).rows[0].id;
+  await login(staffA);
+  await rejects(() => rpc("revoke_courier_device", a, d), "FORBIDDEN");
+  await login(ownerA);
+  await rpc("revoke_courier_device", a, d);
+  assert.ok((await get("courier_devices", d)).revoked_at);
+  await rejects(() => rpc("revoke_courier_device", a, "00000000-0000-4000-8000-000000000000"), "INVALID_INPUT");
+});
+await ok("assign_run rejects mesa, not-pronto, already assigned, inactive courier, courier with open run", async () => {
+  const c = await mk("Hugo"), c2 = await mk("Ines"), off = await mk("Jose", 500, false);
+  await login(staffA);
+  const retirada = await order({ fulfillment: "retirada" });
+  await rejects(() => rpc("assign_run", a, c, [retirada]), "ORDER_NOT_DISPATCHABLE");
+  const prep = await order({ status: "em_preparo" });
+  await rejects(() => rpc("assign_run", a, c, [prep]), "ORDER_NOT_DISPATCHABLE");
+  const ok1 = await order();
+  await rejects(() => rpc("assign_run", a, off, [ok1]), "INVALID_INPUT");
+  await rejects(() => rpc("assign_run", a, c, []), "INVALID_INPUT");
+  await rejects(() => rpc("assign_run", a, c, [ok1, "00000000-0000-4000-8000-000000000000"]), "ORDER_NOT_DISPATCHABLE");
+  const run = await rpc("assign_run", a, c, [ok1]);
+  assert.equal((await get("delivery_runs", run)).courier_id, c);
+  await rejects(() => rpc("assign_run", a, c2, [ok1]), "ORDER_NOT_DISPATCHABLE");
+  const ok2 = await order();
+  await rejects(() => rpc("assign_run", a, c, [ok2]), "COURIER_BUSY");
+  await rejects(() => rpc("assign_run", otherRest, c, [ok2]), "FORBIDDEN");
+  await login(otherOwner);
+  await rejects(() => rpc("assign_run", a, c, [ok2]), "FORBIDDEN");
+  await login(staffA);
+  assert.equal((await get("orders", ok2)).run_id, null);
+});
+await ok("assign_run copies fee and later fee change does not alter it", async () => {
+  const c = await mk("Lia", 650);
+  await login(staffA);
+  const o1 = await order(), o2 = await order();
+  const run = await rpc("assign_run", a, c, [o2, o1, o1]);
+  for (const o of [o1, o2]) {
+    const r = await get("orders", o);
+    assert.equal(r.courier_fee_cents, 650);
+    assert.equal(r.run_id, run);
+  }
+  await login(ownerA);
+  await rpc("save_courier", a, c, "Lia", null, 900, true);
+  assert.equal((await get("orders", o1)).courier_fee_cents, 650);
+});
+await ok("unassign only before start", async () => {
+  const c = await mk("Maria");
+  await login(staffA);
+  const o1 = await order(), o2 = await order();
+  const run = await rpc("assign_run", a, c, [o1, o2]);
+  await rpc("unassign_run", a, run);
+  assert.equal((await get("delivery_runs", run)).status, "cancelada");
+  assert.ok((await get("delivery_runs", run)).finished_at);
+  for (const o of [o1, o2]) {
+    const r = await get("orders", o);
+    assert.equal(r.run_id, null);
+    assert.equal(r.courier_fee_cents, null);
+    assert.equal(r.status, "pronto");
+  }
+  const run2 = await rpc("assign_run", a, c, [o1]);
+  await advance(o1, "pronto", "saiu_para_entrega");
+  await rejects(() => rpc("unassign_run", a, run2), "RUN_NOT_ACTIVE");
+  await rejects(() => rpc("unassign_run", a, run), "RUN_NOT_ACTIVE");
+});
+await ok("retry_delivery_issue clears the issue", async () => {
+  const c = await mk("Nando");
+  await login(staffA);
+  const o = await order();
+  await rpc("assign_run", a, c, [o]);
+  await advance(o, "pronto", "saiu_para_entrega");
+  await root();
+  await db.query("update orders set delivery_issue='cliente ausente' where id=$1", [o]);
+  await login(otherOwner);
+  await rejects(() => rpc("retry_delivery_issue", a, o), "FORBIDDEN");
+  await login(staffA);
+  await rpc("retry_delivery_issue", a, o);
+  assert.equal((await get("orders", o)).delivery_issue, null);
+  assert.equal((await get("orders", o)).status, "saiu_para_entrega");
+});
+await ok("staff can assign but cannot save_courier", async () => {
+  await login(staffA);
+  await rejects(() => rpc("save_courier", a, null, "Zed", null, 0, true), "FORBIDDEN");
+  const c = await mk("Olga");
+  await login(staffA);
+  const o = await order();
+  assert.ok(await rpc("assign_run", a, c, [o]));
+});
+await ok("rules and location saved by owner only", async () => {
+  await login(staffA);
+  await rejects(() => rpc("save_courier_rules", a, true, false), "FORBIDDEN");
+  await rejects(() => rpc("save_restaurant_location", a, -23.5, -46.6), "FORBIDDEN");
+  await login(ownerA);
+  await rpc("save_courier_rules", a, true, false);
+  await rpc("save_restaurant_location", a, -22.9, -43.2);
+  await root();
+  let r = (await db.query("select courier_fee_from_cash f,courier_paid_failed_runs p,location_lat la,location_lng lo from restaurants where id=$1", [a])).rows[0];
+  assert.deepEqual([r.f, r.p, r.la, r.lo], [true, false, -22.9, -43.2]);
+  await login(ownerA);
+  await rejects(() => rpc("save_courier_rules", a, null, true), "INVALID_INPUT");
+  await rejects(() => rpc("save_restaurant_location", a, 95, 0), "INVALID_INPUT");
+  await rejects(() => rpc("save_restaurant_location", a, 10, null), "INVALID_INPUT");
+  await rpc("save_restaurant_location", a, null, null);
+  await root();
+  r = (await db.query("select location_lat la,location_lng lo from restaurants where id=$1", [a])).rows[0];
+  assert.deepEqual([r.la, r.lo], [null, null]);
+});
+
 await root();
 console.log(`${count} courier DB tests passed`);
