@@ -165,3 +165,11 @@ test("needsRefit flags a courier near or outside the view", () => {
   assert.equal(c.needsRefit(box, [{ lat: 9.8, lng: 5 }]), true);
   assert.equal(c.needsRefit(box, []), false);
 });
+
+test("bestEffort yields null and reports the error instead of throwing", async () => {
+  const seen = [];
+  assert.equal(await c.bestEffort(async () => { throw new Error("billing down"); }, (e) => seen.push(e.message)), null);
+  assert.deepEqual(seen, ["billing down"]);
+  assert.deepEqual(await c.bestEffort(async () => ({ ok: 1 }), () => seen.push("no")), { ok: 1 });
+  assert.equal(seen.length, 1);
+});

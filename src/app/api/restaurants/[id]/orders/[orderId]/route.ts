@@ -5,7 +5,7 @@ import { z } from "zod";
 import { requireMember, serviceClient } from "@/lib/supabase/server";
 import { apiError, checkOrigin, hash, noStore } from "@/lib/server-security";
 import { withOrderAddress } from "@/lib/embed";
-import { courierForCustomer } from "@/lib/courier";
+import { bestEffort, courierForCustomer } from "@/lib/courier";
 import { restaurantPlan } from "@/lib/billing-server";
 import { orderTxid, pixPayload, pixReceiptLink } from "@/lib/pix";
 type Context = { params: Promise<{ id: string; orderId: string }> };
@@ -78,39 +78,40 @@ async function handleGET(_request: Request, { params }: Context) {
     }
     // Courier only while this guest's order is out for delivery in an active run; first name and last position, never phone.
     let courier: (NonNullable<ReturnType<typeof courierForCustomer>> & { restaurant: { lat: number; lng: number } | null }) | null = null;
-    if (data.status === "saiu_para_entrega" && data.run_id) {
-      const { data: run, error: runError } = await client
-        .from("delivery_runs")
-        .select("status,couriers(name,last_lat,last_lng,last_seen_at)")
-        .eq("restaurant_id", id)
-        .eq("id", data.run_id)
-        .maybeSingle();
-      if (runError) logFailure(runError, "supabase.orders");
-      const person = Array.isArray(run?.couriers) ? run.couriers[0] : run?.couriers;
-      if (run && person) {
+    const runId = data.run_id;
+    if (data.status === "saiu_para_entrega" && runId) {
+      courier = await bestEffort(async () => {
+        const { data: run, error: runError } = await client
+          .from("delivery_runs")
+          .select("status,couriers(name,last_lat,last_lng,last_seen_at)")
+          .eq("restaurant_id", id)
+          .eq("id", runId)
+          .maybeSingle();
+        if (runError) throw runError;
+        const person = Array.isArray(run?.couriers) ? run.couriers[0] : run?.couriers;
+        if (!run || !person) return null;
         const visible = courierForCustomer({
           status: data.status,
           runStatus: run.status,
           plan: await restaurantPlan(id, client),
           courier: person,
         });
-        if (visible) {
-          // The restaurant pin is exposed only together with a visible courier.
-          const { data: pin, error: pinError } = await client
-            .from("restaurants")
-            .select("location_lat,location_lng")
-            .eq("id", id)
-            .maybeSingle();
-          if (pinError) logFailure(pinError, "supabase.orders");
-          courier = {
-            ...visible,
-            restaurant:
-              pin?.location_lat != null && pin?.location_lng != null
-                ? { lat: pin.location_lat, lng: pin.location_lng }
-                : null,
-          };
-        }
-      }
+        if (!visible) return null;
+        // The restaurant pin is exposed only together with a visible courier.
+        const { data: pin, error: pinError } = await client
+          .from("restaurants")
+          .select("location_lat,location_lng")
+          .eq("id", id)
+          .maybeSingle();
+        if (pinError) logFailure(pinError, "supabase.orders");
+        return {
+          ...visible,
+          restaurant:
+            pin?.location_lat != null && pin?.location_lng != null
+              ? { lat: pin.location_lat, lng: pin.location_lng }
+              : null,
+        };
+      }, (error) => logFailure(error, "supabase.orders"));
     }
     const { run_id: _runId, ...order } = data;
     void _runId;

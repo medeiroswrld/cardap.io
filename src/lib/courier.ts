@@ -156,3 +156,13 @@ export function needsRefit(
       p.lat < box.south + dLat || p.lat > box.north - dLat || p.lng < box.west + dLng || p.lng > box.east - dLng,
   );
 }
+
+// Courier info on guest tracking is optional: any failure while loading it (billing RPC, run lookup) must never break the order page.
+export async function bestEffort<T>(load: () => Promise<T | null>, onError: (error: unknown) => void): Promise<T | null> {
+  try {
+    return await load();
+  } catch (error) {
+    onError(error);
+    return null;
+  }
+}
