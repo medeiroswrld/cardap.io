@@ -34,6 +34,7 @@ create table public.courier_devices (
  platform text not null check (platform in ('android','web')),
  created_at timestamptz not null default now(),
  last_used_at timestamptz,
+ last_push_at timestamptz,
  revoked_at timestamptz,
  unique (restaurant_id, id),
  foreign key (restaurant_id, courier_id) references public.couriers(restaurant_id, id) on delete cascade
@@ -350,5 +351,162 @@ do $$ declare f text; begin
   'save_courier_rules(uuid,boolean,boolean)','save_restaurant_location(uuid,double precision,double precision)'] loop
   execute format('revoke all on function public.%s from public, anon', f);
   execute format('grant execute on function public.%s to authenticated', f);
+ end loop;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- Courier device RPCs (service_role only). The API layer hashes the bearer token (SHA-256 hex).
+-- Lock order: device row, then run, then the run's orders by id, then orders, then the courier row.
+-- ---------------------------------------------------------------------------
+
+-- Authenticates a device and stamps last_used_at (this also takes the device row lock for the transaction).
+create or replace function public.courier_auth(p_token_hash text) returns courier_devices
+language plpgsql security definer set search_path=public as $$
+declare d courier_devices;
+begin
+ select * into d from courier_devices where token_hash=p_token_hash and revoked_at is null for update;
+ if not found then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ if not exists(select 1 from couriers where id=d.courier_id and restaurant_id=d.restaurant_id and active) then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ update courier_devices set last_used_at=now() where id=d.id;
+ return d;
+end $$;
+
+-- Same condition that pauses orders (stateBlocks in plans.ts): billing not in good standing => CLOSED, like order placement.
+create or replace function public.courier_assert_open(p_restaurant uuid) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if restaurant_billing_state(p_restaurant) in ('pendente','bloqueado','cancelado') then raise exception 'CLOSED'; end if;
+end $$;
+
+create or replace function public.courier_pair(p_code text,p_token_hash text,p_ip_hash text,p_platform text) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare v_code courier_pairing_codes; v_courier couriers; v_rest restaurants; v_dev uuid; v_hits integer;
+begin
+ if p_token_hash is null or p_token_hash !~ '^[0-9a-f]{64}$' or p_ip_hash is null or length(p_ip_hash) not between 8 and 128
+  or p_platform is null or p_platform not in ('android','web') then raise exception 'INVALID_INPUT'; end if;
+ perform pg_advisory_xact_lock(hashtextextended('courier_pair:'||p_ip_hash,0));
+ delete from courier_pair_attempts where window_start<now()-interval '1 day';
+ select coalesce(sum(hits),0) into v_hits from courier_pair_attempts where ip_hash=p_ip_hash and window_start>now()-interval '10 minutes';
+ if v_hits>=10 then raise exception 'RATE_LIMITED'; end if;
+ insert into courier_pair_attempts(ip_hash,window_start,hits) values(p_ip_hash,date_trunc('minute',now()),1)
+  on conflict (ip_hash,window_start) do update set hits=courier_pair_attempts.hits+1;
+ -- A failed attempt must keep its count, so a wrong code is returned as {error} instead of raised (a raise would roll the count back).
+ select * into v_code from courier_pairing_codes where code=coalesce(p_code,'') and used_at is null and expires_at>now() for update;
+ if not found then return jsonb_build_object('error','PAIRING_CODE_INVALID'); end if;
+ select * into v_courier from couriers where id=v_code.courier_id and restaurant_id=v_code.restaurant_id and active for share;
+ if not found then return jsonb_build_object('error','PAIRING_CODE_INVALID'); end if;
+ select * into v_rest from restaurants where id=v_code.restaurant_id;
+ update courier_pairing_codes set used_at=now() where code=v_code.code;
+ insert into courier_devices(courier_id,restaurant_id,token_hash,platform,last_used_at) values(v_courier.id,v_courier.restaurant_id,p_token_hash,p_platform,now()) returning id into v_dev;
+ return jsonb_build_object('device_id',v_dev,
+  'restaurant',jsonb_build_object('id',v_rest.id,'name',v_rest.name,'logo_url',v_rest.menu_theme->>'logo_url'),
+  'courier',jsonb_build_object('id',v_courier.id,'name',v_courier.name));
+end $$;
+
+create or replace function public.courier_me(p_token_hash text) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare d courier_devices; v_rest restaurants; v_courier couriers; v_run delivery_runs; v_orders jsonb; v_out jsonb;
+begin
+ d:=courier_auth(p_token_hash);
+ select * into v_rest from restaurants where id=d.restaurant_id;
+ select * into v_courier from couriers where id=d.courier_id;
+ select * into v_run from delivery_runs where courier_id=d.courier_id and restaurant_id=d.restaurant_id and status in ('atribuida','em_rota');
+ if found then
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id',o.id,'number',o.number,'status',o.status,'customer_name',o.customer_name,'customer_phone',o.customer_phone,
+    'street',a.street,'address_number',a.number,'complement',a.complement,'reference',a.reference,'zone_name',a.zone_name,
+    'payment_method',o.payment_method,'total_cents',o.total_cents,'change_for_cents',o.change_for_cents,
+    'pix_paid',exists(select 1 from order_status_events e where e.order_id=o.id and e.status='aguardando_pagamento'),
+    'delivery_issue',o.delivery_issue) order by o.created_at,o.id),'[]'::jsonb) into v_orders
+  from orders o left join order_addresses a on a.order_id=o.id
+  where o.run_id=v_run.id and o.restaurant_id=d.restaurant_id and o.status in ('pronto','saiu_para_entrega');
+  v_out:=jsonb_build_object('id',v_run.id,'status',v_run.status,'orders',v_orders);
+ end if;
+ return jsonb_build_object('restaurant',jsonb_build_object('id',v_rest.id,'name',v_rest.name),
+  'courier',jsonb_build_object('name',v_courier.name),
+  'tracking',restaurant_plan(d.restaurant_id)='profissional','run',v_out);
+end $$;
+
+create or replace function public.courier_start_run(p_token_hash text,p_run uuid) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare d courier_devices; v_run delivery_runs; v_order uuid;
+begin
+ d:=courier_auth(p_token_hash);
+ perform courier_assert_open(d.restaurant_id);
+ select * into v_run from delivery_runs where id=p_run and restaurant_id=d.restaurant_id and courier_id=d.courier_id for update;
+ if not found then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ if v_run.status<>'atribuida' then raise exception 'RUN_NOT_ACTIVE'; end if;
+ perform 1 from orders where run_id=p_run and restaurant_id=d.restaurant_id order by id for update;
+ select id into v_order from orders where run_id=p_run and restaurant_id=d.restaurant_id and status='pronto' order by id limit 1;
+ if v_order is null then raise exception 'RUN_NOT_ACTIVE'; end if;
+ -- Run bookkeeping moves the other orders of the run out as well.
+ perform apply_order_transition(d.restaurant_id,v_order,'pronto','saiu_para_entrega',null,null,null,d.courier_id);
+ return jsonb_build_object('id',p_run,'status','em_rota');
+end $$;
+
+create or replace function public.courier_finish_order(p_token_hash text,p_order uuid,p_result text,p_reason text) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare d courier_devices; v_run delivery_runs; v_pre uuid; v_ord orders; v_issue text:=trim(coalesce(p_reason,''));
+begin
+ d:=courier_auth(p_token_hash);
+ perform courier_assert_open(d.restaurant_id);
+ if p_result is null or p_result not in ('entregue','problema') then raise exception 'INVALID_INPUT'; end if;
+ if p_result='problema' and length(v_issue) not between 3 and 200 then raise exception 'INVALID_INPUT'; end if;
+ select run_id into v_pre from orders where id=p_order and restaurant_id=d.restaurant_id;
+ if v_pre is null then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ select * into v_run from delivery_runs where id=v_pre and restaurant_id=d.restaurant_id and courier_id=d.courier_id for update;
+ if not found then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ if v_run.status<>'em_rota' then raise exception 'RUN_NOT_ACTIVE'; end if;
+ perform 1 from orders where run_id=v_pre and restaurant_id=d.restaurant_id order by id for update;
+ select * into v_ord from orders where id=p_order and restaurant_id=d.restaurant_id;
+ if v_ord.run_id is distinct from v_pre or v_ord.status<>'saiu_para_entrega' then raise exception 'RUN_NOT_ACTIVE'; end if;
+ if p_result='entregue' then
+  return apply_order_transition(d.restaurant_id,p_order,'saiu_para_entrega','entregue',null,null,null,d.courier_id);
+ end if;
+ update orders set delivery_issue=v_issue where id=p_order;
+ return jsonb_build_object('id',p_order,'status',v_ord.status,'delivery_issue',v_issue);
+end $$;
+
+create or replace function public.courier_push_locations(p_token_hash text,p_run uuid,p_points jsonb) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare d courier_devices; v_run delivery_runs; v_accepted integer:=0; v_lat double precision; v_lng double precision; v_acc real; v_rec timestamptz;
+begin
+ d:=courier_auth(p_token_hash);
+ perform courier_assert_open(d.restaurant_id);
+ if restaurant_plan(d.restaurant_id)<>'profissional' then raise exception 'TRACKING_NOT_IN_PLAN'; end if;
+ if p_points is null or jsonb_typeof(p_points)<>'array' or jsonb_array_length(p_points)>50 then raise exception 'INVALID_INPUT'; end if;
+ -- Run first (shared), then the courier row below: same order as apply_order_transition (run, orders, courier).
+ select * into v_run from delivery_runs where id=p_run and restaurant_id=d.restaurant_id and courier_id=d.courier_id for share;
+ if not found then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ if v_run.status<>'em_rota' then raise exception 'RUN_NOT_ACTIVE'; end if;
+ if d.last_push_at is not null and d.last_push_at>now()-interval '3 seconds' then raise exception 'LOCATION_THROTTLED'; end if;
+ update courier_devices set last_push_at=now() where id=d.id;
+ with raw as (
+  select x.lat,x.lng,x.accuracy_m,x.recorded_at from jsonb_to_recordset(p_points) as x(lat double precision,lng double precision,accuracy_m real,recorded_at timestamptz)
+ ), ok as (
+  -- Only between "Saí" and now, at most 2 h old, at most 1 min in the future.
+  select lat,lng,case when accuracy_m>=0 then accuracy_m end accuracy_m,recorded_at from raw
+  where lat between -90 and 90 and lng between -180 and 180 and recorded_at is not null
+   and recorded_at<=now()+interval '1 minute' and recorded_at>=now()-interval '2 hours' and recorded_at>=coalesce(v_run.started_at,now())
+ ), ins as (
+  insert into courier_locations(run_id,restaurant_id,courier_id,lat,lng,accuracy_m,recorded_at)
+  select p_run,d.restaurant_id,d.courier_id,lat,lng,accuracy_m,recorded_at from ok returning 1
+ )
+ select (select count(*) from ins), l.lat, l.lng, l.accuracy_m, l.recorded_at
+  into v_accepted, v_lat, v_lng, v_acc, v_rec
+ from (select 1) one left join lateral (select * from ok order by recorded_at desc limit 1) l on true;
+ if v_rec is not null then
+  update couriers set last_lat=v_lat,last_lng=v_lng,last_accuracy_m=v_acc,last_seen_at=v_rec
+   where id=d.courier_id and restaurant_id=d.restaurant_id and (last_seen_at is null or last_seen_at<v_rec);
+ end if;
+ return jsonb_build_object('accepted',v_accepted);
+end $$;
+
+do $$ declare f text; begin
+ foreach f in array array[
+  'courier_auth(text)','courier_assert_open(uuid)','courier_pair(text,text,text,text)','courier_me(text)','courier_start_run(text,uuid)',
+  'courier_finish_order(text,uuid,text,text)','courier_push_locations(text,uuid,jsonb)'] loop
+  execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  execute format('grant execute on function public.%s to service_role', f);
  end loop;
 end $$;

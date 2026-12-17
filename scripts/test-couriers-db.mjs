@@ -455,5 +455,244 @@ await ok("rules and location saved by owner only", async () => {
   assert.deepEqual([r.la, r.lo], [null, null]);
 });
 
+
+// ---- Task 3: courier device functions ----
+const hex = (c) => c.repeat(64).slice(0, 64);
+const tk = (n) => "f".repeat(60) + String(n).padStart(4, "0");
+const setBilling = async (rest, plan, status) => {
+  await root();
+  await db.query("update restaurant_billing set plan=$2,status=$3 where restaurant_id=$1", [rest, plan, status]);
+};
+// courier + device (token hex(ch)) + optional run with n orders in the given status
+async function rig(ch, { runStatus = "atribuida", n = 1, rest = a } = {}) {
+  await root();
+  const c = (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Rig '||$2,500) returning id", [rest, ch])).rows[0].id;
+  const dev = (await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,$3,'android') returning id", [c, rest, hex(ch)])).rows[0].id;
+  let run = null;
+  const orders = [];
+  if (runStatus) {
+    run = (await db.query("insert into delivery_runs(restaurant_id,courier_id,status,started_at) values($1,$2,$3,case when $3='em_rota' then now()-interval '1 hour' end) returning id", [rest, c, runStatus])).rows[0].id;
+    for (let i = 0; i < n; i++)
+      orders.push(await order({ run, fee: 500, status: runStatus === "em_rota" ? "saiu_para_entrega" : "pronto" }));
+  }
+  return { c, dev, run, orders, tok: hex(ch) };
+}
+const pt = (lat, lng, ago, extra = {}) => ({ lat, lng, accuracy_m: 5, recorded_at: new Date(Date.now() - ago * 1000).toISOString(), ...extra });
+const unthrottle = async (dev) => {
+  await root();
+  await db.query("update courier_devices set last_push_at=null where id=$1", [dev]);
+};
+
+await ok("blocked restaurant rejects courier actions", async () => {
+  // restaurant A is still 'pendente' (no subscription): billing does not allow operating
+  const r = await rig("1", { runStatus: "em_rota", n: 1 });
+  const r2 = await rig("2", { runStatus: "atribuida", n: 1 });
+  await rejects(() => rpc("courier_start_run", r2.tok, r2.run), "CLOSED");
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null), "CLOSED");
+  await rejects(() => rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(-23.5, -46.6, 5)])), "CLOSED");
+  assert.equal((await get("delivery_runs", r2.run)).status, "atribuida");
+  await setBilling(a, "profissional", "cortesia");
+});
+await ok("pair consumes code once", async () => {
+  await login(ownerA);
+  const cid = await rpc("save_courier", a, null, "Pareado", null, 400, true);
+  const { code } = await rpc("create_pairing_code", a, cid);
+  await root();
+  await db.query("update restaurants set menu_theme=jsonb_build_object('logo_url','https://x.test/l.png') where id=$1", [a]).catch(() => {});
+  const res = await rpc("courier_pair", code, tk(1), hex("9"), "android");
+  assert.equal(res.restaurant.id, a);
+  assert.equal(res.restaurant.name, "Casa A");
+  assert.equal(res.courier.id, cid);
+  assert.equal(res.courier.name, "Pareado");
+  assert.ok(res.device_id);
+  const dev = (await db.query("select token_hash,platform,courier_id from courier_devices where id=$1", [res.device_id])).rows[0];
+  assert.deepEqual([dev.token_hash, dev.platform, dev.courier_id], [tk(1), "android", cid]);
+  assert.equal((await rpc("courier_pair", code, tk(2), hex("9"), "android")).error, "PAIRING_CODE_INVALID");
+  assert.equal((await db.query("select 1 from courier_devices where token_hash=$1", [tk(2)])).rows.length, 0);
+  // expired code
+  await login(ownerA);
+  const { code: c2 } = await rpc("create_pairing_code", a, cid);
+  await root();
+  await db.query("update courier_pairing_codes set expires_at=now()-interval '1 second' where code=$1", [c2]);
+  assert.equal((await rpc("courier_pair", c2, tk(3), hex("9"), "web")).error, "PAIRING_CODE_INVALID");
+  assert.equal((await rpc("courier_pair", "000000", tk(3), hex("9"), "web")).error, "PAIRING_CODE_INVALID");
+  await rejects(() => rpc("courier_pair", c2, "short", hex("9"), "web"), "INVALID_INPUT");
+  await rejects(() => rpc("courier_pair", c2, tk(3), hex("9"), "ios"), "INVALID_INPUT");
+});
+await ok("pair rate limit after 10 attempts per ip", async () => {
+  await root();
+  for (let i = 0; i < 10; i++) assert.equal((await rpc("courier_pair", "111111", tk(4), hex("7"), "web")).error, "PAIRING_CODE_INVALID");
+  await rejects(() => rpc("courier_pair", "111111", tk(4), hex("7"), "web"), "RATE_LIMITED");
+  // a valid code from the limited ip is also refused; another ip is unaffected
+  await login(ownerA);
+  const cid = await rpc("save_courier", a, null, "Outro IP", null, 0, true);
+  const { code } = await rpc("create_pairing_code", a, cid);
+  await root();
+  await rejects(() => rpc("courier_pair", code, tk(4), hex("7"), "web"), "RATE_LIMITED");
+  assert.ok((await rpc("courier_pair", code, tk(4), hex("8"), "web")).device_id);
+});
+await ok("courier token isolation", async () => {
+  const mine = await rig("3", { runStatus: "em_rota", n: 1 });
+  await root();
+  const cb = (await db.query("insert into couriers(restaurant_id,name) values($1,'Bia') returning id", [otherRest])).rows[0].id;
+  const runB = (await db.query("insert into delivery_runs(restaurant_id,courier_id,status,started_at) values($1,$2,'em_rota',now()) returning id", [otherRest, cb])).rows[0].id;
+  const sB = (await db.query("insert into guest_sessions(restaurant_id,token_hash,expires_at) values($1,$2,now()+interval '1 day') returning id", [otherRest, hex("5")])).rows[0].id;
+  const ordB = (await db.query(
+    `insert into orders(restaurant_id,guest_session_id,customer_name,customer_phone,total_cents,status,idempotency_key,payload_hash,fulfillment,payment_method,run_id,courier_fee_cents)
+     values($1,$2,'Cli','11988887777',5000,'saiu_para_entrega',$3,'x','entrega','dinheiro',$4,500) returning id`,
+    [otherRest, sB, crypto.randomUUID(), runB])).rows[0].id;
+  await rejects(() => rpc("courier_start_run", mine.tok, runB), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_finish_order", mine.tok, ordB, "entregue", null), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_push_locations", mine.tok, runB, JSON.stringify([pt(1, 1, 5)])), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_me", hex("0")), "COURIER_TOKEN_INVALID");
+  // another courier of the same restaurant
+  const other = await rig("4", { runStatus: "em_rota", n: 1 });
+  await rejects(() => rpc("courier_finish_order", mine.tok, other.orders[0], "entregue", null), "COURIER_TOKEN_INVALID");
+  // revoked device
+  await login(ownerA);
+  await rpc("revoke_courier_device", a, mine.dev);
+  await root();
+  await rejects(() => rpc("courier_me", mine.tok), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_finish_order", mine.tok, mine.orders[0], "entregue", null), "COURIER_TOKEN_INVALID");
+  assert.equal((await get("orders", ordB)).status, "saiu_para_entrega");
+});
+await ok("courier_me shows only own open run and tracking flag by plan", async () => {
+  const r = await rig("5", { runStatus: "atribuida", n: 2 });
+  await root();
+  await db.query("update orders set payment_method='pix' where id=$1", [r.orders[0]]);
+  await db.query("insert into order_status_events(restaurant_id,order_id,status) values($1,$2,'aguardando_pagamento')", [a, r.orders[0]]);
+  await db.query("insert into order_addresses(order_id,restaurant_id,zone_id,zone_name,street,number,complement,reference) select $1,$2,id,'Centro','Rua Um','10','ap 2','portão azul' from delivery_zones where restaurant_id=$2 limit 1", [r.orders[0], a]).catch(() => {});
+  const me = await rpc("courier_me", r.tok);
+  assert.equal(me.restaurant.id, a);
+  assert.equal(me.courier.name, "Rig 5");
+  assert.equal(me.tracking, true);
+  assert.equal(me.run.id, r.run);
+  assert.equal(me.run.status, "atribuida");
+  assert.equal(me.run.orders.length, 2);
+  const o0 = me.run.orders.find((o) => o.id === r.orders[0]);
+  assert.equal(o0.pix_paid, true);
+  assert.equal(o0.payment_method, "pix");
+  assert.equal(me.run.orders.find((o) => o.id === r.orders[1]).pix_paid, false);
+  for (const k of ["number", "status", "customer_name", "customer_phone", "street", "address_number", "complement", "reference", "zone_name", "total_cents", "change_for_cents", "delivery_issue"])
+    assert.ok(k in o0, k);
+  await setBilling(a, "essencial", "ativo");
+  assert.equal((await rpc("courier_me", r.tok)).tracking, false);
+  await setBilling(a, "profissional", "cortesia");
+  const none = await rig("6", { runStatus: null });
+  assert.equal((await rpc("courier_me", none.tok)).run, null);
+  const done = await rig("7", { runStatus: "concluida", n: 1 });
+  assert.equal((await rpc("courier_me", done.tok)).run, null);
+  assert.ok((await get("courier_devices", r.dev)).last_used_at);
+});
+await ok("start moves all run orders out and records actor_courier_id", async () => {
+  const r = await rig("8", { runStatus: "atribuida", n: 2 });
+  const out = await rpc("courier_start_run", r.tok, r.run);
+  assert.ok(out);
+  assert.equal((await get("delivery_runs", r.run)).status, "em_rota");
+  for (const o of r.orders) assert.equal((await get("orders", o)).status, "saiu_para_entrega");
+  const ev = (await db.query("select count(*)::int n from order_status_events where order_id=any($1) and status='saiu_para_entrega' and actor_courier_id=$2", [r.orders, r.c])).rows[0].n;
+  assert.equal(ev, 2);
+  await rejects(() => rpc("courier_start_run", r.tok, r.run), "RUN_NOT_ACTIVE");
+  const empty = await rig("9", { runStatus: "atribuida", n: 1 });
+  await root();
+  await db.query("update delivery_runs set status='concluida' where id=$1", [empty.run]);
+  await rejects(() => rpc("courier_start_run", empty.tok, empty.run), "RUN_NOT_ACTIVE");
+});
+await ok("finish entregue closes run when last order ends", async () => {
+  const r = await rig("a", { runStatus: "em_rota", n: 2 });
+  await rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null);
+  const o = await get("orders", r.orders[0]);
+  assert.equal(o.status, "entregue");
+  assert.ok(o.delivered_at);
+  assert.equal((await get("delivery_runs", r.run)).status, "em_rota");
+  const ev = (await db.query("select actor_courier_id from order_status_events where order_id=$1 and status='entregue'", [r.orders[0]])).rows[0];
+  assert.equal(ev.actor_courier_id, r.c);
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null), "RUN_NOT_ACTIVE");
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[1], "talvez", null), "INVALID_INPUT");
+  await rpc("courier_finish_order", r.tok, r.orders[1], "entregue", null);
+  const run = await get("delivery_runs", r.run);
+  assert.equal(run.status, "concluida");
+  assert.ok(run.finished_at);
+  const atribuida = await rig("b", { runStatus: "atribuida", n: 1 });
+  await rejects(() => rpc("courier_finish_order", atribuida.tok, atribuida.orders[0], "entregue", null), "RUN_NOT_ACTIVE");
+});
+await ok("problema keeps status and stores reason", async () => {
+  const r = await rig("c", { runStatus: "em_rota", n: 1 });
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "problema", " ab "), "INVALID_INPUT");
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "problema", "x".repeat(201)), "INVALID_INPUT");
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "problema", null), "INVALID_INPUT");
+  await rpc("courier_finish_order", r.tok, r.orders[0], "problema", "  Cliente ausente  ");
+  const o = await get("orders", r.orders[0]);
+  assert.equal(o.status, "saiu_para_entrega");
+  assert.equal(o.delivery_issue, "Cliente ausente");
+  assert.equal((await get("delivery_runs", r.run)).status, "em_rota");
+  const me = await rpc("courier_me", r.tok);
+  assert.equal(me.run.orders[0].delivery_issue, "Cliente ausente");
+});
+await ok("push keeps newest point", async () => {
+  const r = await rig("d", { runStatus: "em_rota", n: 1 });
+  const res = await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(1, 1, 20), pt(3, 3, 5), pt(2, 2, 10)]));
+  assert.equal(res.accepted, 3);
+  let c = await get("couriers", r.c);
+  assert.deepEqual([c.last_lat, c.last_lng], [3, 3]);
+  assert.ok(c.last_seen_at);
+  assert.equal((await db.query("select count(*)::int n from courier_locations where run_id=$1", [r.run])).rows[0].n, 3);
+  // an older batch does not move the courier back
+  await unthrottle(r.dev);
+  await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(9, 9, 60)]));
+  c = await get("couriers", r.c);
+  assert.deepEqual([c.last_lat, c.last_lng], [3, 3]);
+  await unthrottle(r.dev);
+  await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(4, 4, 1)]));
+  assert.equal((await get("couriers", r.c)).last_lat, 4);
+});
+await ok("push drops old, future and off-run points", async () => {
+  const r = await rig("e", { runStatus: "em_rota", n: 1 });
+  await root();
+  await db.query("update delivery_runs set started_at=now()-interval '1 hour' where id=$1", [r.run]);
+  const res = await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([
+    pt(1, 1, 3 * 3600),
+    pt(2, 2, 1.5 * 3600),
+    pt(3, 3, -3600),
+    pt(95, 1, 10),
+    pt(5, 5, 30),
+  ]));
+  assert.equal(res.accepted, 1);
+  assert.equal((await db.query("select lat from courier_locations where run_id=$1", [r.run])).rows[0].lat, 5);
+  await unthrottle(r.dev);
+  await rejects(() => rpc("courier_push_locations", r.tok, r.run, JSON.stringify(Array.from({ length: 51 }, () => pt(1, 1, 5)))), "INVALID_INPUT");
+  await rejects(() => rpc("courier_push_locations", r.tok, r.run, JSON.stringify({ a: 1 })), "INVALID_INPUT");
+  // run not em_rota
+  const idle = await rig("f", { runStatus: "atribuida", n: 1 });
+  await rejects(() => rpc("courier_push_locations", idle.tok, idle.run, JSON.stringify([pt(1, 1, 5)])), "RUN_NOT_ACTIVE");
+  assert.equal((await db.query("select count(*)::int n from courier_locations where run_id=$1", [idle.run])).rows[0].n, 0);
+});
+await ok("push throttled under 3 s", async () => {
+  const r = await rig("0", { runStatus: "em_rota", n: 1 });
+  await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(1, 1, 5)]));
+  await rejects(() => rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(2, 2, 4)])), "LOCATION_THROTTLED");
+  await root();
+  await db.query("update courier_devices set last_push_at=now()-interval '4 seconds' where id=$1", [r.dev]);
+  assert.equal((await rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(2, 2, 4)]))).accepted, 1);
+});
+await ok("push rejected on essencial", async () => {
+  await setBilling(a, "essencial", "ativo");
+  const e = await rig("a1", { runStatus: "em_rota", n: 1 });
+  await rejects(() => rpc("courier_push_locations", e.tok, e.run, JSON.stringify([pt(1, 1, 5)])), "TRACKING_NOT_IN_PLAN");
+  assert.equal((await db.query("select count(*)::int n from courier_locations where run_id=$1", [e.run])).rows[0].n, 0);
+  // essencial still delivers
+  await rpc("courier_finish_order", e.tok, e.orders[0], "entregue", null);
+  await setBilling(a, "profissional", "cortesia");
+});
+await ok("courier RPCs are service_role only", async () => {
+  for (const role of ["authenticated", "anon"]) {
+    await root();
+    await db.exec(`set role ${role}`);
+    await rejects(() => rpc("courier_me", hex("1")), "permission denied");
+    await rejects(() => rpc("courier_pair", "123456", hex("1"), hex("1"), "web"), "permission denied");
+  }
+  await root();
+});
+
 await root();
 console.log(`${count} courier DB tests passed`);
