@@ -224,7 +224,7 @@ grant execute on function public.advance_order(uuid,uuid,text,text,text,integer)
 
 create or replace function public.save_courier(p_restaurant uuid,p_id uuid,p_name text,p_phone text,p_fee integer,p_active boolean) returns uuid
 language plpgsql security definer set search_path=public as $$
-declare v_name text:=trim(coalesce(p_name,'')); v_phone text:=nullif(trim(coalesce(p_phone,'')),''); v_id uuid;
+declare v_name text:=trim(coalesce(p_name,'')); v_phone text:=nullif(trim(coalesce(p_phone,'')),''); v_id uuid; v_cur couriers;
 begin
  if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
  if length(v_name) not between 2 and 60 or p_fee is null or p_fee not between 0 and 100000
@@ -232,8 +232,13 @@ begin
  if p_id is null then
   insert into couriers(restaurant_id,name,phone,fee_cents,active) values(p_restaurant,v_name,v_phone,p_fee,p_active) returning id into v_id;
  else
-  update couriers set name=v_name,phone=v_phone,fee_cents=p_fee,active=p_active where id=p_id and restaurant_id=p_restaurant returning id into v_id;
-  if v_id is null then raise exception 'INVALID_INPUT'; end if;
+  select * into v_cur from couriers where id=p_id and restaurant_id=p_restaurant for update;
+  if not found then raise exception 'INVALID_INPUT'; end if;
+  -- An anonymised (removed) courier stays removed.
+  if v_cur.name='Entregador removido' and v_cur.phone is null and not v_cur.active then raise exception 'INVALID_INPUT'; end if;
+  if not p_active and exists(select 1 from delivery_runs where courier_id=p_id and restaurant_id=p_restaurant and status in ('atribuida','em_rota')) then raise exception 'COURIER_BUSY'; end if;
+  update couriers set name=v_name,phone=v_phone,fee_cents=p_fee,active=p_active where id=p_id;
+  v_id:=p_id;
  end if;
  return v_id;
 end $$;
@@ -449,13 +454,14 @@ language plpgsql security definer set search_path=public as $$
 declare d courier_devices; v_run delivery_runs; v_pre uuid; v_ord orders; v_issue text:=trim(coalesce(p_reason,''));
 begin
  d:=courier_auth(p_token_hash);
- perform courier_assert_open(d.restaurant_id);
+ -- Deliberately NOT gated by courier_assert_open: food already out must be markable as delivered even when billing blocks new work.
  if p_result is null or p_result not in ('entregue','problema') then raise exception 'INVALID_INPUT'; end if;
  if p_result='problema' and length(v_issue) not between 3 and 200 then raise exception 'INVALID_INPUT'; end if;
  select run_id into v_pre from orders where id=p_order and restaurant_id=d.restaurant_id;
- if v_pre is null then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ -- The device is valid here, so a missing/foreign/returned-to-store order is a stale screen (409), never a token failure (401).
+ if v_pre is null then raise exception 'RUN_NOT_ACTIVE'; end if;
  select * into v_run from delivery_runs where id=v_pre and restaurant_id=d.restaurant_id and courier_id=d.courier_id for update;
- if not found then raise exception 'COURIER_TOKEN_INVALID'; end if;
+ if not found then raise exception 'RUN_NOT_ACTIVE'; end if;
  if v_run.status<>'em_rota' then raise exception 'RUN_NOT_ACTIVE'; end if;
  perform 1 from orders where run_id=v_pre and restaurant_id=d.restaurant_id order by id for update;
  select * into v_ord from orders where id=p_order and restaurant_id=d.restaurant_id;

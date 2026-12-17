@@ -109,7 +109,11 @@ export default function DeliveriesScreen({ onUnpaired, onPrivacy }: { onUnpaired
     };
   }, [refresh]);
 
-  const fail = (e: unknown) => Alert.alert("Ops", e instanceof Error ? e.message : "Algo deu errado.");
+  const fail = (e: unknown) => {
+    Alert.alert("Ops", e instanceof Error ? e.message : "Algo deu errado.");
+    // Stale screen (409): reload the run; the pairing stays.
+    if (e instanceof ApiError && e.status === 409) void refresh();
+  };
 
   async function begin() {
     const run = meRef.current?.run;

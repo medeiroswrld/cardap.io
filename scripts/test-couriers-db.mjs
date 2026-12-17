@@ -488,7 +488,9 @@ await ok("blocked restaurant rejects courier actions", async () => {
   const r = await rig("1", { runStatus: "em_rota", n: 1 });
   const r2 = await rig("2", { runStatus: "atribuida", n: 1 });
   await rejects(() => rpc("courier_start_run", r2.tok, r2.run), "CLOSED");
-  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null), "CLOSED");
+  // finishing is exempt: food already out must be markable as delivered even when billing blocks new work
+  await rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null);
+  assert.equal((await get("orders", r.orders[0])).status, "entregue");
   await rejects(() => rpc("courier_push_locations", r.tok, r.run, JSON.stringify([pt(-23.5, -46.6, 5)])), "CLOSED");
   assert.equal((await get("delivery_runs", r2.run)).status, "atribuida");
   await setBilling(a, "profissional", "cortesia");
@@ -542,12 +544,12 @@ await ok("courier token isolation", async () => {
      values($1,$2,'Cli','11988887777',5000,'saiu_para_entrega',$3,'x','entrega','dinheiro',$4,500) returning id`,
     [otherRest, sB, crypto.randomUUID(), runB])).rows[0].id;
   await rejects(() => rpc("courier_start_run", mine.tok, runB), "COURIER_TOKEN_INVALID");
-  await rejects(() => rpc("courier_finish_order", mine.tok, ordB, "entregue", null), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_finish_order", mine.tok, ordB, "entregue", null), "RUN_NOT_ACTIVE");
   await rejects(() => rpc("courier_push_locations", mine.tok, runB, JSON.stringify([pt(1, 1, 5)])), "COURIER_TOKEN_INVALID");
   await rejects(() => rpc("courier_me", hex("0")), "COURIER_TOKEN_INVALID");
   // another courier of the same restaurant
   const other = await rig("4", { runStatus: "em_rota", n: 1 });
-  await rejects(() => rpc("courier_finish_order", mine.tok, other.orders[0], "entregue", null), "COURIER_TOKEN_INVALID");
+  await rejects(() => rpc("courier_finish_order", mine.tok, other.orders[0], "entregue", null), "RUN_NOT_ACTIVE");
   // revoked device
   await login(ownerA);
   await rpc("revoke_courier_device", a, mine.dev);
@@ -555,6 +557,32 @@ await ok("courier token isolation", async () => {
   await rejects(() => rpc("courier_me", mine.tok), "COURIER_TOKEN_INVALID");
   await rejects(() => rpc("courier_finish_order", mine.tok, mine.orders[0], "entregue", null), "COURIER_TOKEN_INVALID");
   assert.equal((await get("orders", ordB)).status, "saiu_para_entrega");
+});
+await ok("deactivating a courier with an open run is COURIER_BUSY; inactive device is rejected; removed stays removed", async () => {
+  const r = await rig("f2", { runStatus: "atribuida", n: 1 });
+  await login(ownerA);
+  await rejects(() => rpc("save_courier", a, r.c, "Novo nome", null, 500, false), "COURIER_BUSY");
+  assert.equal((await get("couriers", r.c)).active, true);
+  await rpc("save_courier", a, r.c, "Novo nome", null, 500, true);
+  await root();
+  const idle = await mk("Idle");
+  await login(ownerA);
+  await rpc("save_courier", a, idle, "Idle", null, 500, false);
+  await root();
+  await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,$3,'web')", [idle, a, hex("c7")]);
+  await rejects(() => rpc("courier_me", hex("c7")), "COURIER_TOKEN_INVALID");
+  const gone = await mk("Sumido");
+  await login(ownerA);
+  await rpc("remove_courier", a, gone);
+  await rejects(() => rpc("save_courier", a, gone, "Volta", null, 500, true), "INVALID_INPUT");
+});
+await ok("stale finish after the order left the run is 409, not a token failure", async () => {
+  const r = await rig("f1", { runStatus: "em_rota", n: 2 });
+  await root();
+  await db.query("update orders set run_id=null where id=$1", [r.orders[0]]);
+  await rejects(() => rpc("courier_finish_order", r.tok, r.orders[0], "entregue", null), "RUN_NOT_ACTIVE");
+  await rejects(() => rpc("courier_finish_order", r.tok, crypto.randomUUID(), "entregue", null), "RUN_NOT_ACTIVE");
+  await rpc("courier_me", r.tok); // device still valid
 });
 await ok("courier_me shows only own open run and tracking flag by plan", async () => {
   const r = await rig("5", { runStatus: "atribuida", n: 2 });

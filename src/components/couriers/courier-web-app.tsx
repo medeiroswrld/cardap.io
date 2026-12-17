@@ -509,7 +509,11 @@ function Deliveries({
       return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onRevoked();
-      else setError(e instanceof Error ? e.message : "Não foi possível concluir.");
+      else {
+        setError(e instanceof Error ? e.message : "Não foi possível concluir.");
+        // Stale screen (409): refresh the run, but keep the message and the pairing.
+        if (e instanceof ApiError && e.status === 409) void load().then(() => setError(e.message));
+      }
       return false;
     } finally {
       setBusy(false);
