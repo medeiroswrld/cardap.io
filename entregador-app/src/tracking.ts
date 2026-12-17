@@ -54,8 +54,12 @@ export async function requestLocationPermissions(): Promise<TrackingMode> {
 /** Android 13+: without this the foreground-service notification is hidden. Returns false when denied. */
 export async function requestNotificationPermission(): Promise<boolean> {
   if (Platform.OS !== "android" || Number(Platform.Version) < 33) return true;
-  const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
-  return res === PermissionsAndroid.RESULTS.GRANTED;
+  try {
+    const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+    return res === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false; // never block the run on this
+  }
 }
 
 /** Same as above without prompting (to resume after the app restarts). */
