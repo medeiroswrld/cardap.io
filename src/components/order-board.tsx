@@ -69,6 +69,7 @@ export function OrderBoard({
   const [couriers, setCouriers] = useState<BoardCourier[]>([]);
   const [dispatching, setDispatching] = useState<RealOrder | null>(null);
   const [acting, setActing] = useState("");
+  const [confirmReturn, setConfirmReturn] = useState<string | null>(null);
   const { alerts } = useCourierAlerts(restaurantId, trackingEnabled);
   const loadCouriers = useCallback(async () => {
     try {
@@ -259,17 +260,36 @@ export function OrderBoard({
                             >
                               Tentar de novo
                             </Button>
-                            <Button
-                              variant="outline"
-                              disabled={busy || !!acting}
-                              onClick={() =>
-                                void act(`return:${order.id}`, async () => {
-                                  await change(order, "pronto", issue);
-                                })
-                              }
-                            >
-                              Voltar para a loja
-                            </Button>
+                            {confirmReturn === order.id ? (
+                              <div className="notice" role="alertdialog" aria-label={`Confirmar voltar pedido #${order.number} para a loja`}>
+                                <p>Voltar o pedido #{order.number} para a loja? Ele sai da rota do entregador.</p>
+                                <div className="connected-order-actions">
+                                  <Button
+                                    variant="outline"
+                                    disabled={busy || !!acting}
+                                    onClick={() => {
+                                      setConfirmReturn(null);
+                                      void act(`return:${order.id}`, async () => {
+                                        await change(order, "pronto", issue);
+                                      });
+                                    }}
+                                  >
+                                    Sim, voltar para a loja
+                                  </Button>
+                                  <Button variant="ghost" onClick={() => setConfirmReturn(null)}>
+                                    Manter na rota
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : (
+                              <Button
+                                variant="outline"
+                                disabled={busy || !!acting}
+                                onClick={() => setConfirmReturn(order.id)}
+                              >
+                                Voltar para a loja
+                              </Button>
+                            )}
                             <Button
                               variant="ghost"
                               disabled={busy || !!acting}

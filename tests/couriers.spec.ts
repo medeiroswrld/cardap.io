@@ -313,6 +313,8 @@ test.describe("entregas na gestão", () => {
     await expect.poll(() => retried).toBe(1);
 
     await card.getByRole("button", { name: "Voltar para a loja" }).click();
+    await expect(card.getByText("Voltar o pedido #201 para a loja? Ele sai da rota do entregador.")).toBeVisible();
+    await card.getByRole("button", { name: "Sim, voltar para a loja" }).click();
     await expect.poll(() => patches.length).toBe(1);
     expect(patches[0]).toMatchObject({ status: "pronto", expected_status: "saiu_para_entrega", reason: "Cliente ausente" });
 

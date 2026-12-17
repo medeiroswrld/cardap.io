@@ -147,9 +147,14 @@ test("board: alerts for a card include the courier's no signal", () => {
     { kind: "sem_sinal", courierId: "c1" },
     { kind: "sem_sinal", courierId: "c9" },
   ];
-  assert.deepEqual(board.alertsForOrder(alerts, { id: "a", courier_id: "c1" }), ["atrasado", "sem_sinal"]);
-  assert.deepEqual(board.alertsForOrder(alerts, { id: "b", courier_id: "c1" }), ["problema", "sem_sinal"]);
+  const live = { courier_id: "c1", run_id: "r1", status: "saiu_para_entrega" };
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "a", ...live }), ["atrasado", "sem_sinal"]);
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "b", ...live }), ["problema", "sem_sinal"]);
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "p", ...live, status: "pronto" }), ["sem_sinal"]);
   assert.deepEqual(board.alertsForOrder(alerts, { id: "z", courier_id: null }), []);
+  // finished or returned orders of the same courier never carry the no-signal tag
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "d", ...live, status: "entregue" }), []);
+  assert.deepEqual(board.alertsForOrder(alerts, { id: "r", courier_id: "c1", run_id: null, status: "pronto" }), []);
 });
 
 test("board: new transitions", () => {

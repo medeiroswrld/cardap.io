@@ -98,7 +98,7 @@ Roteiro:
 8. [ ] Na gestão (Entregas, Ao vivo) a trilha cobre a rota inteira, sem buracos longos. Captura da trilha anexada: ______________________
 9. [ ] Modo avião por 2 minutos durante a rota: os pontos acumulados sobem ao voltar a internet.
 10. [ ] "Entreguei" no último pedido: a notificação some e a posição para de aparecer ao cliente.
-11. [ ] Negar "o tempo todo" numa segunda saída: o app avisa que só envia com o app aberto.
+11. [ ] Negar "o tempo todo" numa segunda saída (antes, revogar a permissão de localização do app nas configurações do Android, senão o aparelho reaproveita a permissão já dada): o app avisa que só envia com o app aberto.
 12. [ ] Revogar o celular na gestão: o app volta para a tela de parear.
 
 Observações: ______________________
@@ -107,7 +107,7 @@ Observações: ______________________
 
 Ordem:
 
-1. Aplicar `supabase/migrations/023_couriers.sql` no Supabase de produção ANTES do código.
+1. **Aplicar `supabase/migrations/023_couriers.sql` no Supabase de produção ANTES de publicar o código.** O código novo do quadro de pedidos e do acompanhamento do cliente seleciona `run_id` e embute `delivery_runs`, que só existem após a 023; sem ela, o quadro e o acompanhamento de pedidos quebram.
 2. Configurar na Vercel: `CRON_SECRET` (segredo longo e aleatório, usado pelo cron diário de limpeza), `NEXT_PUBLIC_MAP_TILES_URL` e `NEXT_PUBLIC_MAP_TILES_ATTRIBUTION` (provedor de mapas com termos que permitam o uso; sem isso o mapa não carrega). `NEXT_PUBLIC_*` entram no build: refazer o deploy depois de definir.
 3. Publicar o site; testar despacho e o link `/e` num celular.
 4. Gerar o APK, concluir o teste manual acima no Android real e só então publicar o link em `/entregador`.

@@ -88,11 +88,16 @@ export function canUnassign(order: BoardOrder) {
 export type CardAlert = { kind: "atrasado" | "sem_sinal" | "problema"; courierId: string; orderId?: string };
 
 // Alerts that belong on one card: its own (late, problem) plus the courier's "sem sinal".
-export function alertsForOrder(alerts: CardAlert[], order: { id: string; courier_id?: string | null }) {
+// The courier tag only applies to cards still in an open run (pronto/saiu_para_entrega with a run), never finished orders.
+export function alertsForOrder(
+  alerts: CardAlert[],
+  order: { id: string; courier_id?: string | null; status?: string; run_id?: string | null },
+) {
   const kinds = new Set<CardAlert["kind"]>();
+  const inOpenRun = !!order.run_id && (order.status === "pronto" || order.status === "saiu_para_entrega");
   for (const a of alerts) {
     if (a.orderId === order.id) kinds.add(a.kind);
-    else if (a.kind === "sem_sinal" && a.courierId === order.courier_id) kinds.add(a.kind);
+    else if (a.kind === "sem_sinal" && inOpenRun && a.courierId === order.courier_id) kinds.add(a.kind);
   }
   return [...kinds];
 }
