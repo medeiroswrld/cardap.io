@@ -49,6 +49,14 @@ export const apiErrorMessages: Record<string, string> = {
   WEAK_PASSWORD: "Essa senha é fraca ou muito comum. Use pelo menos 8 caracteres, misturando letras e números.",
   UNAUTHORIZED: "Sua sessão expirou. Atualize a página e tente novamente.",
   GUEST_SESSION_EXPIRED: "Sua sessão expirou. Atualize a página e tente novamente.",
+  COURIER_TOKEN_INVALID: "Este aparelho não está mais conectado. Peça um novo código ao restaurante.",
+  PAIRING_CODE_INVALID: "Código inválido ou expirado. Peça um novo código ao restaurante.",
+  RUN_NOT_ACTIVE: "Esta saída não está mais ativa. Atualize a tela.",
+  ORDER_NOT_DISPATCHABLE: "Este pedido não pode ser despachado agora. Atualize a lista.",
+  COURIER_BUSY: "Este entregador já tem uma saída em andamento.",
+  ALREADY_SETTLED: "Este dia já foi acertado para este entregador.",
+  LOCATION_THROTTLED: "Localização enviada muito rápido. Aguarde alguns segundos.",
+  TRACKING_NOT_IN_PLAN: "O rastreamento está disponível no plano Profissional.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };

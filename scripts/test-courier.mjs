@@ -91,3 +91,17 @@ test("order flow: cancel from pronto, return to store only when out", () => {
   assert.equal(flow.canReturnToStore("saiu_para_entrega"), true);
   assert.equal(flow.canReturnToStore("pronto"), false);
 });
+
+test("bearer parsing rejects missing/short tokens", () => {
+  const auth = load("src/lib/courier-auth.ts");
+  const token = "A".repeat(43);
+  assert.equal(auth.parseBearer(`Bearer ${token}`), token);
+  assert.equal(auth.parseBearer(null), null);
+  assert.equal(auth.parseBearer(""), null);
+  assert.equal(auth.parseBearer("Bearer "), null);
+  assert.equal(auth.parseBearer(`Bearer ${"A".repeat(42)}`), null);
+  assert.equal(auth.parseBearer(`Bearer ${"A".repeat(44)}`), null);
+  assert.equal(auth.parseBearer(`Bearer ${"A".repeat(42)}!`), null);
+  assert.equal(auth.parseBearer(`Basic ${token}`), null);
+  assert.equal(auth.parseBearer(token), null);
+});

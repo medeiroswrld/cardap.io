@@ -5,6 +5,8 @@ import { z } from "zod";
 import { requireMember, serviceClient } from "@/lib/supabase/server";
 import { apiError, checkOrigin, hash, noStore } from "@/lib/server-security";
 import { withOrderAddress } from "@/lib/embed";
+import { courierForCustomer } from "@/lib/courier";
+import { restaurantPlan } from "@/lib/billing-server";
 import { orderTxid, pixPayload, pixReceiptLink } from "@/lib/pix";
 type Context = { params: Promise<{ id: string; orderId: string }> };
 async function handleGET(_request: Request, { params }: Context) {
@@ -27,7 +29,7 @@ async function handleGET(_request: Request, { params }: Context) {
     const { data, error } = await client
       .from("orders")
       .select(
-        "id,number,table_id,status,fulfillment,delivery_fee_cents,payment_method,change_for_cents,coupon_code,discount_cents,total_cents,created_at,estimate_minutes,cancellation_reason,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at)",
+        "id,number,table_id,status,fulfillment,delivery_fee_cents,payment_method,change_for_cents,coupon_code,discount_cents,total_cents,created_at,estimate_minutes,cancellation_reason,run_id,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at)",
       )
       .eq("restaurant_id", id)
       .eq("guest_session_id", session.id)
@@ -74,9 +76,32 @@ async function handleGET(_request: Request, { params }: Context) {
           : null,
       };
     }
+    // Courier only while this guest's order is out for delivery in an active run; first name and last position, never phone.
+    let courier: ReturnType<typeof courierForCustomer> = null;
+    if (data.status === "saiu_para_entrega" && data.run_id) {
+      const { data: run, error: runError } = await client
+        .from("delivery_runs")
+        .select("status,couriers(name,last_lat,last_lng,last_seen_at)")
+        .eq("restaurant_id", id)
+        .eq("id", data.run_id)
+        .maybeSingle();
+      if (runError) logFailure(runError, "supabase.orders");
+      const person = Array.isArray(run?.couriers) ? run.couriers[0] : run?.couriers;
+      if (run && person) {
+        courier = courierForCustomer({
+          status: data.status,
+          runStatus: run.status,
+          plan: await restaurantPlan(id, client),
+          courier: person,
+        });
+      }
+    }
+    const { run_id: _runId, ...order } = data;
+    void _runId;
     return Response.json(
       {
-        ...withOrderAddress(data),
+        ...withOrderAddress(order),
+        courier,
         ...(payment ?? {}),
         google_review_url: restaurant?.google_review_url || "",
         feedback_enabled: restaurant?.feedback_enabled ?? true,

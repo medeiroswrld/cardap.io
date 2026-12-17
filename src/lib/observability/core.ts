@@ -99,6 +99,14 @@ export const errorCodes = [
   "ASAAS_REJECTED",
   "HUMAN_CHECK_FAILED",
   "HUMAN_CHECK_UNAVAILABLE",
+  "COURIER_TOKEN_INVALID",
+  "PAIRING_CODE_INVALID",
+  "RUN_NOT_ACTIVE",
+  "ORDER_NOT_DISPATCHABLE",
+  "COURIER_BUSY",
+  "ALREADY_SETTLED",
+  "LOCATION_THROTTLED",
+  "TRACKING_NOT_IN_PLAN",
   "23505",
   "42501",
   "PGRST116",
@@ -132,6 +140,12 @@ const routes = new Set([
   "/api/billing/founders",
   "/api/catalog/[slug]",
   "/auth/confirm",
+  "/api/courier/pair",
+  "/api/courier/me",
+  "/api/courier/runs/[runId]/start",
+  "/api/courier/orders/[orderId]/finish",
+  "/api/courier/locations",
+  "/api/cron/purge-courier-locations",
   ...[
     "catalog",
     "workspace",
@@ -159,6 +173,16 @@ const routes = new Set([
     "finance/bills",
     "finance/fees",
     "billing",
+    "couriers",
+    "couriers/[courierId]",
+    "couriers/[courierId]/pairing-code",
+    "couriers/[courierId]/devices/[deviceId]",
+    "couriers/live",
+    "couriers/settlements",
+    "runs",
+    "orders/[orderId]/delivery-issue",
+    "courier-settings",
+    "period",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);
 export function safeAction(method: string, route: string) {
@@ -229,12 +253,22 @@ export function errorCode(error: unknown): ErrorCode {
 }
 export function errorStatus(code: ErrorCode) {
   if (code === "RATE_LIMIT_UNAVAILABLE") return 503;
-  if (code === "RATE_LIMITED") return 429;
-  if (code === "STATE_CONFLICT") return 409;
-  if (code === "ASAAS_REJECTED") return 502;
-  if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED"].includes(code)) return 401;
+  if (code === "RATE_LIMITED" || code === "LOCATION_THROTTLED") return 429;
   if (
-    ["FORBIDDEN", "ORIGIN_REJECTED", "FEEDBACK_DISABLED", "PLAN_REQUIRED", "42501"].includes(
+    [
+      "STATE_CONFLICT",
+      "RUN_NOT_ACTIVE",
+      "ORDER_NOT_DISPATCHABLE",
+      "COURIER_BUSY",
+      "ALREADY_SETTLED",
+    ].includes(code)
+  )
+    return 409;
+  if (code === "ASAAS_REJECTED") return 502;
+  if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED", "COURIER_TOKEN_INVALID"].includes(code))
+    return 401;
+  if (
+    ["FORBIDDEN", "ORIGIN_REJECTED", "FEEDBACK_DISABLED", "PLAN_REQUIRED", "TRACKING_NOT_IN_PLAN", "42501"].includes(
       code,
     )
   )
@@ -281,6 +315,7 @@ export function errorStatus(code: ErrorCode) {
       "AUTH_REJECTED",
       "VIDEO_UPLOAD_INCOMPLETE",
       "HUMAN_CHECK_FAILED",
+      "PAIRING_CODE_INVALID",
     ].includes(code)
   )
     return 400;
