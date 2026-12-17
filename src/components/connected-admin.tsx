@@ -48,6 +48,9 @@ import { VideoMetrics } from "./video-metrics";
 import { ProductOptionsAdmin } from "./product-options-admin";
 import { OrderBoard } from "./order-board";
 import { DeliverySettings } from "./delivery-settings";
+import { LiveDeliveries } from "./couriers/live-deliveries";
+import { CouriersAdmin } from "./couriers/couriers-admin";
+import { CourierSettlement } from "./couriers/courier-settlement";
 import { MenuThemeSettings } from "./menu-theme-settings";
 import { PixSettings } from "./pix-settings";
 import { BagSuggestionsSettings } from "./bag-suggestions-settings";
@@ -97,6 +100,9 @@ const pages = [
   ["cupons", "Cupons", Ticket],
   ["reconquistar", "Reconquistar", Megaphone],
   ["origem", "Origem", Compass],
+  ["ao_vivo", "Ao vivo", Truck],
+  ["entregadores", "Entregadores", Users],
+  ["acerto", "Acerto", Wallet],
   ["caixa", "Caixa do dia", Wallet],
   ["mes", "Resultado do mês", Wallet],
   ["contas", "Contas a pagar", Wallet],
@@ -512,7 +518,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
                 <>
                   <SettingsForm data={data} save={save} busy={busy} />
                   <MenuThemeSettings data={data} save={save} busy={busy} fullTheme={allows(plan, "theme_full")} onUpgrade={upgrade} />
-                  <DeliverySettings data={data} save={save} busy={busy} />
+                  <DeliverySettings data={data} save={save} busy={busy} onCouriersChanged={() => void refresh()} />
                   <PixSettings data={data} save={save} busy={busy} />
                   {allows(plan, "finance") ? (
                     <PaymentFeesSettings restaurantId={id} save={save} busy={busy} />
@@ -548,6 +554,17 @@ export function ConnectedAdmin({ id }: { id: string }) {
                   <CustomersPanel restaurantId={id} save={save} onChanged={() => setCrmStamp((n) => n + 1)} />
                   <CampaignPanel restaurantId={id} staleStamp={crmStamp} />
                 </>
+              )}
+              {!lockedPage && page === "ao_vivo" && (
+                <LiveDeliveries
+                  restaurantId={id}
+                  restaurantName={data.restaurant.name}
+                  enabled={allows(plan, "courier_tracking")}
+                />
+              )}
+              {owner && page === "entregadores" && <CouriersAdmin restaurantId={id} />}
+              {owner && !lockedPage && page === "acerto" && (
+                <CourierSettlement restaurantId={id} timezone={data.restaurant.timezone} />
               )}
               {owner && !lockedPage && page === "caixa" && (
                 <FinanceCash

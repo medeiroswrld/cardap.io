@@ -31,6 +31,10 @@ export type RestaurantRow = {
   menu_start_view?: "lista" | "reels";
   table_ask_contact?: boolean;
   ifood_fee_percent?: number | string;
+  courier_fee_from_cash?: boolean;
+  courier_paid_failed_runs?: boolean;
+  location_lat?: number | null;
+  location_lng?: number | null;
 };
 export type DeliveryZone = {
   id: string;

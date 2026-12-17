@@ -17,6 +17,8 @@ export type LiveMapProps = {
   trails?: [number, number][][];
   height: number;
   fitKey: string;
+  // When set, a click on the map reports the point (used to place the restaurant pin).
+  onPick?: (lat: number, lng: number) => void;
 };
 
 const TILES_URL = process.env.NEXT_PUBLIC_MAP_TILES_URL;
@@ -49,11 +51,15 @@ function markerIcon(m: LiveMapMarker) {
   });
 }
 
-export default function LiveMapInner({ markers, trails, height, fitKey }: LiveMapProps) {
+export default function LiveMapInner({ markers, trails, height, fitKey, onPick }: LiveMapProps) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const layer = useRef<L.LayerGroup | null>(null);
   const lastFit = useRef<string | null>(null);
+  const pick = useRef(onPick);
+  useEffect(() => {
+    pick.current = onPick;
+  }, [onPick]);
 
   useEffect(() => {
     if (!TILES_URL || !host.current) return;
@@ -61,6 +67,7 @@ export default function LiveMapInner({ markers, trails, height, fitKey }: LiveMa
     L.tileLayer(TILES_URL, { attribution: ATTRIBUTION, maxZoom: 19 }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     m.setView([-14.2, -51.9], 4);
+    m.on("click", (e: L.LeafletMouseEvent) => pick.current?.(e.latlng.lat, e.latlng.lng));
     map.current = m;
     return () => {
       m.remove();

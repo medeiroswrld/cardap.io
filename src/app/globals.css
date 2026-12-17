@@ -6479,3 +6479,44 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .billing-choice input[type="radio"] { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; flex: none; }
 .billing-pay .form-stack input { max-width: 320px; }
 .inline-icon-text { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Entregas: ao vivo, entregadores, acerto, regras */
+.live-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); gap: 18px; align-items: start; }
+.live-grid > [role="alert"], .live-grid > [role="status"] { grid-column: 1 / -1; }
+.live-map { display: grid; gap: 8px; min-width: 0; }
+.live-list, .live-cards, .courier-list, .settlement-list { min-width: 0; }
+.live-cards, .courier-list, .settlement-list, .live-orders, .device-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.live-card, .courier-card, .settlement-card, .live-empty { padding: 16px 18px; display: grid; gap: 10px; align-content: start; }
+.live-empty h2 { font-size: 17px; margin: 0; }
+.live-empty p { margin: 0; color: var(--muted); font-size: 14px; }
+.live-card-head, .settlement-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.live-orders { gap: 0; }
+.live-order { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.live-order-zone { color: var(--muted); }
+.live-tag { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface-2); color: var(--text); }
+.live-tag-ok { background: var(--success-bg); color: var(--success-text); }
+.live-tag-warn { background: var(--warning-bg); color: var(--warning-text); }
+.live-tag-danger { background: var(--danger-bg); color: var(--danger-text); }
+.courier-list { gap: 14px; }
+.courier-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 10px 16px; }
+.courier-card-head small { display: block; margin-top: 4px; color: var(--muted); font-size: 13px; }
+.courier-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pairing-box { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.pairing-box > div { display: grid; gap: 4px; }
+.pairing-box img { border-radius: 8px; background: #fff; }
+.pairing-code { font-size: 2.6rem; font-weight: 800; letter-spacing: 0.18em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.device-list { gap: 0; font-size: 14px; }
+.device-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; border-top: 1px solid var(--border); }
+.settlement-text { margin: 0; font-size: 15px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.settlement-card .button { justify-self: start; }
+.courier-switch { display: flex; align-items: flex-start; gap: 14px; }
+.courier-switch .switch { margin-top: 3px; }
+.courier-switch p { margin: 4px 0 0; }
+.courier-switch strong { font-size: 14px; }
+.courier-settings h3 { font-size: 15px; margin: 14px 0 0; }
+@media (max-width: 900px) {
+  .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .pairing-code { font-size: 2.2rem; }
+}
+.live-card-head .field-help, .courier-card .field-help, .settlement-card .field-help, .live-grid .field-help, .courier-settings .field-help { font-size: 13px; line-height: 1.5; }
+.courier-settings h3 { font-weight: 700; }
