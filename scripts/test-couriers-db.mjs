@@ -694,5 +694,179 @@ await ok("courier RPCs are service_role only", async () => {
   await root();
 });
 
+// ---- Task 4: live view, settlement, purge ----
+const DAY = "2026-03-10";
+async function setRules(fromCash, paidFailed) {
+  await root();
+  await db.query("update restaurants set courier_fee_from_cash=$2,courier_paid_failed_runs=$3 where id=$1", [a, fromCash, paidFailed]);
+}
+// delivered/failed orders of one courier on DAY (restaurant tz America/Sao_Paulo, UTC-3)
+async function seedDay(c, { fee = 600, cash = [5000, 4000], card = [3000], failed = 1, at = "12:00:00-03" } = {}) {
+  await root();
+  const run = (await db.query("insert into delivery_runs(restaurant_id,courier_id,status,started_at,finished_at) values($1,$2,'concluida',now(),now()) returning id", [a, c])).rows[0].id;
+  const put = async (total, pay, status) => {
+    const o = await order({ run, fee, status });
+    await root();
+    await db.query("update orders set total_cents=$2,payment_method=$3,out_at=$5::timestamptz,delivered_at=case when $4='entregue' then $5::timestamptz end where id=$1", [o, total, pay, status, `${DAY} ${at}`]);
+    if (status === "cancelado")
+      await db.query("insert into order_status_events(restaurant_id,order_id,status,reason,created_at) values($1,$2,'cancelado','cliente ausente',$3::timestamptz)", [a, o, `${DAY} ${at}`]);
+    return o;
+  };
+  for (const t of cash) await put(t, "dinheiro", "entregue");
+  for (const t of card) await put(t, "cartao", "entregue");
+  for (let i = 0; i < failed; i++) await put(2000, "dinheiro", "cancelado");
+}
+const courierFee = async (name, fee = 600) => {
+  await root();
+  return (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,$2,$3) returning id", [a, name, fee])).rows[0].id;
+};
+const summaryOf = async (c, day = DAY) => (await rpc("courier_day_summary", a, day)).find((x) => x.courier_id === c);
+
+await ok("settlement four rule combinations", async () => {
+  await setBilling(a, "profissional", "cortesia");
+  const c = await courierFee("Acerto4");
+  await seedDay(c);
+  await login(ownerA);
+  const cases = [
+    [false, false, 1800, 9000],
+    [true, false, 1800, 7200],
+    [true, true, 2400, 6600],
+    [false, true, 2400, 9000],
+  ];
+  for (const [fc, pf, fees, ret] of cases) {
+    await setRules(fc, pf);
+    await login(ownerA);
+    const s = await summaryOf(c);
+    assert.equal(s.deliveries, 3);
+    assert.equal(s.failed_runs, 1);
+    assert.equal(s.fee_per_delivery_cents, 600);
+    assert.equal(s.cash_received_cents, 9000);
+    assert.equal(s.fees_cents, fees, `fees ${fc}/${pf}`);
+    assert.equal(s.cash_to_return_cents, ret, `return ${fc}/${pf}`);
+    assert.equal(s.settled, false);
+    assert.equal(s.settlement_id, null);
+  }
+  // settle with the last rules (false,true): stored rules survive a later rule change
+  const id = await rpc("settle_courier_day", a, c, DAY);
+  await setRules(true, false);
+  await login(ownerA);
+  const done = await summaryOf(c);
+  assert.equal(done.settled, true);
+  assert.equal(done.settlement_id, id);
+  assert.deepEqual([done.fees_cents, done.cash_to_return_cents], [2400, 9000]);
+  const st = await get("courier_settlements", id);
+  assert.deepEqual([st.fee_from_cash, st.paid_failed_runs, st.failed_runs, st.deliveries], [false, true, 1, 3]);
+  const fe = await get("finance_entries", st.finance_entry_id);
+  assert.equal(fe.amount_cents, 2400);
+  assert.equal(fe.category, "entregadores");
+  assert.equal(fe.kind, "expense");
+  assert.equal(fe.description, "Entregador Acerto4 10/03");
+  assert.equal(String(fe.entry_date.toISOString?.().slice(0, 10) ?? fe.entry_date), DAY);
+  assert.equal(String(fe.paid_at.toISOString?.().slice(0, 10) ?? fe.paid_at), DAY);
+  await setRules(false, true);
+});
+await ok("negative return when fees exceed cash", async () => {
+  await setRules(true, true);
+  const c = await courierFee("Negativo");
+  await seedDay(c, { cash: [1000], card: [3000, 3000], failed: 0 });
+  await login(ownerA);
+  const s = await summaryOf(c);
+  assert.equal(s.fees_cents, 1800);
+  assert.equal(s.cash_to_return_cents, -800);
+  await rpc("settle_courier_day", a, c, DAY);
+  assert.equal((await summaryOf(c)).cash_to_return_cents, -800);
+  await setRules(false, true);
+});
+await ok("no finance entry when fees are 0", async () => {
+  const c = await courierFee("Gratis", 0);
+  await seedDay(c, { fee: 0, cash: [2000], card: [], failed: 0 });
+  await login(ownerA);
+  const before = (await db.query("select count(*)::int n from finance_entries where restaurant_id=$1", [a])).rows[0].n;
+  const id = await rpc("settle_courier_day", a, c, DAY);
+  const st = await get("courier_settlements", id);
+  assert.equal(st.finance_entry_id, null);
+  assert.equal(st.fees_cents, 0);
+  assert.equal((await db.query("select count(*)::int n from finance_entries where restaurant_id=$1", [a])).rows[0].n, before);
+});
+await ok("second settle ALREADY_SETTLED, undo removes entry", async () => {
+  const c = await courierFee("Dupla");
+  await seedDay(c, { cash: [5000], card: [], failed: 0 });
+  await login(ownerA);
+  const id = await rpc("settle_courier_day", a, c, DAY);
+  await rejects(() => rpc("settle_courier_day", a, c, DAY), "ALREADY_SETTLED");
+  const st = await get("courier_settlements", id);
+  assert.ok(await get("finance_entries", st.finance_entry_id));
+  await login(staffA);
+  await rejects(() => rpc("undo_courier_settlement", a, id), "FORBIDDEN");
+  await rejects(() => rpc("settle_courier_day", a, c, "2026-03-11"), "FORBIDDEN");
+  await rejects(() => rpc("courier_day_summary", a, DAY), "FORBIDDEN");
+  await login(ownerA);
+  await rpc("undo_courier_settlement", a, id);
+  assert.equal(await get("courier_settlements", id), undefined);
+  assert.equal(await get("finance_entries", st.finance_entry_id), undefined);
+  assert.equal((await summaryOf(c)).settled, false);
+  const again = await rpc("settle_courier_day", a, c, DAY);
+  assert.notEqual(again, id);
+});
+await ok("day uses delivered_at local date", async () => {
+  const c = await courierFee("Noite");
+  await seedDay(c, { cash: [1000], card: [], failed: 0, at: "23:50:00-03" }); // 02:50Z next day
+  await login(ownerA);
+  assert.equal((await summaryOf(c, DAY)).deliveries, 1);
+  assert.equal((await summaryOf(c, "2026-03-11")).deliveries, 0);
+});
+await ok("live hides other restaurants and requires profissional", async () => {
+  const b = otherRest;
+  await root();
+  await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Outro Rest',500)", [b]);
+  await db.query("update restaurants set location_lat=-23.5,location_lng=-46.6 where id=$1", [a]);
+  const r = await rig("c1", { runStatus: "em_rota", n: 2 });
+  await db.query("update couriers set last_lat=-23.51,last_lng=-46.61,last_seen_at=now() where id=$1", [r.c]);
+  await db.query("update orders set estimate_minutes=30 where id=$1", [r.orders[0]]);
+  // 600 points, one run: trail is capped at 500, plus one old point (>24 h) that must be dropped
+  await db.query("insert into courier_locations(run_id,restaurant_id,courier_id,lat,lng,recorded_at) select $1,$2,$3,-23+i/10000.0,-46,now()-interval '1 hour'+i*interval '1 second' from generate_series(1,600) i", [r.run, a, r.c]);
+  await db.query("insert into courier_locations(run_id,restaurant_id,courier_id,lat,lng,recorded_at) values($1,$2,$3,1,1,now()-interval '25 hours')", [r.run, a, r.c]);
+  await login(staffA);
+  const live = await rpc("couriers_live", a);
+  assert.deepEqual(live.restaurant, { lat: -23.5, lng: -46.6 });
+  assert.ok(!live.couriers.some((x) => x.name === "Outro Rest"));
+  const mine = live.couriers.find((x) => x.id === r.c);
+  assert.equal(mine.run.id, r.run);
+  assert.equal(mine.run.status, "em_rota");
+  assert.equal(mine.run.orders.length, 2);
+  assert.equal(mine.run.orders[0].estimate_minutes, 30);
+  assert.ok("zone_name" in mine.run.orders[0] && "delivery_issue" in mine.run.orders[0] && mine.run.orders[0].number);
+  assert.ok(live.couriers.some((x) => x.run === null));
+  const trail = live.trails.find((t) => t.run_id === r.run);
+  assert.ok(trail.points.length <= 500 && trail.points.length > 250);
+  assert.ok(!trail.points.some((p) => p[0] === 1));
+  assert.deepEqual(trail.points[0], [-23 + 1 / 10000, -46]);
+  await rejects(() => rpc("couriers_live", b), "FORBIDDEN");
+  await anon();
+  await rejects(() => rpc("couriers_live", a), "permission denied");
+  await setBilling(a, "essencial", "ativo");
+  await login(ownerA);
+  await rejects(() => rpc("couriers_live", a), "PLAN_REQUIRED");
+  await rejects(() => rpc("courier_day_summary", a, DAY), "PLAN_REQUIRED");
+  await rejects(() => rpc("settle_courier_day", a, r.c, DAY), "PLAN_REQUIRED");
+  await setBilling(a, "profissional", "cortesia");
+});
+await ok("purge deletes only older than 30 days", async () => {
+  const r = await rig("c2", { runStatus: "em_rota", n: 1 });
+  await root();
+  await db.query("delete from courier_locations");
+  await db.query("insert into courier_locations(run_id,restaurant_id,courier_id,lat,lng,recorded_at,received_at) values($1,$2,$3,1,1,now(),now()-interval '31 days'),($1,$2,$3,2,2,now(),now()-interval '29 days'),($1,$2,$3,3,3,now(),now())", [r.run, a, r.c]);
+  for (const role of ["authenticated", "anon"]) {
+    await root();
+    await db.exec(`set role ${role}`);
+    await rejects(() => rpc("purge_courier_locations"), "permission denied");
+  }
+  await root();
+  await db.exec("set role service_role");
+  assert.equal(await rpc("purge_courier_locations"), 1);
+  await root();
+  assert.deepEqual((await db.query("select lat from courier_locations order by lat")).rows.map((x) => x.lat), [2, 3]);
+});
+
 await root();
 console.log(`${count} courier DB tests passed`);

@@ -510,3 +510,155 @@ do $$ declare f text; begin
   execute format('grant execute on function public.%s to service_role', f);
  end loop;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- Live view, settlement and purge.
+-- ---------------------------------------------------------------------------
+
+-- Plan gate shared by live view and settlement (checked after membership so outsiders learn nothing).
+create or replace function public.courier_require_tracking_plan(p_restaurant uuid) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if restaurant_plan(p_restaurant)<>'profissional' then raise exception 'PLAN_REQUIRED'; end if;
+end $$;
+
+-- Day figures of one courier, derived from orders. Day = restaurant-local calendar date of delivered_at
+-- (failed runs: of the cancellation event). A failed run is an order cancelled after out_at while still in a run.
+create or replace function public.courier_day_figures(p_restaurant uuid,p_courier uuid,p_day date,p_paid_failed boolean,p_fee_from_cash boolean)
+returns table(deliveries integer,failed_runs integer,fees_cents integer,cash_received_cents integer,cash_to_return_cents integer)
+language plpgsql stable security definer set search_path=public as $$
+declare tz text; v_del integer; v_fee_del bigint; v_cash bigint; v_failed integer; v_fee_failed bigint; v_fees bigint;
+begin
+ select timezone into tz from restaurants where id=p_restaurant;
+ select count(*),coalesce(sum(coalesce(o.courier_fee_cents,0)),0),coalesce(sum(o.total_cents) filter (where o.payment_method='dinheiro'),0)
+  into v_del,v_fee_del,v_cash
+ from orders o join delivery_runs r on r.id=o.run_id and r.restaurant_id=o.restaurant_id
+ where o.restaurant_id=p_restaurant and r.courier_id=p_courier and o.status='entregue' and o.delivered_at is not null
+  and (o.delivered_at at time zone tz)::date=p_day;
+ select count(*),coalesce(sum(coalesce(o.courier_fee_cents,0)),0) into v_failed,v_fee_failed
+ from orders o join delivery_runs r on r.id=o.run_id and r.restaurant_id=o.restaurant_id
+ where o.restaurant_id=p_restaurant and r.courier_id=p_courier and o.status='cancelado' and o.out_at is not null
+  and (select (max(e.created_at) at time zone tz)::date from order_status_events e where e.order_id=o.id and e.status='cancelado')=p_day;
+ v_fees:=v_fee_del+case when p_paid_failed then v_fee_failed else 0 end;
+ return query select v_del,v_failed,v_fees::integer,v_cash::integer,(v_cash-case when p_fee_from_cash then v_fees else 0 end)::integer;
+end $$;
+revoke all on function public.courier_require_tracking_plan(uuid) from public, anon, authenticated;
+revoke all on function public.courier_day_figures(uuid,uuid,date,boolean,boolean) from public, anon, authenticated;
+
+create or replace function public.couriers_live(p_restaurant uuid) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare v_rest restaurants; v_couriers jsonb; v_trails jsonb;
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ perform courier_require_tracking_plan(p_restaurant);
+ select * into v_rest from restaurants where id=p_restaurant;
+ select coalesce(jsonb_agg(jsonb_build_object(
+   'id',c.id,'name',c.name,'last_lat',c.last_lat,'last_lng',c.last_lng,'last_seen_at',c.last_seen_at,
+   'run',(select jsonb_build_object('id',r.id,'status',r.status,'started_at',r.started_at,'orders',coalesce((
+      select jsonb_agg(jsonb_build_object('id',o.id,'number',o.number,'status',o.status,'zone_name',a.zone_name,
+        'created_at',o.created_at,'estimate_minutes',o.estimate_minutes,'out_at',o.out_at,'delivery_issue',o.delivery_issue) order by o.created_at,o.id)
+      from orders o left join order_addresses a on a.order_id=o.id
+      where o.run_id=r.id and o.restaurant_id=p_restaurant and o.status in ('pronto','saiu_para_entrega')),'[]'::jsonb))
+     from delivery_runs r where r.courier_id=c.id and r.restaurant_id=p_restaurant and r.status in ('atribuida','em_rota'))
+  ) order by c.name,c.id),'[]'::jsonb) into v_couriers
+ from couriers c where c.restaurant_id=p_restaurant and c.active;
+ -- Trails: open runs, last 24 h, at most 500 points per run (evenly sampled, in time order).
+ select coalesce(jsonb_agg(jsonb_build_object('run_id',t.run_id,'points',t.points)),'[]'::jsonb) into v_trails
+ from (
+  select s.run_id,jsonb_agg(jsonb_build_array(s.lat,s.lng) order by s.recorded_at,s.id) points
+  from (
+   select l.run_id,l.lat,l.lng,l.recorded_at,l.id,
+    row_number() over (partition by l.run_id order by l.recorded_at,l.id) rn,
+    count(*) over (partition by l.run_id) cnt
+   from courier_locations l join delivery_runs r on r.id=l.run_id and r.restaurant_id=l.restaurant_id
+   where l.restaurant_id=p_restaurant and r.status in ('atribuida','em_rota') and l.recorded_at>=now()-interval '24 hours'
+  ) s
+  where (s.rn-1)%greatest(1,ceil(s.cnt/500.0)::int)=0
+  group by s.run_id
+ ) t;
+ return jsonb_build_object('restaurant',jsonb_build_object('lat',v_rest.location_lat,'lng',v_rest.location_lng),
+  'couriers',v_couriers,'trails',v_trails);
+end $$;
+
+create or replace function public.courier_day_summary(p_restaurant uuid,p_day date) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare v_rest restaurants; v_out jsonb;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ perform courier_require_tracking_plan(p_restaurant);
+ if p_day is null then raise exception 'INVALID_INPUT'; end if;
+ select * into v_rest from restaurants where id=p_restaurant;
+ select coalesce(jsonb_agg(jsonb_build_object(
+   'courier_id',x.id,'name',x.name,'fee_per_delivery_cents',x.fee_cents,
+   'deliveries',x.deliveries,'failed_runs',x.failed_runs,'fees_cents',x.fees_cents,
+   'cash_received_cents',x.cash_received_cents,'cash_to_return_cents',x.cash_to_return_cents,
+   'settled',x.settlement_id is not null,'settlement_id',x.settlement_id) order by x.name,x.id),'[]'::jsonb) into v_out
+ from (
+  select c.id,c.name,c.fee_cents,s.id settlement_id,
+   coalesce(s.deliveries,f.deliveries) deliveries,coalesce(s.failed_runs,f.failed_runs) failed_runs,
+   coalesce(s.fees_cents,f.fees_cents) fees_cents,coalesce(s.cash_received_cents,f.cash_received_cents) cash_received_cents,
+   coalesce(s.cash_to_return_cents,f.cash_to_return_cents) cash_to_return_cents,c.active
+  from couriers c
+  left join courier_settlements s on s.restaurant_id=c.restaurant_id and s.courier_id=c.id and s.day=p_day
+  cross join lateral courier_day_figures(p_restaurant,c.id,p_day,v_rest.courier_paid_failed_runs,v_rest.courier_fee_from_cash) f
+  where c.restaurant_id=p_restaurant
+ ) x
+ where x.active or x.settlement_id is not null or x.deliveries>0 or x.failed_runs>0;
+ return v_out;
+end $$;
+
+create or replace function public.settle_courier_day(p_restaurant uuid,p_courier uuid,p_day date) returns uuid
+language plpgsql security definer set search_path=public as $$
+declare v_rest restaurants; v_name text; f record; v_entry uuid; v_id uuid;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ perform courier_require_tracking_plan(p_restaurant);
+ if p_day is null then raise exception 'INVALID_INPUT'; end if;
+ -- The courier row serialises concurrent settles/undos of the same courier (orders are not locked).
+ select name into v_name from couriers where id=p_courier and restaurant_id=p_restaurant for update;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ if exists(select 1 from courier_settlements where restaurant_id=p_restaurant and courier_id=p_courier and day=p_day) then raise exception 'ALREADY_SETTLED'; end if;
+ select * into v_rest from restaurants where id=p_restaurant;
+ select * into f from courier_day_figures(p_restaurant,p_courier,p_day,v_rest.courier_paid_failed_runs,v_rest.courier_fee_from_cash);
+ if f.fees_cents>0 then
+  insert into finance_entries(restaurant_id,kind,description,category,amount_cents,entry_date,paid_at)
+  values(p_restaurant,'expense',left('Entregador '||v_name||' '||to_char(p_day,'DD/MM'),80),'entregadores',f.fees_cents,p_day,p_day)
+  returning id into v_entry;
+ end if;
+ insert into courier_settlements(restaurant_id,courier_id,fee_from_cash,paid_failed_runs,failed_runs,cash_received_cents,day,deliveries,fees_cents,cash_to_return_cents,finance_entry_id,settled_by)
+ values(p_restaurant,p_courier,v_rest.courier_fee_from_cash,v_rest.courier_paid_failed_runs,f.failed_runs,f.cash_received_cents,p_day,f.deliveries,f.fees_cents,f.cash_to_return_cents,v_entry,auth.uid())
+ returning id into v_id;
+ return v_id;
+end $$;
+
+create or replace function public.undo_courier_settlement(p_restaurant uuid,p_settlement uuid) returns void
+language plpgsql security definer set search_path=public as $$
+declare v_courier uuid; v_entry uuid;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ select courier_id into v_courier from courier_settlements where id=p_settlement and restaurant_id=p_restaurant;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ perform 1 from couriers where id=v_courier and restaurant_id=p_restaurant for update; -- same lock as settle
+ select finance_entry_id into v_entry from courier_settlements where id=p_settlement and restaurant_id=p_restaurant for update;
+ if not found then raise exception 'INVALID_INPUT'; end if;
+ delete from courier_settlements where id=p_settlement;
+ if v_entry is not null then delete from finance_entries where id=v_entry and restaurant_id=p_restaurant; end if;
+end $$;
+
+create or replace function public.purge_courier_locations() returns integer
+language plpgsql security definer set search_path=public as $$
+declare n integer;
+begin
+ delete from courier_locations where received_at<now()-interval '30 days';
+ get diagnostics n=row_count;
+ return n;
+end $$;
+
+do $$ declare f text; begin
+ foreach f in array array['couriers_live(uuid)','courier_day_summary(uuid,date)','settle_courier_day(uuid,uuid,date)','undo_courier_settlement(uuid,uuid)'] loop
+  execute format('revoke all on function public.%s from public, anon', f);
+  execute format('grant execute on function public.%s to authenticated', f);
+ end loop;
+ revoke all on function public.purge_courier_locations() from public, anon, authenticated;
+ grant execute on function public.purge_courier_locations() to service_role;
+end $$;
