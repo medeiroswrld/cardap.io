@@ -1,6 +1,6 @@
 "use client";
 import { useMemo } from "react";
-import { Check, TriangleAlert } from "lucide-react";
+import { Check, Lock, TriangleAlert } from "lucide-react";
 import { isLate, isNoSignal, type LiveCourier, type LiveOrder } from "@/lib/courier";
 import { LiveMap } from "../map/live-map";
 import type { LiveMapMarker } from "../map/live-map-inner";
@@ -80,7 +80,7 @@ export function LiveDeliveries({
   restaurantName: string;
   enabled: boolean;
 }) {
-  const { live, error, now, refresh } = useCourierAlerts(restaurantId, enabled);
+  const { live, error, locked, now, refresh } = useCourierAlerts(restaurantId, enabled);
   const at = useMemo(() => new Date(now), [now]);
 
   const { markers, trails, fitKey } = useMemo(() => {
@@ -112,6 +112,17 @@ export function LiveDeliveries({
     };
   }, [live, at, restaurantName]);
 
+  if (locked)
+    return (
+      <section className="admin-panel plan-lock" aria-labelledby="live-lock-title">
+        <span className="plan-lock-icon" aria-hidden="true">
+          <Lock size={22} />
+        </span>
+        <span className="eyebrow">Disponível no Profissional</span>
+        <h2 id="live-lock-title">Ao vivo</h2>
+        <p>O mapa das entregas está disponível no plano Profissional. Peça ao dono do restaurante para ativar.</p>
+      </section>
+    );
   const active = live?.couriers.filter((c) => c.run) ?? [];
   return (
     <section className="live-grid" aria-label="Entregas ao vivo">

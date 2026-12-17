@@ -113,4 +113,25 @@ test.describe("entregas na gestão", () => {
     await page.waitForTimeout(500);
     expect(live).toHaveLength(0);
   });
+
+  test("staff on essencial sees notice and makes no live requests", async ({ page }) => {
+    const live: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/couriers/live")) live.push(request.url());
+    });
+    await page.route("**/api/restaurants/*/workspace", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, role: "operations", plan: undefined } });
+    });
+    await page.route("**/couriers/live", (route) =>
+      route.fulfill({ status: 403, json: { error: "PLAN_REQUIRED" } }),
+    );
+    await page.goto(`/gestao/${restaurantId}`);
+    await page.getByRole("button", { name: "Entregas", exact: true }).click();
+    await expect(page.getByText("Peça ao dono do restaurante para ativar")).toBeVisible();
+    await expect(page.getByText("Carregando entregas…")).toHaveCount(0);
+    await page.waitForTimeout(500);
+    expect(live.length).toBeLessThanOrEqual(1); // staff cannot know the plan: one probe, then it stops
+  });
 });

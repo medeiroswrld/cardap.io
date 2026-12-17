@@ -258,9 +258,15 @@ export function CouriersAdmin({ restaurantId }: { restaurantId: string }) {
                   </small>
                 </div>
                 <div className="courier-actions">
-                  <Button variant="outline" disabled={working} onClick={() => generateCode(c)}>
+                  <Button
+                    variant="outline"
+                    disabled={working || !c.active}
+                    title={c.active ? undefined : "Ative o entregador para gerar um código"}
+                    onClick={() => generateCode(c)}
+                  >
                     Gerar código
                   </Button>
+                  {!c.active && <span className="field-help">Ative o entregador para gerar um código.</span>}
                   <Button
                     variant="ghost"
                     disabled={working}
@@ -278,13 +284,13 @@ export function CouriersAdmin({ restaurantId }: { restaurantId: string }) {
                 </div>
               </div>
               {code && (
-                <div className="pairing-box" role="status" aria-label={`Código de pareamento de ${c.name}`}>
+                <div className="pairing-box" role="group" aria-label={`Código de pareamento de ${c.name}`}>
                   <div>
                     <span className="field-help">Digite este código no app do entregador</span>
                     <strong className="pairing-code" aria-label={`Código ${code.code.split("").join(" ")}`}>
                       {code.code}
                     </strong>
-                    <span className="field-help">Expira em {countdown(code.expiresAt - now)} · vale uma vez</span>
+                    <span className="field-help">Vale uma vez · expira em {countdown(code.expiresAt - now)}</span>
                   </div>
                   <img src={code.qr} alt={`QR do código ${code.code}`} width={140} height={140} />
                 </div>

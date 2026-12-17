@@ -17,6 +17,7 @@ export function alertKey(a: CourierAlert) {
 export function useCourierAlerts(restaurantId: string, enabled: boolean) {
   const [live, setLive] = useState<CouriersLive | null>(null);
   const [error, setError] = useState("");
+  const [locked, setLocked] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const stopped = useRef(false);
   const ticket = useRef(0);
@@ -35,7 +36,10 @@ export function useCourierAlerts(restaurantId: string, enabled: boolean) {
     } catch (err) {
       if (mine !== ticket.current) return;
       // A plan without tracking will not change by itself: stop asking.
-      if (apiErrorCode(err) === "PLAN_REQUIRED") stopped.current = true;
+      if (apiErrorCode(err) === "PLAN_REQUIRED") {
+        stopped.current = true;
+        setLocked(true);
+      }
       setError((err as Error).message);
     }
   }, [restaurantId]);
@@ -97,5 +101,5 @@ export function useCourierAlerts(restaurantId: string, enabled: boolean) {
     } catch {}
   }, [alerts, current, enabled]);
 
-  return { live: current, alerts, error: enabled ? error : "", now, refresh };
+  return { live: current, alerts, error: enabled ? error : "", locked: !enabled || locked, now, refresh };
 }
