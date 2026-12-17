@@ -416,6 +416,17 @@ await ok("retry_delivery_issue clears the issue", async () => {
   assert.equal((await get("orders", o)).delivery_issue, null);
   assert.equal((await get("orders", o)).status, "saiu_para_entrega");
 });
+await ok("assign_run rejects a courier deactivated or removed after being listed", async () => {
+  const c = await mk("Paulo"), d = await mk("Quita");
+  await login(ownerA);
+  await rpc("save_courier", a, c, "Paulo", null, 500, false);
+  await rpc("remove_courier", a, d);
+  await login(staffA);
+  const o = await order();
+  await rejects(() => rpc("assign_run", a, c, [o]), "INVALID_INPUT");
+  await rejects(() => rpc("assign_run", a, d, [o]), "INVALID_INPUT");
+  assert.equal((await get("orders", o)).run_id, null);
+});
 await ok("staff can assign but cannot save_courier", async () => {
   await login(staffA);
   await rejects(() => rpc("save_courier", a, null, "Zed", null, 0, true), "FORBIDDEN");

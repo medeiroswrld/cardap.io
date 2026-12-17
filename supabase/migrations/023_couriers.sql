@@ -283,7 +283,7 @@ begin
  if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
  select array_agg(distinct x) into v_ids from unnest(coalesce(p_orders,'{}')) x;
  if v_ids is null or cardinality(v_ids)>50 then raise exception 'INVALID_INPUT'; end if;
- select fee_cents into v_fee from couriers where id=p_courier and restaurant_id=p_restaurant and active;
+ select fee_cents into v_fee from couriers where id=p_courier and restaurant_id=p_restaurant and active for share; -- conflicts with remove_courier/save_courier row locks
  if not found then raise exception 'INVALID_INPUT'; end if;
  -- No run exists yet: lock the requested orders by id, then create the run.
  perform 1 from orders where id=any(v_ids) and restaurant_id=p_restaurant order by id for update;
