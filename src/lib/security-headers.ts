@@ -86,7 +86,7 @@ export function securityHeaders(o: SecurityHeaderOptions) {
     { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
     {
       key: "Permissions-Policy",
-      value: "camera=(), microphone=(), geolocation=(), payment=()",
+      value: "camera=(), microphone=(), geolocation=(self), payment=()",
     },
   ];
   if (o.https && !o.dev)

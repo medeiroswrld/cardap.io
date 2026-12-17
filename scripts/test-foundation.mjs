@@ -49,7 +49,7 @@ test("HSTS only for HTTPS production builds", () => {
   assert.equal(header(list, "X-Frame-Options"), "DENY");
   assert.equal(header(list, "X-Content-Type-Options"), "nosniff");
   assert.equal(header(list, "Referrer-Policy"), "strict-origin-when-cross-origin");
-  assert.equal(header(list, "Permissions-Policy"), "camera=(), microphone=(), geolocation=(), payment=()");
+  assert.equal(header(list, "Permissions-Policy"), "camera=(), microphone=(), geolocation=(self), payment=()");
 });
 
 function fakeSupabase(result) {
