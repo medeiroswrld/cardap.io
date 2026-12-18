@@ -337,6 +337,83 @@ await ok("anon denied", async () => {
   await rejects(() => rpc("finance_sales", a, D, D), "permission denied");
 });
 
+// Platform orders (restaurant B, local day D2)
+const D2 = "2026-07-15";
+async function orderB({ channel = "propria", method, total, status = "entregue", at = "2026-07-15T12:00:00-03:00" }) {
+  await root();
+  sessions++;
+  let guestId = null;
+  if (channel === "propria")
+    guestId = (
+      await db.query(
+        "insert into guest_sessions(restaurant_id,token_hash,expires_at) values($1,$2,now()+interval '1 day') returning id",
+        [b, String(sessions + 5000).padStart(64, "0")],
+      )
+    ).rows[0].id;
+  await db.query(
+    `insert into orders(restaurant_id,guest_session_id,customer_name,customer_phone,total_cents,status,
+      idempotency_key,payload_hash,fulfillment,payment_method,channel,external_id,created_at)
+     values($1,$2,'Cliente','11988887777',$3,$4,$5,'x','retirada',$6,$7,$8,$9)`,
+    [b, guestId, total, status, crypto.randomUUID(), method, channel, channel === "propria" ? null : crypto.randomUUID(), at],
+  );
+}
+await orderB({ method: "cartao", total: 10000 });
+await orderB({ channel: "ifood", method: "online", total: 20000 });
+await orderB({ channel: "ifood", method: "dinheiro", total: 5000 });
+await orderB({ channel: "99food", method: "online", total: 8000 });
+await orderB({ channel: "ifood", method: "online", total: 9999, status: "cancelado" });
+
+await ok("finance shows iFood line and estimated fee", async () => {
+  await root();
+  await db.query("insert into restaurant_finance_settings(restaurant_id,card_fee_percent,pix_fee_percent) values($1,2,0)", [b]);
+  await login(ownerB);
+  const r = await rpc("cash_day", b, D2);
+  assert.deepEqual(
+    r.methods.map((m) => [m.method, m.orders, m.total_cents]),
+    [["ifood", 2, 25000], ["cartao", 1, 10000], ["99food", 1, 8000]],
+  );
+  assert.equal(r.sold_cents, 43000);
+  assert.equal(r.machine_fee_cents, 200); // card fee only on our own card sales
+  assert.equal(r.platform_fee_cents, 6750); // 27% of iFood
+  assert.equal(r.net_cents, 43000 - 200 - 6750);
+  const m = await rpc("finance_month", b, "2026-07-01");
+  assert.equal(m.sales.platform_fee_cents, 6750);
+  assert.equal(m.profit_cents, 43000 - 200 - 6750);
+  await root();
+  await db.query("update restaurants set ifood_fee_percent=10 where id=$1", [b]);
+  await login(ownerB);
+  assert.equal((await rpc("cash_day", b, D2)).platform_fee_cents, 2500);
+  await root();
+  await db.query("update restaurants set ifood_fee_percent=27 where id=$1", [b]);
+  // Own-order days are unchanged and carry no platform fee.
+  await login(ownerA);
+  const own = await rpc("cash_day", a, D);
+  assert.equal(own.platform_fee_cents, 0);
+  assert.equal(own.sold_cents, 21500);
+  assert.equal(own.net_cents, 21500 - 405 + own.other_income_cents);
+});
+
+await ok("99 fee hidden until set", async () => {
+  await root();
+  await db.query("update restaurant_billing set plan='profissional',status='ativo' where restaurant_id=$1", [b]);
+  await login(ownerB);
+  assert.equal((await rpc("cash_day", b, D2)).platform_fee_cents, 6750);
+  await rpc("set_food99_fee", b, 20);
+  let r = await rpc("cash_day", b, D2);
+  assert.equal(r.platform_fee_cents, 6750 + 1600);
+  assert.equal(r.net_cents, 43000 - 200 - 8350);
+  assert.equal((await rpc("finance_month", b, "2026-07-01")).profit_cents, 43000 - 200 - 8350);
+  await rejects(() => rpc("set_food99_fee", b, 60.01), "INVALID_INPUT");
+  await rejects(() => rpc("set_food99_fee", b, -1), "INVALID_INPUT");
+  await rpc("set_food99_fee", b, null);
+  r = await rpc("cash_day", b, D2);
+  assert.equal(r.platform_fee_cents, 6750);
+  await login(ownerA);
+  await rejects(() => rpc("set_food99_fee", b, 5), "FORBIDDEN");
+  await login(staffA);
+  await rejects(() => rpc("set_food99_fee", a, 5), "FORBIDDEN");
+});
+
 await root();
 console.log(`Finance DB tests passed: ${count}`);
 await db.close();

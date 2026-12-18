@@ -177,5 +177,32 @@ await ok("owner of another restaurant cannot change the iFood fee", async () => 
   await rejects(() => db.query("select set_ifood_fee($1,5)", [a]), "FORBIDDEN");
 });
 
+await ok("results base ignores platform orders", async () => {
+  await login(ownerA);
+  const before = (await db.query("select results_report($1,'2026-11-01') as r", [a])).rows[0].r;
+  await root();
+  for (const [channel, phone, total, at] of [
+    ["ifood", "11911110001", 8000, "2026-11-08T15:00:00Z"], // a returning own customer
+    ["99food", "11911119999", 6000, "2026-11-09T15:00:00Z"], // only on the platform
+    ["ifood", "11911110002", 7000, "2026-10-10T15:00:00Z"], // previous month
+  ]) {
+    const id = crypto.randomUUID();
+    await db.query(
+      `insert into orders(id,restaurant_id,customer_name,customer_phone,total_cents,status,idempotency_key,payload_hash,
+        fulfillment,payment_method,channel,external_id,created_at)
+       values($1,$2,'Cliente',$3,$4,'entregue',$5,'x','entrega','online',$6,$7,$8)`,
+      [id, a, phone, total, crypto.randomUUID(), channel, crypto.randomUUID(), at],
+    );
+    await db.query(
+      "insert into order_items(restaurant_id,order_id,product_id,product_name,unit_price_cents,quantity) values($1,$2,null,'Combo iFood',$3,9)",
+      [a, id, total],
+    );
+  }
+  await login(ownerA);
+  const after = (await db.query("select results_report($1,'2026-11-01') as r", [a])).rows[0].r;
+  assert.deepEqual(after, before);
+  assert.deepEqual(after.ifood, { base_cents: 12000, saved_cents: 1440 });
+});
+
 await db.close();
 console.log(`${count} results report database checks passed.`);

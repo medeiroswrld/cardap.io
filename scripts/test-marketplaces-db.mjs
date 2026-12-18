@@ -20,6 +20,11 @@ async function login(user) {
   await db.query("select set_config('request.jwt.claim.sub',$1,false)", [user]);
   await db.exec("set role authenticated");
 }
+async function anon() {
+  await root();
+  await db.query("select set_config('request.jwt.claim.sub','',false)");
+  await db.exec("set role anon");
+}
 async function rejects(fn, code) {
   await assert.rejects(fn, (error) => String(error.message).includes(code));
 }
@@ -405,6 +410,247 @@ await ok("cancel request is stored and cleared", async () => {
   assert.deepEqual(closed, { id: r.id, applied: true, status: "recebido" });
   assert.equal((await orderRow(r.id)).cancel_request, null);
   assert.equal((await platformEvent(order.externalId, "cancel_request_closed")).applied, false);
+});
+
+// --- Links, ops helpers and courier cash ---
+const ownerB = "29000000-0000-4000-8000-0000000000b2";
+await root();
+await db.query("insert into auth.users values($1)", [ownerB]);
+await db.query("insert into restaurant_members values($1,$2,'owner')", [b, ownerB]);
+const setPlan = (rest, plan, status = "ativo") =>
+  db.query("update restaurant_billing set plan=$2,status=$3 where restaurant_id=$1", [rest, plan, status]);
+const linkRow = async (rest, channel) =>
+  (await db.query("select * from marketplace_links where restaurant_id=$1 and channel=$2", [rest, channel])).rows[0];
+const minutesAgo = (n) => new Date(Date.now() - n * 60000).toISOString();
+
+await ok("link requires Profissional and unique store", async () => {
+  await login(ownerA);
+  await rejects(() => db.query("select link_marketplace($1,'99food','99-a')", [a]), "PLAN_REQUIRED");
+  await rejects(() => db.query("select set_food99_fee($1,10)", [a]), "PLAN_REQUIRED");
+  await root();
+  await setPlan(a, "profissional");
+  await login(ownerA);
+  await db.query("select link_marketplace($1,'99food',' 99-a ')", [a]);
+  await root();
+  let row = await linkRow(a, "99food");
+  assert.equal(row.external_store_id, "99-a");
+  assert.equal(row.status, "ativo");
+  await login(ownerA);
+  // Store already linked (and active) at another restaurant.
+  await rejects(() => db.query("select link_marketplace($1,'ifood',$2)", [a, oddFixture.storeId]), "STORE_IN_USE");
+  await rejects(() => db.query("select link_marketplace($1,'outro','x')", [a]), "INVALID_INPUT");
+  await rejects(() => db.query("select link_marketplace($1,'ifood','   ')", [a]), "INVALID_INPUT");
+  await login(ownerB);
+  await rejects(() => db.query("select link_marketplace($1,'99food','99-x')", [a]), "FORBIDDEN");
+  await rejects(() => db.query("select unlink_marketplace($1,'99food')", [a]), "FORBIDDEN");
+  // Unlinking keeps the row; unlinking stays possible after the plan drops.
+  await root();
+  await setPlan(a, "essencial");
+  await login(ownerA);
+  await db.query("select unlink_marketplace($1,'99food')", [a]);
+  await root();
+  row = await linkRow(a, "99food");
+  assert.equal(row.status, "desvinculado");
+  await setPlan(a, "profissional");
+  // A store released by another restaurant can be linked again.
+  await setPlan(b, "profissional");
+  await login(ownerB);
+  await db.query("select link_marketplace($1,'99food','99-a')", [b]);
+  await root();
+  assert.equal((await linkRow(b, "99food")).status, "ativo");
+  assert.equal(await linkRow(a, "99food"), undefined);
+  await login(ownerA);
+  await rejects(() => db.query("select link_marketplace($1,'99food','99-a')", [a]), "STORE_IN_USE");
+  await db.query("select link_marketplace($1,'99food','99-a2')", [a]);
+  await root();
+  assert.equal((await linkRow(a, "99food")).external_store_id, "99-a2");
+  await anon();
+  await rejects(() => db.query("select link_marketplace($1,'99food','99-z')", [a]), "permission denied");
+  await root();
+});
+
+await ok("status lists links and orders still arriving", async () => {
+  await root();
+  const existing = await createPlatform(platformOrder());
+  const ext = (await orderRow(existing.id)).external_id;
+  const events = [
+    ["ev-p1", a, "placed", { externalOrderId: "pend-1" }, minutesAgo(2)], // counted
+    ["ev-p2", a, "placed", { externalOrderId: "pend-2" }, minutesAgo(0)], // too recent
+    ["ev-p3", a, "placed", { externalOrderId: ext }, minutesAgo(2)], // order exists
+    ["ev-p4", a, "confirmed", { externalOrderId: "pend-4" }, minutesAgo(2)], // not a new order
+    ["ev-p5", null, "placed", { externalOrderId: "pend-5" }, minutesAgo(2)], // found by store
+    ["ev-p6", a, "placed", { externalOrderId: "pend-6", at: minutesAgo(3) }, minutesAgo(0)], // placed long ago
+  ];
+  for (const [id, rest, kind, payload, at] of events)
+    await db.query(
+      "insert into marketplace_events(channel,external_event_id,external_store_id,restaurant_id,kind,payload,received_at) values('ifood',$1,'st-1',$2,$3,$4,$5)",
+      [id, rest, kind, JSON.stringify(payload), at],
+    );
+  await login(ownerA);
+  const status = (await db.query("select marketplace_status($1) r", [a])).rows[0].r;
+  assert.deepEqual(
+    status.map((s) => [s.channel, s.external_store_id, s.status, s.pending_orders]),
+    [["99food", "99-a2", "ativo", 0], ["ifood", "st-1", "ativo", 3]],
+  );
+  assert.ok("last_event_at" in status[0] && "last_error" in status[0]);
+  await login(ownerB);
+  await rejects(() => db.query("select marketplace_status($1)", [a]), "FORBIDDEN");
+  await root();
+});
+
+await ok("reconcile claim respects 5 minutes and lease", async () => {
+  await root();
+  const claim = async (rest = a) => (await db.query("select marketplace_claim_reconcile($1) r", [rest])).rows[0].r;
+  assert.equal(await claim(), true);
+  assert.equal(await claim(), false); // live lease
+  const lease = (await db.query("select extract(epoch from reconciling_until-now()) s from marketplace_links where restaurant_id=$1 and channel='ifood'", [a])).rows[0].s;
+  assert.ok(Number(lease) > 100 && Number(lease) <= 120);
+  await db.query("select marketplace_finish_reconcile($1,null)", [a]);
+  assert.equal((await linkRow(a, "ifood")).reconciling_until, null);
+  assert.equal(await claim(), false); // reconciled just now
+  await db.query("update marketplace_links set last_reconciled_at=now()-interval '4 minutes' where restaurant_id=$1", [a]);
+  assert.equal(await claim(), false);
+  await db.query("update marketplace_links set last_reconciled_at=now()-interval '5 minutes 1 second' where restaurant_id=$1", [a]);
+  assert.equal(await claim(), true);
+  // An expired lease (crashed run) can be taken over.
+  await db.query("update marketplace_links set reconciling_until=now()-interval '1 second' where restaurant_id=$1", [a]);
+  assert.equal(await claim(), true);
+  await db.query("select marketplace_finish_reconcile($1,'HTTP 500')", [a]);
+  let row = await linkRow(a, "ifood");
+  assert.equal(row.status, "erro");
+  assert.equal(row.last_error, "HTTP 500");
+  await db.query("update marketplace_links set last_reconciled_at=now()-interval '6 minutes' where restaurant_id=$1", [a]);
+  assert.equal(await claim(), true);
+  await db.query("select marketplace_finish_reconcile($1,null)", [a]);
+  row = await linkRow(a, "ifood");
+  assert.equal(row.status, "ativo");
+  assert.equal(row.last_error, null);
+  assert.ok(row.last_reconciled_at);
+  // No active link: nothing to claim.
+  const lonely = "19000000-0000-4000-8000-0000000000b3";
+  await db.query("insert into restaurants(id,name,slug,accepting_orders,timezone) values($1,'Casa O','mkt-c',true,'America/Sao_Paulo')", [lonely]);
+  assert.equal(await claim(lonely), false);
+  await login(ownerA);
+  await rejects(() => db.query("select marketplace_claim_reconcile($1)", [a]), "permission denied");
+  await rejects(() => db.query("select marketplace_finish_reconcile($1,null)", [a]), "permission denied");
+  await root();
+});
+
+await ok("auto-accept due after 6 minutes only", async () => {
+  await db.query("update restaurants set auto_accept_orders=false where id=$1", [a]);
+  const due = await createPlatform(platformOrder({ createdAt: minutesAgo(7) })); // arrived late: created_at is now
+  const early = await createPlatform(platformOrder({ createdAt: minutesAgo(5) }));
+  const accepted = await createPlatform(platformOrder({ createdAt: minutesAgo(9) }));
+  await db.query("update restaurants set auto_accept_orders=true where id=$1", [a]);
+  await setStatus(accepted.id, "recebido");
+  // Without a placement time the local creation time counts.
+  const fallback = await insertOrder({ channel: "ifood", externalId: "no-time", payment: "online" });
+  await setStatus(fallback, "aguardando_aceite", ", external_created_at=null, created_at=now()-interval '7 minutes'");
+  const own = await insertOrder({ guestId: await guest() });
+  await setStatus(own, "aguardando_aceite", ", created_at=now()-interval '20 minutes'");
+  const ids = (await db.query("select * from marketplace_due_auto_accept(1000) id")).rows.map((r) => r.id);
+  assert.ok(ids.includes(due.id));
+  assert.ok(ids.includes(fallback));
+  assert.ok(!ids.includes(early.id));
+  assert.ok(!ids.includes(accepted.id));
+  assert.ok(!ids.includes(own));
+  assert.equal((await db.query("select * from marketplace_due_auto_accept(1) id")).rows.length, 1);
+  await login(ownerA);
+  await rejects(() => db.query("select * from marketplace_due_auto_accept(10)"), "permission denied");
+  await root();
+});
+
+await ok("outbox backoff and sync_error", async () => {
+  const r = await createPlatform(platformOrder());
+  const row = (await db.query("select id from marketplace_outbox where order_id=$1", [r.id])).rows[0];
+  const claimed = (await db.query("select * from marketplace_claim_outbox(1000)")).rows;
+  const mine = claimed.find((x) => x.id === row.id);
+  assert.equal(mine.attempts, 1);
+  assert.equal(mine.action, "confirm");
+  const wait = async () =>
+    Number((await db.query("select extract(epoch from next_attempt_at-now()) s from marketplace_outbox where id=$1", [row.id])).rows[0].s);
+  let s = await wait();
+  assert.ok(s > 55 && s <= 60, String(s));
+  // Not due again until the backoff passes.
+  assert.ok(!(await db.query("select * from marketplace_claim_outbox(1000)")).rows.some((x) => x.id === row.id));
+  await db.query("update marketplace_outbox set next_attempt_at=now() where id=$1", [row.id]);
+  await db.query("select * from marketplace_claim_outbox(1000)");
+  s = await wait();
+  assert.ok(s > 115 && s <= 120, String(s));
+  await db.query("update marketplace_outbox set next_attempt_at=now(),attempts=7 where id=$1", [row.id]);
+  await db.query("select * from marketplace_claim_outbox(1000)");
+  s = await wait();
+  assert.ok(s > 3595 && s <= 3600, String(s));
+  // Failure marks the order; success clears it and finishes the row.
+  await db.query("select marketplace_outbox_done($1,'Pedido já cancelado')", [row.id]);
+  assert.equal((await orderRow(r.id)).sync_error, "Pedido já cancelado");
+  let out = (await db.query("select done_at,last_error from marketplace_outbox where id=$1", [row.id])).rows[0];
+  assert.equal(out.done_at, null);
+  assert.equal(out.last_error, "Pedido já cancelado");
+  await db.query("select marketplace_outbox_done($1,null)", [row.id]);
+  assert.equal((await orderRow(r.id)).sync_error, null);
+  out = (await db.query("select done_at,last_error from marketplace_outbox where id=$1", [row.id])).rows[0];
+  assert.ok(out.done_at);
+  assert.equal(out.last_error, null);
+  await db.query("update marketplace_outbox set next_attempt_at=now()-interval '1 hour' where id=$1", [row.id]);
+  assert.ok(!(await db.query("select * from marketplace_claim_outbox(1000)")).rows.some((x) => x.id === row.id));
+  await login(ownerA);
+  await rejects(() => db.query("select * from marketplace_claim_outbox(1)"), "permission denied");
+  await rejects(() => db.query("select marketplace_outbox_done($1,null)", [row.id]), "permission denied");
+  await root();
+});
+
+await ok("raw events are purged after 7 days", async () => {
+  await db.query(
+    "insert into marketplace_events(channel,external_event_id,kind,received_at) values('ifood','old-1','placed',now()-interval '8 days'),('ifood','new-1','placed',now()-interval '6 days')",
+  );
+  const n = (await db.query("select purge_marketplace_events() n")).rows[0].n;
+  assert.ok(n >= 1);
+  const left = (await db.query("select external_event_id from marketplace_events where external_event_id in ('old-1','new-1')")).rows;
+  assert.deepEqual(left, [{ external_event_id: "new-1" }]);
+  await login(ownerA);
+  await rejects(() => db.query("select purge_marketplace_events()"), "permission denied");
+  await root();
+});
+
+await ok("online platform orders add no courier cash", async () => {
+  await root();
+  const courier = (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Caixa',0) returning id", [a])).rows[0].id;
+  const run = (await db.query("insert into delivery_runs(restaurant_id,courier_id,status,started_at) values($1,$2,'em_rota',now()) returning id", [a, courier])).rows[0].id;
+  const online = (await createPlatform(platformOrder({ totalCents: 4500 }))).id;
+  const cash = (await createPlatform(platformOrder({ totalCents: 3000, payment: { method: "dinheiro", changeForCents: null } }))).id;
+  const own = await insertOrder({ guestId: await guest() }); // 5000 in dinheiro
+  await db.query("update orders set status='entregue',run_id=$2,out_at=now(),delivered_at=now() where id=any($1)", [[online, cash, own], run]);
+  const f = (
+    await db.query(
+      "select * from courier_day_figures($1,$2,(now() at time zone 'America/Sao_Paulo')::date,false,false)",
+      [a, courier],
+    )
+  ).rows[0];
+  assert.equal(f.deliveries, 3);
+  assert.equal(f.cash_received_cents, 8000);
+  assert.equal(f.cash_to_return_cents, 8000);
+});
+
+await ok("origin report keys platform orders by channel", async () => {
+  await root();
+  const n99 = await insertOrder({ channel: "99food", externalId: "origin-99", payment: "online" });
+  await db.query("update orders set status='entregue',origin='instagram' where id=$1", [n99]);
+  await login(ownerA);
+  const month = (await db.query("select (now() at time zone 'America/Sao_Paulo')::date::text d")).rows[0].d;
+  const rows = (await db.query("select origin_report($1,$2::date) r", [a, month])).rows[0].r;
+  const by = Object.fromEntries(rows.map((x) => [x.origin, x]));
+  await root();
+  const counts = Object.fromEntries(
+    (await db.query("select channel,count(*)::int n from orders where restaurant_id=$1 and status='entregue' group by channel", [a])).rows.map(
+      (x) => [x.channel, x.n],
+    ),
+  );
+  assert.ok(counts.ifood >= 2);
+  assert.equal(by.ifood.orders, counts.ifood);
+  assert.equal(by["99food"].orders, 1);
+  assert.equal(by.direto.orders, counts.propria);
+  assert.equal(by.instagram, undefined);
 });
 
 await root();

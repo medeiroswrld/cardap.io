@@ -355,3 +355,391 @@ do $$ declare f text; begin
   execute format('grant execute on function public.%s to service_role', f);
  end loop;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- Store links and settings (owner RPCs). Linking and the 99 fee need the
+-- Profissional plan; unlinking never does, so a restaurant whose plan dropped
+-- can still stop receiving platform orders.
+-- ---------------------------------------------------------------------------
+create or replace function public.link_marketplace(p_restaurant uuid,p_channel text,p_store text) returns void
+language plpgsql security definer set search_path=public as $$
+declare v_store text:=trim(coalesce(p_store,'')); v_other marketplace_links;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if restaurant_plan(p_restaurant)<>'profissional' then raise exception 'PLAN_REQUIRED'; end if;
+ if p_channel is null or p_channel not in ('ifood','99food') or length(v_store)=0 or length(v_store)>100 then
+  raise exception 'INVALID_INPUT';
+ end if;
+ select * into v_other from marketplace_links where channel=p_channel and external_store_id=v_store and restaurant_id<>p_restaurant for update;
+ if found then
+  if v_other.status<>'desvinculado' then raise exception 'STORE_IN_USE'; end if;
+  -- Released by its former restaurant: its orders keep the store id, the stale link goes.
+  delete from marketplace_links where id=v_other.id;
+ end if;
+ insert into marketplace_links(restaurant_id,channel,external_store_id) values(p_restaurant,p_channel,v_store)
+ on conflict (restaurant_id,channel) do update set
+  last_event_at=case when marketplace_links.external_store_id=excluded.external_store_id then marketplace_links.last_event_at end,
+  external_store_id=excluded.external_store_id,status='ativo',linked_at=now(),last_error=null;
+exception when unique_violation then raise exception 'STORE_IN_USE';
+end $$;
+
+create or replace function public.unlink_marketplace(p_restaurant uuid,p_channel text) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ update marketplace_links set status='desvinculado',reconciling_until=null where restaurant_id=p_restaurant and channel=p_channel;
+ if not found then raise exception 'NOT_FOUND'; end if;
+end $$;
+
+create or replace function public.set_food99_fee(p_restaurant uuid,p_percent numeric) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if restaurant_plan(p_restaurant)<>'profissional' then raise exception 'PLAN_REQUIRED'; end if;
+ if p_percent<0 or p_percent>60 then raise exception 'INVALID_INPUT'; end if;
+ update restaurants set food99_fee_percent=p_percent where id=p_restaurant;
+end $$;
+
+-- Lenient timestamp parse for platform payload fields (null when absent or malformed).
+create or replace function public.marketplace_ts(p text) returns timestamptz
+language plpgsql stable set search_path=public as $$
+begin
+ return p::timestamptz;
+exception when others then return null;
+end $$;
+
+-- Links of a restaurant for the settings card and the board. pending_orders: stored 'placed'
+-- events (payload.externalOrderId) with no order yet, placed or received over a minute ago.
+create or replace function public.marketplace_status(p_restaurant uuid) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ return coalesce((select jsonb_agg(jsonb_build_object('channel',l.channel,'external_store_id',l.external_store_id,'status',l.status,
+   'last_event_at',l.last_event_at,'last_error',l.last_error,
+   'pending_orders',(select count(*) from marketplace_events e
+     where l.status<>'desvinculado' and e.channel=l.channel and e.kind='placed' and e.processed_at is null
+      and (e.restaurant_id=l.restaurant_id or (e.restaurant_id is null and e.external_store_id=l.external_store_id))
+      and least(e.received_at,coalesce(marketplace_ts(e.payload->>'at'),e.received_at))<=now()-interval '1 minute'
+      and not exists(select 1 from orders o where o.channel=e.channel and o.external_id=e.payload->>'externalOrderId'))::int)
+  order by l.channel) from marketplace_links l where l.restaurant_id=p_restaurant),'[]'::jsonb);
+end $$;
+
+do $$ declare f text; begin
+ foreach f in array array['link_marketplace(uuid,text,text)','unlink_marketplace(uuid,text)','set_food99_fee(uuid,numeric)','marketplace_status(uuid)'] loop
+  execute format('revoke all on function public.%s from public, anon', f);
+  execute format('grant execute on function public.%s to authenticated', f);
+ end loop;
+end $$;
+revoke all on function public.marketplace_ts(text) from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Operations helpers for the reconcile job (service_role only).
+-- ---------------------------------------------------------------------------
+
+-- Platform orders nobody accepted or refused within 6 minutes of being placed on the platform.
+create or replace function public.marketplace_due_auto_accept(p_limit integer) returns setof uuid
+language sql stable security definer set search_path=public as $$
+ select id from orders
+ where channel<>'propria' and status='aguardando_aceite' and coalesce(external_created_at,created_at)<=now()-interval '6 minutes'
+ order by coalesce(external_created_at,created_at),id
+ limit greatest(coalesce(p_limit,20),0)
+$$;
+
+-- At most one reconcile per restaurant every 5 minutes, guarded by a 2-minute lease.
+create or replace function public.marketplace_claim_reconcile(p_restaurant uuid) returns boolean
+language plpgsql security definer set search_path=public as $$
+declare v_ok boolean;
+begin
+ perform 1 from marketplace_links where restaurant_id=p_restaurant and status<>'desvinculado' order by id for update;
+ if not found then return false; end if;
+ select bool_and(reconciling_until is null or reconciling_until<=now())
+   and coalesce(max(last_reconciled_at)<=now()-interval '5 minutes',true)
+  into v_ok from marketplace_links where restaurant_id=p_restaurant and status<>'desvinculado';
+ if not v_ok then return false; end if;
+ update marketplace_links set reconciling_until=now()+interval '2 minutes' where restaurant_id=p_restaurant and status<>'desvinculado';
+ return true;
+end $$;
+
+create or replace function public.marketplace_finish_reconcile(p_restaurant uuid,p_error text) returns void
+language plpgsql security definer set search_path=public as $$
+begin
+ update marketplace_links set last_reconciled_at=now(),reconciling_until=null,last_error=left(p_error,500),
+  status=case when p_error is null then 'ativo' else 'erro' end
+ where restaurant_id=p_restaurant and status<>'desvinculado';
+end $$;
+
+-- Due outbound actions; each claim pushes the next attempt out (1, 2, 4 ... 60 minutes).
+create or replace function public.marketplace_claim_outbox(p_limit integer) returns setof public.marketplace_outbox
+language sql security definer set search_path=public as $$
+ update marketplace_outbox m set attempts=m.attempts+1,
+  next_attempt_at=now()+least(power(2,m.attempts),60)*interval '1 minute'
+ where m.id in (select id from marketplace_outbox where done_at is null and next_attempt_at<=now()
+   order by next_attempt_at,created_at limit greatest(coalesce(p_limit,20),0) for update skip locked)
+ returning m.*
+$$;
+
+-- p_error null = sent. The order shows the error until every failed action of it is sent.
+create or replace function public.marketplace_outbox_done(p_id uuid,p_error text) returns void
+language plpgsql security definer set search_path=public as $$
+declare v marketplace_outbox;
+begin
+ update marketplace_outbox set done_at=case when p_error is null then now() end,last_error=left(p_error,500)
+ where id=p_id and done_at is null returning * into v;
+ if not found then return; end if;
+ update orders set sync_error=case when p_error is not null then left(p_error,500) else
+   (select last_error from marketplace_outbox where order_id=v.order_id and restaurant_id=v.restaurant_id
+     and done_at is null and last_error is not null order by created_at desc limit 1) end
+ where id=v.order_id and restaurant_id=v.restaurant_id;
+end $$;
+
+create or replace function public.purge_marketplace_events() returns integer
+language plpgsql security definer set search_path=public as $$
+declare n integer;
+begin
+ delete from marketplace_events where received_at<now()-interval '7 days';
+ get diagnostics n=row_count;
+ return n;
+end $$;
+
+do $$ declare f text; begin
+ foreach f in array array['marketplace_due_auto_accept(integer)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
+   'marketplace_claim_outbox(integer)','marketplace_outbox_done(uuid,text)','purge_marketplace_events()'] loop
+  execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  execute format('grant execute on function public.%s to service_role', f);
+ end loop;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- Channel-aware reports. Bodies as in 012/017/019/020 with only the channel
+-- conditions added; own-order results are unchanged. Platform orders stay out of
+-- the CRM (and so of lapsed_customers, which reads crm_rows) and of the Results
+-- base; finance shows them as their own 'ifood'/'99food' lines with an estimated
+-- commission (99 only once food99_fee_percent is set), and origin_report keys
+-- them by channel. courier_day_figures already counts only 'dinheiro' as cash.
+-- Same signatures and return types; grants restated as in the original migrations.
+-- ---------------------------------------------------------------------------
+create or replace function public.crm_rows(p_restaurant uuid)
+returns table(id uuid, name text, phone text, marketing_status text, tags text[], notes text,
+  orders_count integer, spent_cents bigint, avg_ticket_cents integer,
+  first_order_at timestamptz, last_order_at timestamptz, segment text)
+language sql stable security invoker set search_path=public as $$
+  with r as (select * from restaurants where id = p_restaurant),
+  o as (
+    select customer_phone as phone,
+      count(*)::int as orders_count,
+      sum(total_cents)::bigint as spent_cents,
+      min(created_at) as first_at,
+      max(created_at) as last_at,
+      count(*) filter (where created_at >= now() - make_interval(days => (select crm_recurring_days from r)))::int as rec_orders,
+      count(*) filter (where created_at >= now() - make_interval(days => (select crm_vip_days from r)))::int as vip_orders,
+      coalesce(sum(total_cents) filter (where created_at >= now() - make_interval(days => (select crm_vip_days from r))), 0)::bigint as vip_spent
+    from orders
+    where restaurant_id = p_restaurant and channel = 'propria' and status not in ('recusado','cancelado') and customer_phone <> ''
+    group by customer_phone
+  )
+  select c.id, c.name, c.phone, c.marketing_status, c.tags, c.notes,
+    coalesce(o.orders_count, 0),
+    coalesce(o.spent_cents, 0),
+    case when coalesce(o.orders_count, 0) = 0 then 0 else round(o.spent_cents::numeric / o.orders_count)::int end,
+    o.first_at, o.last_at,
+    case
+      when coalesce(o.orders_count, 0) = 0 then 'sem_pedidos'
+      when o.last_at < now() - make_interval(days => r.crm_lapsed_days) then 'sumido'
+      when o.vip_orders >= r.crm_vip_min_orders
+        or (r.crm_vip_min_spent_cents > 0 and o.vip_spent >= r.crm_vip_min_spent_cents) then 'vip'
+      when o.rec_orders >= r.crm_recurring_min_orders then 'recorrente'
+      else 'novo'
+    end
+  from contacts c cross join r left join o on o.phone = c.phone
+  where c.restaurant_id = p_restaurant
+$$;
+revoke all on function public.crm_rows(uuid) from public, anon, authenticated;
+
+create or replace function public.crm_customer(p_restaurant uuid, p_contact uuid) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare cust jsonb; ph text;
+begin
+  if not is_member(p_restaurant, true) then raise exception 'FORBIDDEN'; end if;
+  select to_jsonb(b), b.phone into cust, ph from crm_rows(p_restaurant) b where b.id = p_contact;
+  if cust is null then raise exception 'NOT_FOUND'; end if;
+  return cust || jsonb_build_object(
+    'favorites', coalesce((select jsonb_agg(jsonb_build_object('product_name', f.product_name, 'quantity', f.q) order by f.q desc, f.product_name)
+      from (select i.product_name, sum(i.quantity)::int as q
+            from order_items i join orders o on o.id = i.order_id and o.restaurant_id = i.restaurant_id
+            where o.restaurant_id = p_restaurant and o.customer_phone = ph and o.channel = 'propria' and o.status not in ('recusado','cancelado')
+            group by i.product_name order by q desc, i.product_name limit 3) f), '[]'::jsonb),
+    'fulfillment_mix', (select jsonb_build_object(
+        'mesa', count(*) filter (where fulfillment = 'mesa'),
+        'retirada', count(*) filter (where fulfillment = 'retirada'),
+        'entrega', count(*) filter (where fulfillment = 'entrega'))
+      from orders where restaurant_id = p_restaurant and customer_phone = ph and channel = 'propria' and status not in ('recusado','cancelado')),
+    'addresses', coalesce((select jsonb_agg(y.a order by y.at desc) from (
+        select * from (
+          select distinct on (lower(a.street), lower(a.number), lower(a.complement))
+            jsonb_build_object('zone_name', a.zone_name, 'street', a.street, 'number', a.number,
+              'complement', a.complement, 'reference', a.reference) as a, o.created_at as at
+          from order_addresses a join orders o on o.id = a.order_id and o.restaurant_id = a.restaurant_id
+          where o.restaurant_id = p_restaurant and o.customer_phone = ph and o.channel = 'propria'
+          order by lower(a.street), lower(a.number), lower(a.complement), o.created_at desc) x
+        order by x.at desc limit 3) y), '[]'::jsonb),
+    'orders', coalesce((select jsonb_agg(z.j order by z.created_at desc) from (
+        select jsonb_build_object('id', id, 'number', number, 'created_at', created_at, 'status', status,
+          'fulfillment', fulfillment, 'total_cents', total_cents) as j, created_at
+        from orders where restaurant_id = p_restaurant and customer_phone = ph and channel = 'propria'
+        order by created_at desc limit 20) z), '[]'::jsonb)
+  );
+end $$;
+revoke all on function public.crm_customer(uuid,uuid) from public, anon;
+grant execute on function public.crm_customer(uuid,uuid) to authenticated;
+
+create or replace function public.results_report(p_restaurant uuid,p_month date) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare tz text; fee numeric; month_day date; m_start timestamptz; m_end timestamptz; prev_start timestamptz; result jsonb;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if p_month is null then raise exception 'INVALID_INPUT'; end if;
+ select timezone,ifood_fee_percent into tz,fee from restaurants where id=p_restaurant;
+ month_day:=date_trunc('month',p_month)::date;
+ m_start:=month_day::timestamp at time zone tz;
+ m_end:=(month_day+interval '1 month')::timestamp at time zone tz;
+ prev_start:=(month_day-interval '1 month')::timestamp at time zone tz;
+ with delivered as (
+   select o.* from orders o where o.restaurant_id=p_restaurant and o.channel='propria' and o.status='entregue'
+ ), cur as (
+   select * from delivered where created_at>=m_start and created_at<m_end
+ ), prev as (
+   select * from delivered where created_at>=prev_start and created_at<m_start
+ ), phones as (
+   select customer_phone as phone,min(created_at) as first_in_month from cur where customer_phone<>'' group by customer_phone
+ ), history as (
+   select p.phone,p.first_in_month,
+     (select max(o.created_at) from orders o where o.restaurant_id=p_restaurant and o.customer_phone=p.phone and o.channel='propria' and o.status='entregue' and o.created_at<m_start) as last_before
+   from phones p
+ ), items as (
+   select i.product_id,i.product_name,i.quantity,i.unit_price_cents,o.created_at
+   from order_items i join cur o on o.id=i.order_id and o.restaurant_id=i.restaurant_id
+ ), dishes as (
+   select product_id,(array_agg(product_name order by created_at desc))[1] as name,
+     sum(quantity)::bigint as quantity,sum(quantity*unit_price_cents)::bigint as revenue_cents
+   from items group by product_id
+ ), viewers as (
+   select distinct v.product_id,v.guest_session_id from video_view_sessions v
+   where v.restaurant_id=p_restaurant and v.qualified and v.created_at>=m_start and v.created_at<m_end
+ ), videos as (
+   select v.product_id,count(*) as qualified_views,
+     count(*) filter (where exists(select 1 from cart_add_events c where c.restaurant_id=p_restaurant
+       and c.product_id=v.product_id and c.guest_session_id=v.guest_session_id
+       and c.created_at>=m_start and c.created_at<m_end)) as adds
+   from viewers v group by v.product_id
+ )
+ select jsonb_build_object(
+  'month',to_char(month_day,'YYYY-MM-DD'),
+  'timezone',tz,
+  'fee_percent',fee,
+  'orders',jsonb_build_object(
+    'count',(select count(*) from cur),
+    'revenue_cents',(select coalesce(sum(total_cents),0) from cur),
+    'average_cents',(select coalesce(round(avg(total_cents)),0) from cur),
+    'by_fulfillment',jsonb_build_object(
+      'mesa',(select jsonb_build_object('count',count(*),'revenue_cents',coalesce(sum(total_cents),0)) from cur where fulfillment='mesa'),
+      'retirada',(select jsonb_build_object('count',count(*),'revenue_cents',coalesce(sum(total_cents),0)) from cur where fulfillment='retirada'),
+      'entrega',(select jsonb_build_object('count',count(*),'revenue_cents',coalesce(sum(total_cents),0)) from cur where fulfillment='entrega'))),
+  'previous',(select jsonb_build_object('count',count(*),'revenue_cents',coalesce(sum(total_cents),0)) from prev),
+  'ifood',(select jsonb_build_object('base_cents',coalesce(sum(total_cents),0),
+     'saved_cents',round(coalesce(sum(total_cents),0)*fee/100)) from cur where fulfillment in ('retirada','entrega')),
+  'customers',(select jsonb_build_object('total',count(*),
+     'new',count(*) filter (where last_before is null),
+     'returning',count(*) filter (where last_before is not null),
+     'reactivated',count(*) filter (where last_before is not null and first_in_month-last_before>=interval '30 days')) from history),
+  'top_quantity',coalesce((select jsonb_agg(jsonb_build_object('product_id',product_id,'name',name,'quantity',quantity,'revenue_cents',revenue_cents)
+     order by quantity desc,revenue_cents desc,name,product_id) from (select * from dishes order by quantity desc,revenue_cents desc,name,product_id limit 5) t),'[]'::jsonb),
+  'top_revenue',coalesce((select jsonb_agg(jsonb_build_object('product_id',product_id,'name',name,'quantity',quantity,'revenue_cents',revenue_cents)
+     order by revenue_cents desc,quantity desc,name,product_id) from (select * from dishes order by revenue_cents desc,quantity desc,name,product_id limit 5) t),'[]'::jsonb),
+  'top_videos',coalesce((select jsonb_agg(jsonb_build_object('product_id',t.product_id,'name',coalesce(p.name,'Produto removido'),
+     'adds',t.adds,'qualified_views',t.qualified_views) order by t.adds desc,t.qualified_views desc,p.name,t.product_id)
+     from (select * from videos order by adds desc,qualified_views desc,product_id limit 5) t
+     left join products p on p.id=t.product_id and p.restaurant_id=p_restaurant),'[]'::jsonb)
+ ) into result;
+ return result;
+end $$;
+revoke all on function public.results_report(uuid,date) from public,anon;
+grant execute on function public.results_report(uuid,date) to authenticated;
+
+create or replace function public.origin_report(p_restaurant uuid,p_month date) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare tz text; m_start timestamptz; m_end timestamptz;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if p_month is null then raise exception 'INVALID_INPUT'; end if;
+ select timezone into tz from restaurants where id=p_restaurant;
+ m_start:=date_trunc('month',p_month)::date::timestamp at time zone tz;
+ m_end:=(date_trunc('month',p_month)::date+interval '1 month')::timestamp at time zone tz;
+ return coalesce((select jsonb_agg(jsonb_build_object('origin',k,'orders',n,'total_cents',t) order by t desc,k)
+  from (select case when channel<>'propria' then channel when fulfillment='mesa' then 'mesa' else coalesce(origin,'direto') end k,count(*)::int n,sum(total_cents)::bigint t
+        from orders where restaurant_id=p_restaurant and status='entregue' and created_at>=m_start and created_at<m_end group by 1) s),'[]'::jsonb);
+end $$;
+revoke all on function public.origin_report(uuid,date) from public,anon;
+grant execute on function public.origin_report(uuid,date) to authenticated;
+
+create or replace function public.finance_sales(p_restaurant uuid,p_from date,p_to date) returns jsonb
+language sql stable security invoker set search_path=public as $$
+ with r as (select rr.timezone tz,coalesce(f.card_fee_percent,0) cardp,coalesce(f.pix_fee_percent,0) pixp,
+   rr.ifood_fee_percent ifoodp,rr.food99_fee_percent food99p
+   from restaurants rr left join restaurant_finance_settings f on f.restaurant_id=rr.id where rr.id=p_restaurant),
+ o as (
+  select case when o.channel<>'propria' then o.channel when o.fulfillment='mesa' then 'mesa' else coalesce(o.payment_method,'outro') end m,o.total_cents,o.delivery_fee_cents,o.discount_cents
+  from orders o,r where o.restaurant_id=p_restaurant and o.status='entregue'
+   and o.created_at>=(p_from::timestamp at time zone r.tz) and o.created_at<(p_to::timestamp at time zone r.tz)),
+ g as (select m,count(*)::int n,sum(total_cents)::bigint t from o group by m)
+ select jsonb_build_object(
+  'methods',coalesce((select jsonb_agg(jsonb_build_object('method',m,'orders',n,'total_cents',t) order by t desc,m) from g),'[]'::jsonb),
+  'items_cents',coalesce((select sum(total_cents-delivery_fee_cents+discount_cents) from o),0),
+  'delivery_fees_cents',coalesce((select sum(delivery_fee_cents) from o),0),
+  'discount_cents',coalesce((select sum(discount_cents) from o),0),
+  'sold_cents',coalesce((select sum(total_cents) from o),0),
+  'machine_fee_cents',floor(coalesce((select t from g where m='cartao'),0)*(select cardp from r)/100.0)::bigint
+                     +floor(coalesce((select t from g where m='pix'),0)*(select pixp from r)/100.0)::bigint,
+  'platform_fee_cents',floor(coalesce((select t from g where m='ifood'),0)*(select ifoodp from r)/100.0)::bigint
+                     +coalesce(floor(coalesce((select t from g where m='99food'),0)*(select food99p from r)/100.0)::bigint,0))
+$$;
+revoke all on function public.finance_sales(uuid,date,date) from public,anon,authenticated;
+
+create or replace function public.cash_day(p_restaurant uuid,p_day date) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare s jsonb; inc jsonb; inc_total bigint;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if p_day is null then raise exception 'INVALID_INPUT'; end if;
+ s:=finance_sales(p_restaurant,p_day,p_day+1);
+ select coalesce(jsonb_agg(jsonb_build_object('id',id,'description',description,'amount_cents',amount_cents) order by created_at),'[]'::jsonb),coalesce(sum(amount_cents),0)
+  into inc,inc_total from finance_entries where restaurant_id=p_restaurant and kind='income' and entry_date=p_day;
+ return s||jsonb_build_object('day',p_day,'other_income',inc,'other_income_cents',inc_total,
+  'net_cents',(s->>'sold_cents')::bigint-(s->>'machine_fee_cents')::bigint-(s->>'platform_fee_cents')::bigint+inc_total);
+end $$;
+revoke all on function public.cash_day(uuid,date) from public,anon;
+grant execute on function public.cash_day(uuid,date) to authenticated;
+
+create or replace function public.finance_month(p_restaurant uuid,p_month date) returns jsonb
+language plpgsql stable security definer set search_path=public as $$
+declare m date; prev date; next_m date; s jsonb; ps jsonb; inc bigint; pinc bigint; exp bigint; pexp bigint; profit bigint; pprofit bigint;
+begin
+ if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
+ if p_month is null then raise exception 'INVALID_INPUT'; end if;
+ m:=date_trunc('month',p_month)::date; prev:=(m-interval '1 month')::date; next_m:=(m + interval '1 month')::date;
+ s:=finance_sales(p_restaurant,m,next_m);
+ ps:=finance_sales(p_restaurant,prev,m);
+ select coalesce(sum(amount_cents) filter (where kind='income' and entry_date>=m and entry_date<next_m),0),
+        coalesce(sum(amount_cents) filter (where kind='income' and entry_date>=prev and entry_date<m),0),
+        coalesce(sum(amount_cents) filter (where kind='expense' and entry_date>=m and entry_date<next_m),0),
+        coalesce(sum(amount_cents) filter (where kind='expense' and entry_date>=prev and entry_date<m),0)
+  into inc,pinc,exp,pexp from finance_entries where restaurant_id=p_restaurant and entry_date>=prev and entry_date<next_m;
+ profit:=(s->>'sold_cents')::bigint+inc-(s->>'machine_fee_cents')::bigint-(s->>'platform_fee_cents')::bigint-exp;
+ pprofit:=(ps->>'sold_cents')::bigint+pinc-(ps->>'machine_fee_cents')::bigint-(ps->>'platform_fee_cents')::bigint-pexp;
+ return jsonb_build_object('month',m,'sales',s,'other_income_cents',inc,'expenses_cents',exp,'profit_cents',profit,'previous_profit_cents',pprofit,
+  'by_category',coalesce((select jsonb_agg(jsonb_build_object('category',category,'total_cents',t) order by t desc,category) from
+    (select category,sum(amount_cents)::bigint t from finance_entries where restaurant_id=p_restaurant and kind='expense' and entry_date>=m and entry_date<next_m group by category) c),'[]'::jsonb),
+  'entries',coalesce((select jsonb_agg(jsonb_build_object('id',id,'kind',kind,'description',description,'category',category,'amount_cents',amount_cents,'entry_date',entry_date,'due_date',due_date,'paid_at',paid_at) order by entry_date desc,created_at desc) from
+    finance_entries where restaurant_id=p_restaurant and entry_date>=m and entry_date<next_m),'[]'::jsonb));
+end $$;
+revoke all on function public.finance_month(uuid,date) from public,anon;
+grant execute on function public.finance_month(uuid,date) to authenticated;
