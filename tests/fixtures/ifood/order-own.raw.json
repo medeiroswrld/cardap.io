@@ -1,0 +1,10 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "o-own-1", "displayId": "1001", "orderType": "DELIVERY", "orderTiming": "IMMEDIATE", "createdAt": "2026-12-02T12:00:00Z",
+  "merchant": { "id": "m-1" },
+  "customer": { "name": "Ana Souza", "phone": { "number": "0800 705 0505", "localizer": "99887766" } },
+  "items": [{ "name": "Pizza Calabresa", "externalCode": "PZ1", "quantity": 2, "unitPrice": 30, "options": [{ "name": "Borda catupiry", "quantity": 1, "unitPrice": 5 }], "observations": "sem cebola" }],
+  "total": { "subTotal": 60, "deliveryFee": 7, "benefits": 10, "orderAmount": 57 },
+  "payments": { "prepaid": 57, "pending": 0, "methods": [{ "value": 57, "type": "ONLINE", "method": "PIX" }] },
+  "delivery": { "deliveredBy": "MERCHANT", "deliveryAddress": { "streetName": "Rua das Flores", "streetNumber": "120", "complement": "ap 4", "reference": "", "neighborhood": "Jardim" } }
+}

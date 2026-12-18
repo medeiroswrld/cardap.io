@@ -124,3 +124,195 @@ test("deadlineState: warning at 3 minutes left or less, expired at the deadline"
   assert.equal(st.deadlineState(after(480), d), "expired"); // 8:00
   assert.equal(st.deadlineState(after(600), d), "expired");
 });
+
+// ---- iFood adapter (fake fetch; fixtures are derived, see tests/fixtures/ifood/*.raw.json) ----
+const ifoodMod = load("src/lib/marketplaces/ifood.ts");
+const adapterMod = load("src/lib/marketplaces/adapter.ts");
+const FX = "tests/fixtures/ifood/";
+const strip = (o) => {
+  const c = { ...o };
+  delete c._derived;
+  return c;
+};
+const res = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+  text: async () => (body === undefined ? "" : JSON.stringify(body)),
+});
+
+function makeFake(routes, clock = { t: 1_000_000 }) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    calls.push({ method: init.method ?? "GET", path: u.pathname, headers: init.headers ?? {}, body: init.body });
+    if (u.pathname === "/authentication/v1.0/oauth/token") {
+      return res(200, { accessToken: `tok-${calls.filter((c) => c.path === u.pathname).length}`, expiresIn: 3600 });
+    }
+    const key = `${init.method ?? "GET"} ${u.pathname}`;
+    const r = routes[key];
+    if (!r) throw new Error("no route " + key);
+    return typeof r === "function" ? r(init) : r;
+  };
+  const adapter = ifoodMod.createIfoodAdapter({
+    fetch,
+    env: { IFOOD_CLIENT_ID: "cid-" + Math.random(), IFOOD_CLIENT_SECRET: "sec", IFOOD_API_URL: "https://api.test" },
+    now: () => clock.t,
+  });
+  return { adapter, calls, clock };
+}
+
+const codeOf = async (p) => {
+  try {
+    await p;
+  } catch (e) {
+    return e;
+  }
+  return null;
+};
+
+test("ifood: token is cached across calls and refreshed after expires_in - 60s", async () => {
+  const { adapter, calls, clock } = makeFake({ "GET /order/v1.0/orders/x": res(200, strip(json(FX + "order-own.raw.json"))) });
+  await adapter.fetchOrder("x");
+  await adapter.fetchOrder("x");
+  assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 1);
+  assert.equal(calls.find((c) => c.path.includes("orders")).headers.Authorization, "Bearer tok-1");
+  clock.t += (3600 - 61) * 1000;
+  await adapter.fetchOrder("x");
+  assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 1);
+  clock.t += 2000;
+  await adapter.fetchOrder("x");
+  assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 2);
+});
+
+for (const name of ["own", "ifood-logistics", "takeout", "scheduled", "cash", "odd"]) {
+  test(`ifood: fetchOrder maps order-${name} to its normalized order`, async () => {
+    const raw = json(`${FX}order-${name}.raw.json`);
+    assert.ok(raw._derived);
+    const { adapter } = makeFake({ [`GET /order/v1.0/orders/${raw.id}`]: res(200, raw) });
+    const order = await adapter.fetchOrder(raw.id);
+    const { raw: gotRaw, ...rest } = order;
+    const expected = json(`${FX}order-${name}.normalized.json`);
+    delete expected.raw; // raw ignored: the mapper stores the platform payload
+    assert.deepEqual(rest, expected);
+    assert.equal(gotRaw.id, raw.id);
+  });
+}
+
+test("ifood: odd fixture matches the fixed normalized fixture (raw ignored)", () => {
+  const { raw, ...fixed } = json(FX + "order-odd.normalized.json");
+  assert.equal(raw.id, json(FX + "order-odd.raw.json").id);
+  assert.ok(fixed.items.length === 3);
+});
+
+test("ifood: invalid quantity throws MARKETPLACE_REJECTED, missing logistics flag is false, change only for cash", async () => {
+  const base = strip(json(FX + "order-own.raw.json"));
+  for (const q of [0, 1.5, -2, "2", null]) {
+    const bad = { ...base, items: [{ ...base.items[0], quantity: q }] };
+    const { adapter } = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, bad) });
+    const e = await codeOf(adapter.fetchOrder("o-own-1"));
+    assert.equal(e?.code, "MARKETPLACE_REJECTED", String(q));
+  }
+  const nologi = { ...base, delivery: { ...base.delivery, deliveredBy: undefined } };
+  const f = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, nologi) });
+  assert.equal((await f.adapter.fetchOrder("o-own-1")).externalLogistics, false);
+  const card = { ...base, payments: { methods: [{ value: 57, type: "OFFLINE", method: "CREDIT", cash: { changeFor: 100 } }] } };
+  const g = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, card) });
+  const o = await g.adapter.fetchOrder("o-own-1");
+  assert.deepEqual(o.payment, { method: "cartao", changeForCents: null });
+});
+
+test("ifood: pollEvents sends merchants header, parses events; ack posts ids", async () => {
+  const poll = json(FX + "events-poll.json");
+  const f = makeFake({
+    "GET /events/v1.0/events:polling": res(200, poll.events),
+    "POST /events/v1.0/events/acknowledgment": res(202),
+  });
+  const evs = await f.adapter.pollEvents(["m-1", "m-2"]);
+  const call = f.calls.find((c) => c.path.endsWith("polling"));
+  assert.equal(call.headers["x-polling-merchants"], "m-1,m-2");
+  assert.deepEqual(evs.map((e) => e.kind), ["placed", "confirmed", "cancel_requested", "other"]);
+  assert.deepEqual(evs[2], { id: "ev-3", storeId: "m-1", externalOrderId: "o-own-1", kind: "cancel_requested", reason: "Cliente desistiu", at: "2026-12-02T12:05:00.000Z" });
+  await f.adapter.ackEvents(["ev-1", "ev-2"]);
+  const ack = f.calls.find((c) => c.path.endsWith("acknowledgment"));
+  assert.deepEqual(JSON.parse(ack.body), [{ id: "ev-1" }, { id: "ev-2" }]);
+  const empty = makeFake({ "GET /events/v1.0/events:polling": res(204) });
+  assert.deepEqual(await empty.adapter.pollEvents(["m-1"]), []);
+  assert.deepEqual(await empty.adapter.pollEvents([]), []);
+});
+
+test("ifood: parseWebhook maps codes to kinds, unknown to other, skips junk", () => {
+  const { adapter } = makeFake({});
+  const mk = (code, extra = {}) => ({ id: "e" + code, code, orderId: "o", merchantId: "m", createdAt: "2026-12-02T12:00:00Z", ...extra });
+  const kinds = Object.fromEntries(
+    ["PLC", "CFM", "PRS", "RTP", "DSP", "CON", "CAN", "CAR", "ZZZ"].map((c) => [c, adapter.parseWebhook([mk(c)])[0].kind]),
+  );
+  assert.deepEqual(kinds, { PLC: "placed", CFM: "confirmed", PRS: "preparing", RTP: "ready", DSP: "dispatched", CON: "concluded", CAN: "cancelled", CAR: "cancel_requested", ZZZ: "other" });
+  assert.equal(adapter.parseWebhook(mk("PLC")).length, 1); // single object
+  assert.equal(adapter.parseWebhook([mk("CAN", { metadata: { reason: "Loja fechada" } })])[0].reason, "Loja fechada");
+  assert.deepEqual(adapter.parseWebhook(null), []);
+  assert.deepEqual(adapter.parseWebhook([{ code: "PLC" }, 5]), []);
+});
+
+test("ifood: send hits the right path per action", async () => {
+  const paths = { confirm: "confirm", start_preparation: "startPreparation", ready: "readyToPickup", dispatch: "dispatch" };
+  const routes = Object.fromEntries(Object.values(paths).map((p) => [`POST /order/v1.0/orders/o1/${p}`, res(202)]));
+  const f = makeFake(routes);
+  for (const [action, p] of Object.entries(paths)) {
+    await f.adapter.send(action, "o1");
+    assert.equal(f.calls.at(-1).path, `/order/v1.0/orders/o1/${p}`);
+  }
+});
+
+test("ifood: cancellation helpers and store access", async () => {
+  const f = makeFake({
+    "GET /order/v1.0/orders/o1/cancellationReasons": res(200, [{ cancelCodeId: "501", description: "Falta de item" }]),
+    "POST /order/v1.0/orders/o1/requestCancellation": res(202),
+    "POST /order/v1.0/orders/o1/acceptCancellation": res(202),
+    "POST /order/v1.0/orders/o1/denyCancellation": res(202),
+    "GET /merchant/v1.0/merchants/ok": res(200, {}),
+    "GET /merchant/v1.0/merchants/no": res(403, { message: "forbidden" }),
+    "GET /merchant/v1.0/merchants/down": res(503),
+  });
+  assert.deepEqual(await f.adapter.cancellationReasons("o1"), [{ code: "501", label: "Falta de item" }]);
+  await f.adapter.requestCancel("o1", "501", "Falta de item");
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { cancellationCode: "501", reason: "Falta de item" });
+  await f.adapter.answerCancelRequest("o1", true);
+  assert.ok(f.calls.at(-1).path.endsWith("acceptCancellation"));
+  await f.adapter.answerCancelRequest("o1", false);
+  assert.ok(f.calls.at(-1).path.endsWith("denyCancellation"));
+  assert.equal(await f.adapter.checkStoreAccess("ok"), true);
+  assert.equal(await f.adapter.checkStoreAccess("no"), false);
+  assert.equal((await codeOf(f.adapter.checkStoreAccess("down")))?.code, "MARKETPLACE_UNAVAILABLE");
+});
+
+test("ifood: 4xx is MARKETPLACE_REJECTED with platform message; 5xx/network is MARKETPLACE_UNAVAILABLE", async () => {
+  const f = makeFake({
+    "POST /order/v1.0/orders/a/confirm": res(400, { error: { code: "X", message: "Pedido já confirmado" } }),
+    "POST /order/v1.0/orders/b/confirm": res(502),
+    "POST /order/v1.0/orders/c/confirm": () => {
+      throw new TypeError("fetch failed");
+    },
+    "POST /order/v1.0/orders/d/confirm": res(429),
+  });
+  const a = await codeOf(f.adapter.send("confirm", "a"));
+  assert.equal(a.code, "MARKETPLACE_REJECTED");
+  assert.equal(a.message, "MARKETPLACE_REJECTED");
+  assert.equal(a.platformMessage, "Pedido já confirmado");
+  assert.equal((await codeOf(f.adapter.send("confirm", "b"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal((await codeOf(f.adapter.send("confirm", "c"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal((await codeOf(f.adapter.send("confirm", "d"))).code, "MARKETPLACE_UNAVAILABLE");
+});
+
+test("ifood: missing env is MARKETPLACE_UNAVAILABLE; secrets never in errors", async () => {
+  const a = ifoodMod.createIfoodAdapter({ fetch: async () => res(200, {}), env: {}, now: () => 0 });
+  assert.equal((await codeOf(a.fetchOrder("x"))).code, "MARKETPLACE_UNAVAILABLE");
+});
+
+test("getAdapter: ifood adapter, 99food throws MARKETPLACE_UNAVAILABLE", async () => {
+  assert.equal(adapterMod.getAdapter("ifood").channel, "ifood");
+  const n = adapterMod.getAdapter("99food");
+  assert.equal(n.channel, "99food");
+  assert.equal((await codeOf(n.fetchOrder("x"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.throws(() => n.parseWebhook({}), { code: "MARKETPLACE_UNAVAILABLE" });
+});

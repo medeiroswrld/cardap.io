@@ -1,0 +1,263 @@
+/**
+ * iFood adapter (Merchant API: Authentication, Order, Events, Merchant modules).
+ *
+ * DOCS STATUS: developer.ifood.com.br answered HTTP 403 to automated fetches (2026-12-18), so the
+ * endpoint paths, event codes and payload field names below come from prior knowledge of the
+ * public iFood API, NOT from verified doc examples. Fixtures in tests/fixtures/ifood/*.raw.json and
+ * events-poll.json carry a top-level "_derived" key for that reason. Correct the mapping at
+ * sandbox homologation. Doc entry points to check against:
+ *   https://developer.ifood.com.br/pt-BR/docs/guides/order/events
+ *   https://developer.ifood.com.br/pt-BR/docs/guides/order/details
+ *   https://developer.ifood.com.br/pt-BR/docs/guides/authentication
+ * Env (never logged): IFOOD_CLIENT_ID, IFOOD_CLIENT_SECRET, IFOOD_API_URL.
+ */
+import { marketplaceError } from "./adapter";
+import type { MarketplaceAdapter, PlatformEvent, PlatformEventKind } from "./adapter";
+import { normalizeAddress, normalizeItems } from "./normalize";
+import type { OutboxAction, PlatformItem, PlatformOrder } from "./types";
+
+type FetchLike = (
+  url: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string },
+) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+
+type Deps = { fetch: FetchLike; env: Record<string, string | undefined>; now: () => number };
+
+// code and fullCode are both accepted.
+const EVENT_KINDS: Record<string, PlatformEventKind> = {
+  PLC: "placed", PLACED: "placed",
+  CFM: "confirmed", CONFIRMED: "confirmed",
+  PRS: "preparing", PREPARATION_STARTED: "preparing",
+  RTP: "ready", READY_TO_PICKUP: "ready",
+  DSP: "dispatched", DISPATCHED: "dispatched",
+  CON: "concluded", CONCLUDED: "concluded",
+  CAN: "cancelled", CANCELLED: "cancelled",
+  CAR: "cancel_requested", CANCELLATION_REQUESTED: "cancel_requested",
+  CARF: "cancel_request_closed", CANCELLATION_REQUEST_FAILED: "cancel_request_closed",
+};
+
+const ACTION_PATHS: Record<OutboxAction, string> = {
+  confirm: "confirm",
+  start_preparation: "startPreparation",
+  ready: "readyToPickup",
+  dispatch: "dispatch",
+};
+
+const tokens = new Map<string, { value: string; expiresAt: number }>();
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
+const str = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
+const cents = (v: unknown) => Math.round((typeof v === "number" ? v : Number(v) || 0) * 100);
+const iso = (v: unknown, fallback: number) => {
+  const d = new Date(str(v));
+  return Number.isNaN(d.getTime()) ? new Date(fallback).toISOString() : d.toISOString();
+};
+
+function platformMessage(body: unknown): string | undefined {
+  const b = obj(body);
+  const e = obj(b.error);
+  return str(e.message) || str(b.message) || str(b.error) || undefined;
+}
+
+export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapter {
+  async function call(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; auth?: boolean } = {}) {
+    const base = env.IFOOD_API_URL;
+    const clientId = env.IFOOD_CLIENT_ID;
+    const clientSecret = env.IFOOD_CLIENT_SECRET;
+    if (!base || !clientId || !clientSecret) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+    const cacheKey = `${base}|${clientId}`;
+    const credentials = new URLSearchParams({ grantType: "client_credentials", clientId, clientSecret }).toString();
+
+    async function token(): Promise<string> {
+      const hit = tokens.get(cacheKey);
+      if (hit && hit.expiresAt > now()) return hit.value;
+      const r = await send("POST", "/authentication/v1.0/oauth/token", {
+        "Content-Type": "application/x-www-form-urlencoded",
+      }, credentials);
+      const j = obj(r.body);
+      const value = str(j.accessToken);
+      if (!value) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+      const ttl = (Number(j.expiresIn) || 0) - 60;
+      tokens.set(cacheKey, { value, expiresAt: now() + Math.max(ttl, 0) * 1000 });
+      return value;
+    }
+
+    async function send(m: string, p: string, headers: Record<string, string>, body?: string) {
+      let r;
+      try {
+        r = await fetch(base + p, { method: m, headers, body });
+      } catch {
+        throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+      }
+      let parsed: unknown;
+      try {
+        const text = await r.text();
+        parsed = text ? JSON.parse(text) : undefined;
+      } catch {
+        parsed = undefined;
+      }
+      if (r.ok) return { status: r.status, body: parsed };
+      if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
+        throw marketplaceError("MARKETPLACE_REJECTED", platformMessage(parsed));
+      }
+      throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+    }
+
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    headers.Authorization = `Bearer ${await token()}`;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    return send(method, path, headers, opts.body === undefined ? undefined : JSON.stringify(opts.body));
+  }
+
+  function mapOrder(rawIn: unknown): PlatformOrder {
+    const raw = { ...obj(rawIn) };
+    delete raw._derived;
+    const merchant = obj(raw.merchant);
+    const customer = obj(raw.customer);
+    const phone = obj(customer.phone);
+    const total = obj(raw.total);
+    const delivery = obj(raw.delivery);
+    const payments = obj(raw.payments);
+    const orderType = str(raw.orderType);
+    const fulfillment = orderType === "DELIVERY" ? "entrega" : orderType === "TAKEOUT" ? "retirada" : null;
+    const externalId = str(raw.id);
+    if (!fulfillment || !externalId) throw marketplaceError("MARKETPLACE_REJECTED", `Unsupported order type: ${orderType}`);
+
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const items: PlatformItem[] = rawItems.map((x) => {
+      const it = obj(x);
+      const quantity = it.quantity;
+      if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 1) {
+        throw marketplaceError("MARKETPLACE_REJECTED", `Invalid item quantity: ${String(quantity)}`);
+      }
+      const options = (Array.isArray(it.options) ? it.options : []).map((o) => {
+        const op = obj(o);
+        return `${typeof op.quantity === "number" ? op.quantity : 1}x ${str(op.name)}`;
+      });
+      const obs = str(it.observations).trim();
+      const optionsPrice = typeof it.optionsPrice === "number" ? it.optionsPrice : 0;
+      return {
+        name: str(it.name),
+        externalCode: str(it.externalCode) || null,
+        quantity,
+        unitPriceCents: cents((typeof it.unitPrice === "number" ? it.unitPrice : 0) + optionsPrice / quantity),
+        details: [...options, ...(obs ? [obs] : [])].join("; "),
+      };
+    });
+    if (items.length === 0) throw marketplaceError("MARKETPLACE_REJECTED", "Order without items");
+
+    const addr = obj(delivery.deliveryAddress);
+    const address =
+      fulfillment === "entrega"
+        ? normalizeAddress({
+            street: str(addr.streetName) || str(addr.formattedAddress),
+            number: str(addr.streetNumber),
+            complement: str(addr.complement),
+            reference: str(addr.reference),
+            neighborhood: str(addr.neighborhood),
+          })
+        : null;
+
+    const methods = Array.isArray(payments.methods) ? payments.methods.map(obj) : [];
+    const m = methods[0] ?? {};
+    const methodName = str(m.method).toUpperCase();
+    const isCash = methodName === "CASH";
+    const online = str(m.type).toUpperCase() === "ONLINE" || (!isCash && (Number(payments.prepaid) || 0) > 0 && !methods.some((x) => str(x.type).toUpperCase() === "OFFLINE"));
+    const method: PlatformOrder["payment"]["method"] = isCash ? "dinheiro" : online ? "online" : "cartao";
+    const changeFor = cents(obj(m.cash).changeFor);
+
+    const schedule = obj(raw.schedule);
+    const scheduledFor =
+      str(raw.orderTiming) === "SCHEDULED" && str(schedule.deliveryDateTimeStart)
+        ? iso(schedule.deliveryDateTimeStart, now())
+        : null;
+
+    return {
+      externalId,
+      displayId: str(raw.displayId),
+      storeId: str(merchant.id),
+      createdAt: iso(raw.createdAt, now()),
+      scheduledFor,
+      fulfillment,
+      originalType: orderType,
+      externalLogistics: fulfillment === "entrega" && str(delivery.deliveredBy).toUpperCase() === "IFOOD",
+      customer: {
+        name: str(customer.name),
+        phone: str(phone.localizer) ? `${str(phone.number)} ID: ${str(phone.localizer)}` : str(phone.number),
+      },
+      address,
+      items: normalizeItems(items),
+      deliveryFeeCents: cents(total.deliveryFee),
+      discountCents: cents(total.benefits),
+      totalCents: cents(total.orderAmount),
+      payment: { method, changeForCents: method === "dinheiro" && changeFor > 0 ? changeFor : null },
+      raw,
+    };
+  }
+
+  function mapEvent(e: unknown): PlatformEvent | null {
+    const ev = obj(e);
+    const id = str(ev.id);
+    const externalOrderId = str(ev.orderId);
+    if (!id || !externalOrderId) return null;
+    const meta = obj(ev.metadata);
+    return {
+      id,
+      storeId: str(ev.merchantId),
+      externalOrderId,
+      kind: EVENT_KINDS[str(ev.fullCode)] ?? EVENT_KINDS[str(ev.code)] ?? "other",
+      reason: str(meta.reason) || str(meta.cancelCodeDescription) || str(meta.cancellationReason) || null,
+      at: iso(ev.createdAt, now()),
+    };
+  }
+
+  const order = (id: string, tail: string) => `/order/v1.0/orders/${encodeURIComponent(id)}/${tail}`;
+
+  return {
+    channel: "ifood",
+    async fetchOrder(externalId) {
+      const r = await call("GET", `/order/v1.0/orders/${encodeURIComponent(externalId)}`);
+      return mapOrder(r.body);
+    },
+    async pollEvents(storeIds) {
+      if (storeIds.length === 0) return [];
+      const r = await call("GET", "/events/v1.0/events:polling", { headers: { "x-polling-merchants": storeIds.join(",") } });
+      const list = Array.isArray(r.body) ? r.body : [];
+      return list.map(mapEvent).filter((e): e is PlatformEvent => e !== null);
+    },
+    async ackEvents(ids) {
+      if (ids.length === 0) return;
+      await call("POST", "/events/v1.0/events/acknowledgment", { body: ids.map((id) => ({ id })) });
+    },
+    async send(action, externalId) {
+      await call("POST", order(externalId, ACTION_PATHS[action]));
+    },
+    async cancellationReasons(externalId) {
+      const r = await call("GET", order(externalId, "cancellationReasons"));
+      return (Array.isArray(r.body) ? r.body : []).map((x) => {
+        const o = obj(x);
+        return { code: str(o.cancelCodeId), label: str(o.description) };
+      });
+    },
+    async requestCancel(externalId, code, reason) {
+      await call("POST", order(externalId, "requestCancellation"), { body: { cancellationCode: code, reason } });
+    },
+    async answerCancelRequest(externalId, accept) {
+      await call("POST", order(externalId, accept ? "acceptCancellation" : "denyCancellation"));
+    },
+    async checkStoreAccess(storeId) {
+      try {
+        await call("GET", `/merchant/v1.0/merchants/${encodeURIComponent(storeId)}`);
+        return true;
+      } catch (e) {
+        if ((e as { code?: string }).code === "MARKETPLACE_REJECTED") return false;
+        throw e;
+      }
+    },
+    parseWebhook(body) {
+      const list = Array.isArray(body) ? body : body && typeof body === "object" ? [body] : [];
+      return list.map(mapEvent).filter((e): e is PlatformEvent => e !== null);
+    },
+  };
+}

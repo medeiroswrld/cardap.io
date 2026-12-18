@@ -1,0 +1,9 @@
+{
+  "externalId": "o-take-1", "displayId": "1003", "storeId": "m-1", "createdAt": "2026-12-02T13:00:00.000Z", "scheduledFor": null,
+  "fulfillment": "retirada", "originalType": "TAKEOUT", "externalLogistics": false,
+  "customer": { "name": "Bia", "phone": "0800 705 0505 ID: 111" },
+  "address": null,
+  "items": [{ "name": "Suco", "externalCode": null, "quantity": 1, "unitPriceCents": 800, "details": "" }],
+  "deliveryFeeCents": 0, "discountCents": 0, "totalCents": 800,
+  "payment": { "method": "online", "changeForCents": null }
+}

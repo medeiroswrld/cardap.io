@@ -1,0 +1,9 @@
+{
+  "externalId": "o-sched-1", "displayId": "1004", "storeId": "m-1", "createdAt": "2026-12-02T09:00:00.000Z", "scheduledFor": "2026-12-02T20:00:00.000Z",
+  "fulfillment": "entrega", "originalType": "DELIVERY", "externalLogistics": false,
+  "customer": { "name": "Caio", "phone": "0800 705 0505 ID: 222" },
+  "address": { "street": "Av Brasil", "number": "10", "complement": "", "reference": "", "neighborhood": "Centro" },
+  "items": [{ "name": "Lasanha", "externalCode": null, "quantity": 1, "unitPriceCents": 4000, "details": "" }],
+  "deliveryFeeCents": 600, "discountCents": 0, "totalCents": 4600,
+  "payment": { "method": "online", "changeForCents": null }
+}
