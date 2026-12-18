@@ -31,6 +31,10 @@ export type RestaurantRow = {
   menu_start_view?: "lista" | "reels";
   table_ask_contact?: boolean;
   ifood_fee_percent?: number | string;
+  courier_fee_from_cash?: boolean;
+  courier_paid_failed_runs?: boolean;
+  location_lat?: number | null;
+  location_lng?: number | null;
 };
 export type DeliveryZone = {
   id: string;
@@ -109,6 +113,21 @@ export type RealOrder = {
   created_at: string;
   estimate_minutes: number | null;
   cancellation_reason: string | null;
+  // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
+  run_id?: string | null;
+  out_at?: string | null;
+  delivery_issue?: string | null;
+  run_status?: string | null;
+  courier_id?: string | null;
+  courier_name?: string | null;
+  // Present only while out for delivery on a plan with tracking (first name only, never the trail).
+  courier?: {
+    first_name: string;
+    lat: number;
+    lng: number;
+    last_seen_at: string;
+    restaurant: { lat: number; lng: number } | null;
+  } | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
   pix_code?: string | null;

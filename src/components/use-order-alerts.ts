@@ -3,9 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { pendingCount, shouldPlayAlert } from "@/lib/order-alerts";
 import type { RealOrder } from "@/lib/connected-types";
 
-const MUTE_KEY = "gestao:alertas:mudo";
+export const MUTE_KEY = "gestao:alertas:mudo";
 
-function chime(context: AudioContext) {
+export function chime(context: AudioContext) {
   const now = context.currentTime;
   for (const [offset, frequency] of [[0, 880], [0.18, 1175]] as const) {
     const osc = context.createOscillator();

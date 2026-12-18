@@ -32,5 +32,7 @@ export default defineConfig([
     ".trail/**",
     ".cursor/**",
     ".gemini/**",
+    // Separate Expo project with its own package.json.
+    "entregador-app/**",
   ]),
 ]);

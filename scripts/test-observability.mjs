@@ -351,7 +351,7 @@ test("every exported API method uses the wrapper with an allowlisted static rout
       }
     }
   }
-  assert.equal(count, 39);
+  assert.equal(count, 59);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
@@ -469,4 +469,39 @@ test("billing routes are allowlisted and billing errors map to statuses and mess
   }
   assert.equal((await security.apiError(new Error("ASAAS_REJECTED")).json()).error, "O Asaas recusou a operação. Confira os dados e tente de novo.");
   assert.equal((await security.apiError(new Error("PLAN_REQUIRED")).json()).error, "Disponível no plano Profissional.");
+});
+
+test("courier routes are allowlisted and courier codes map to statuses", () => {
+  for (const route of [
+    "/api/courier/pair",
+    "/api/courier/me",
+    "/api/courier/runs/[runId]/start",
+    "/api/courier/orders/[orderId]/finish",
+    "/api/courier/locations",
+    "/api/cron/purge-courier-locations",
+    ...[
+      "couriers",
+      "couriers/[courierId]",
+      "couriers/[courierId]/pairing-code",
+      "couriers/[courierId]/devices/[deviceId]",
+      "couriers/live",
+      "couriers/settlements",
+      "runs",
+      "orders/[orderId]/delivery-issue",
+      "courier-settings",
+    ].map((part) => `/api/restaurants/[id]/${part}`),
+  ])
+    assert.equal(core.safeAction("POST", route), `POST ${route}`);
+  const expected = {
+    COURIER_TOKEN_INVALID: 401,
+    PAIRING_CODE_INVALID: 400,
+    RUN_NOT_ACTIVE: 409,
+    ORDER_NOT_DISPATCHABLE: 409,
+    COURIER_BUSY: 409,
+    ALREADY_SETTLED: 409,
+    LOCATION_THROTTLED: 429,
+    TRACKING_NOT_IN_PLAN: 403,
+  };
+  for (const [code, status] of Object.entries(expected))
+    assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);
 });

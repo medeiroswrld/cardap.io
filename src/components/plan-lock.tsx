@@ -5,6 +5,8 @@ import { Button } from "./ui/button";
 
 // One line per locked page: what the feature does for the restaurant.
 export const PAGE_BENEFITS: Partial<Record<PageKey, string>> = {
+  ao_vivo: "Veja no mapa onde cada motoboy está, quanto tempo está em rota e quais entregas estão atrasadas.",
+  acerto: "Feche o dia de cada motoboy: entregas feitas, taxas a pagar e dinheiro a devolver.",
   contatos: "Veja quem pede, quanto gasta e quando voltou, e chame cada cliente de volta.",
   avaliacoes: "Saiba o que seus clientes acharam de cada prato.",
   cupons: "Crie cupons de desconto e veja quantos pedidos cada um trouxe.",

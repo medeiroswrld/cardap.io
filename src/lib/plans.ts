@@ -18,7 +18,7 @@ export const FOUNDER_SLOTS = 10;
 
 export type Feature =
   | "crm" | "reviews" | "coupons" | "lapsed" | "results" | "metrics" | "origin"
-  | "finance" | "upsell" | "theme_full";
+  | "finance" | "upsell" | "theme_full" | "courier_tracking";
 
 // Minimum plan for each feature. Everything else is available from Essencial.
 export const FEATURES: Record<Feature, SellablePlan> = {
@@ -32,6 +32,7 @@ export const FEATURES: Record<Feature, SellablePlan> = {
   finance: "profissional",
   upsell: "profissional",
   theme_full: "profissional",
+  courier_tracking: "profissional",
 };
 const PAGE_FEATURE: Partial<Record<PageKey, Feature>> = {
   contatos: "crm",
@@ -44,6 +45,8 @@ const PAGE_FEATURE: Partial<Record<PageKey, Feature>> = {
   caixa: "finance",
   mes: "finance",
   contas: "finance",
+  ao_vivo: "courier_tracking",
+  acerto: "courier_tracking",
 };
 const RANK: Record<Plan, number> = { essencial: 0, profissional: 1, agencia: 1 };
 

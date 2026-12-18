@@ -76,3 +76,39 @@ Validação de 22/10/2026: 45 verificações de banco, 11 testes de observabilid
 Antes de receber público: testar dois restaurantes e mesas diferentes, conferir destino do QR, abrir o cardápio em outro navegador, enviar um pedido com opcionais, acompanhar até entregue, testar curtidas/comentários e sua moderação, verificar fotos/vídeos e métricas. Um piloto assistido não equivale a prontidão para escala; SMTP/domínio, alertas, recuperação de backup e retenção de dados ainda precisam de decisão e validação operacional.
 
 Implantação do CRM (subprojeto H): aplicar `supabase/migrations/012_crm.sql` no Supabase hospedado antes de publicar o código da aba Clientes. O teste hospedado `tests/crm-live.spec.ts` só deve rodar com autorização e depois dessa migration.
+
+## Teste manual do app do motoboy (Android)
+
+Pendente: preencher num Android real antes de copiar o APK para `public/downloads/fomeplay-entregador.apk`. O build é gerado conforme `entregador-app/README.md`.
+
+- Modelo do aparelho: ______________________
+- Versão do Android: ______________________
+- Data do teste: ______________________
+- Plano do restaurante: Profissional (com rastreio) / Essencial (sem rastreio)
+
+Roteiro:
+
+1. [ ] Instalar o APK ("permitir apps desta fonte") e abrir o app.
+2. [ ] Gerar o código na gestão (Entregas, Entregadores) e parear digitando os 6 números.
+3. [ ] Parear também lendo o QR (aparelho/restaurante de teste).
+4. [ ] Despachar um pedido; em até 20 s ele aparece em "Minhas entregas".
+5. [ ] Tocar em "Saí": aparece a tela explicando a localização, depois o pedido do Android; escolher "Permitir o tempo todo".
+6. [ ] A notificação fixa "Fome Play: entrega em andamento" aparece.
+7. [ ] Rota de 15 minutos com a tela apagada e o Waze aberto. Resultado: ______________________
+8. [ ] Na gestão (Entregas, Ao vivo) a trilha cobre a rota inteira, sem buracos longos. Captura da trilha anexada: ______________________
+9. [ ] Modo avião por 2 minutos durante a rota: os pontos acumulados sobem ao voltar a internet.
+10. [ ] "Entreguei" no último pedido: a notificação some e a posição para de aparecer ao cliente.
+11. [ ] Negar "o tempo todo" numa segunda saída (antes, revogar a permissão de localização do app nas configurações do Android, senão o aparelho reaproveita a permissão já dada): o app avisa que só envia com o app aberto.
+12. [ ] Revogar o celular na gestão: o app volta para a tela de parear.
+
+Observações: ______________________
+
+## Publicação do módulo Entregadores (subprojeto P)
+
+Ordem:
+
+1. **Aplicar `supabase/migrations/023_couriers.sql` no Supabase de produção ANTES de publicar o código.** O código novo do quadro de pedidos e do acompanhamento do cliente seleciona `run_id` e embute `delivery_runs`, que só existem após a 023; sem ela, o quadro e o acompanhamento de pedidos quebram.
+2. Configurar na Vercel: `CRON_SECRET` (segredo longo e aleatório, usado pelo cron diário de limpeza), `NEXT_PUBLIC_MAP_TILES_URL` e `NEXT_PUBLIC_MAP_TILES_ATTRIBUTION` (provedor de mapas com termos que permitam o uso; sem isso o mapa não carrega). `NEXT_PUBLIC_*` entram no build: refazer o deploy depois de definir.
+3. Publicar o site; testar despacho e o link `/e` num celular.
+4. Gerar o APK, concluir o teste manual acima no Android real e só então publicar o link em `/entregador`.
+5. Conta Google Play e declaração de uso de localização em segundo plano (pode correr em paralelo): justificar que a localização é coletada só durante a entrega em andamento, com notificação fixa visível, para que o restaurante e o cliente acompanhem a entrega; anexar o vídeo da tela de aviso e do pedido de permissão "o tempo todo". O texto de privacidade do restaurante já descreve a coleta.

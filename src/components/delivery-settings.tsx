@@ -1,12 +1,23 @@
 "use client";
 import { useState } from "react";
 import { Button } from "./ui/button";
+import { CourierSettings } from "./couriers/courier-settings";
 import { money } from "@/lib/utils";
 import type { DeliveryZone, Workspace } from "@/lib/connected-types";
 
 type Save = (body: unknown) => Promise<void>;
 
-export function DeliverySettings({ data, save, busy }: { data: Workspace; save: Save; busy: boolean }) {
+export function DeliverySettings({
+  data,
+  save,
+  busy,
+  onCouriersChanged,
+}: {
+  data: Workspace;
+  save: Save;
+  busy: boolean;
+  onCouriersChanged: () => void;
+}) {
   const [error, setError] = useState("");
   const [draft, setDraft] = useState<DeliveryZone | null>(null);
   const zones = data.zones;
@@ -28,6 +39,7 @@ export function DeliverySettings({ data, save, busy }: { data: Workspace; save: 
     }
   }
   return (
+    <>
     <section className="admin-panel connected-panel form-stack">
       <h2>Bairros de entrega</h2>
       <p className="field-help">
@@ -110,5 +122,11 @@ export function DeliverySettings({ data, save, busy }: { data: Workspace; save: 
       )}
       {error && <p role="alert" className="form-error">{error}</p>}
     </section>
+    <CourierSettings
+      restaurantId={data.restaurant.id}
+      restaurant={data.restaurant}
+      onChanged={onCouriersChanged}
+    />
+    </>
   );
 }

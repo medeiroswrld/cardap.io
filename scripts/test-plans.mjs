@@ -40,6 +40,12 @@ test("feature map and page plans", () => {
     assert.equal(p.pagePlan(page), "profissional", page);
   assert.equal(p.pageFeature("mes"), "finance");
   assert.equal(p.pageFeature("pedidos"), null);
+  assert.equal(p.allows("essencial", "courier_tracking"), false);
+  assert.equal(p.allows("profissional", "courier_tracking"), true);
+  assert.equal(p.allows("agencia", "courier_tracking"), true);
+  assert.equal(p.pageFeature("ao_vivo"), "courier_tracking");
+  assert.equal(p.pageFeature("acerto"), "courier_tracking");
+  assert.equal(p.pagePlan("entregadores"), "essencial");
 });
 test("stateBlocks pauses orders for pendente, bloqueado and cancelado only", () => {
   for (const s of ["pendente", "bloqueado", "cancelado"]) assert.equal(p.stateBlocks(s), true, s);
