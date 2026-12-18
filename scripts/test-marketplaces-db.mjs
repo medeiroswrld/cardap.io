@@ -228,6 +228,7 @@ await ok("odd platform data is normalized", async () => {
   assert.equal(r.created, true);
   const o = await orderRow(r.id);
   assert.equal(o.restaurant_id, b);
+  assert.equal(o.external_created_at.toISOString(), oddFixture.createdAt);
   assert.equal(o.total_cents, 20099);
   assert.equal(o.delivery_fee_cents, 599);
   assert.equal(o.customer_phone, oddFixture.customer.phone);
@@ -241,6 +242,40 @@ await ok("odd platform data is normalized", async () => {
     { product_name: "Coxinha", quantity: 10, unit_price_cents: 650, details: "" },
     { product_name: "Refrigerante lata", quantity: 1, unit_price_cents: 1, details: "(item grátis)" },
   ]);
+});
+
+await ok("placement time falls back to now and never lies in the future", async () => {
+  const { createdAt: _drop, ...noTime } = platformOrder();
+  const missing = await createPlatform(noTime);
+  const future = await createPlatform(platformOrder({ createdAt: "2999-01-01T00:00:00.000Z" }));
+  for (const id of [missing.id, future.id]) {
+    const { rows } = await db.query("select abs(extract(epoch from external_created_at-now())) d from orders where id=$1", [id]);
+    assert.ok(Number(rows[0].d) < 60);
+  }
+  const own = await insertOrder({ guestId: await guest() });
+  assert.equal((await orderRow(own)).external_created_at, null);
+});
+
+await ok("platform couriers never get dispatch", async () => {
+  const r = await createPlatform(platformOrder({ externalLogistics: true }));
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, r.id]);
+  await db.query("select advance_order($1,$2,'em_preparo','pronto')", [a, r.id]);
+  await db.query("select advance_order($1,$2,'pronto','saiu_para_entrega')", [a, r.id]);
+  await root();
+  assert.deepEqual((await outbox(r.id)).sort(), ["confirm", "ready", "start_preparation"]);
+  // Run siblings: the started order dispatches, the external-logistics sibling does not.
+  const mine = await createPlatform(platformOrder());
+  const theirs = await createPlatform(platformOrder({ externalLogistics: true }));
+  const courier = (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Biu',500) returning id", [a])).rows[0].id;
+  const run = (await db.query("insert into delivery_runs(restaurant_id,courier_id) values($1,$2) returning id", [a, courier])).rows[0].id;
+  await db.query("update orders set status='pronto',run_id=$2,courier_fee_cents=500 where id=any($1)", [[mine.id, theirs.id], run]);
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'pronto','saiu_para_entrega')", [a, mine.id]);
+  await root();
+  assert.equal((await orderRow(theirs.id)).status, "saiu_para_entrega");
+  assert.deepEqual((await outbox(mine.id)).sort(), ["confirm", "dispatch"]);
+  assert.deepEqual(await outbox(theirs.id), ["confirm"]);
 });
 
 await ok("cash change is kept only for dinheiro", async () => {

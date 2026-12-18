@@ -11,7 +11,8 @@ alter table public.orders
   add column external_store_id text,
   add column auto_accepted boolean not null default false,
   add column sync_error text,
-  add column cancel_request jsonb;
+  add column cancel_request jsonb,
+  add column external_created_at timestamptz; -- placement time on the platform (deadlines count from it)
 
 alter table public.orders alter column guest_session_id drop not null;
 
@@ -167,7 +168,7 @@ begin
    when p_status='recebido' then 'confirm'
    when p_status='em_preparo' then 'start_preparation'
    when p_status='pronto' and existing.status='em_preparo' and (existing.fulfillment='retirada' or existing.external_logistics is true) then 'ready'
-   when p_status='saiu_para_entrega' then 'dispatch'
+   when p_status='saiu_para_entrega' and existing.external_logistics is not true then 'dispatch'
   end;
   if v_action is not null then
    insert into marketplace_outbox(restaurant_id,order_id,channel,action) values(p_restaurant,p_order,existing.channel,v_action);
@@ -180,10 +181,10 @@ begin
   select * into v_run from delivery_runs where id=existing.run_id and restaurant_id=p_restaurant for update;
   if found and v_run.status='atribuida' then
    update delivery_runs set status='em_rota',started_at=now() where id=v_run.id;
-   for sibling in select id,channel from orders where run_id=v_run.id and restaurant_id=p_restaurant and status='pronto' and id<>p_order order by id loop
+   for sibling in select id,channel,external_logistics from orders where run_id=v_run.id and restaurant_id=p_restaurant and status='pronto' and id<>p_order order by id loop
     update orders set status='saiu_para_entrega',out_at=now() where id=sibling.id;
     insert into order_status_events(restaurant_id,order_id,status,actor_id,actor_courier_id) values(p_restaurant,sibling.id,'saiu_para_entrega',p_actor,p_courier);
-    if sibling.channel<>'propria' then
+    if sibling.channel<>'propria' and sibling.external_logistics is not true then
      insert into marketplace_outbox(restaurant_id,order_id,channel,action) values(p_restaurant,sibling.id,sibling.channel,'dispatch');
     end if;
    end loop;
@@ -233,13 +234,14 @@ begin
  v_method:=p_order#>>'{payment,method}';
  insert into orders(restaurant_id,customer_name,customer_phone,total_cents,status,idempotency_key,payload_hash,
   fulfillment,delivery_fee_cents,payment_method,change_for_cents,discount_cents,
-  channel,external_id,external_display_id,external_logistics,scheduled_for,external_payload,external_store_id)
+  channel,external_id,external_display_id,external_logistics,scheduled_for,external_payload,external_store_id,external_created_at)
  values(v_rest.id,coalesce(p_order#>>'{customer,name}',''),coalesce(p_order#>>'{customer,phone}',''),(p_order->>'totalCents')::integer,
   v_status,gen_random_uuid(),md5(p_order::text),
   v_fulfillment,case when v_fulfillment='entrega' then coalesce((p_order->>'deliveryFeeCents')::integer,0) else 0 end,
   v_method,case when v_method='dinheiro' then (p_order#>>'{payment,changeForCents}')::integer end,coalesce((p_order->>'discountCents')::integer,0),
   p_channel,v_ext,p_order->>'displayId',coalesce((p_order->>'externalLogistics')::boolean,false),
-  (p_order->>'scheduledFor')::timestamptz,p_order->'raw',p_store)
+  (p_order->>'scheduledFor')::timestamptz,p_order->'raw',p_store,
+  least(coalesce((p_order->>'createdAt')::timestamptz,now()),now()))
  on conflict (channel,external_id) where external_id is not null do nothing
  returning id into v_id;
  if v_id is null then
