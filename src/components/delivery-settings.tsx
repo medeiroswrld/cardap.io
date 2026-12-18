@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button } from "./ui/button";
 import { CourierSettings } from "./couriers/courier-settings";
 import { money } from "@/lib/utils";
+import { parseMoneyInput } from "@/lib/coupons";
 import type { DeliveryZone, Workspace } from "@/lib/connected-types";
 
 type Save = (body: unknown) => Promise<void>;
@@ -89,11 +90,16 @@ export function DeliverySettings({
             // The form does not edit "active": keep the current value, which may
             // have been paused/reactivated after this draft was opened.
             const current = zones.find((z) => z.id === draft.id);
+            const fee = parseMoneyInput(String(form.get("fee")));
+            if (fee === null || fee > 100000) {
+              setError("Informe a taxa entre R$ 0,00 e R$ 1.000,00. Use vírgula, ex.: 6,50");
+              return;
+            }
             void saveZone({
               ...draft,
               active: current?.active ?? draft.active,
               name: String(form.get("name")).trim(),
-              fee_cents: Math.round(Number(String(form.get("fee")).replace(",", ".")) * 100),
+              fee_cents: fee,
               estimate_minutes: Number(form.get("estimate")),
             });
           }}
@@ -105,7 +111,7 @@ export function DeliverySettings({
           <div className="form-columns">
             <label className="form-label">
               Taxa (R$)
-              <input name="fee" type="number" min="0" max="1000" step="0.01" required defaultValue={draft.fee_cents / 100} />
+              <input name="fee" inputMode="decimal" required placeholder="6,50" defaultValue={(draft.fee_cents / 100).toFixed(2).replace(".", ",")} />
             </label>
             <label className="form-label">
               Tempo estimado (min)
