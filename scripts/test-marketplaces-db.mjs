@@ -245,7 +245,8 @@ await ok("odd platform data is normalized", async () => {
 });
 
 await ok("placement time falls back to now and never lies in the future", async () => {
-  const { createdAt: _drop, ...noTime } = platformOrder();
+  const noTime = platformOrder();
+  delete noTime.createdAt;
   const missing = await createPlatform(noTime);
   const future = await createPlatform(platformOrder({ createdAt: "2999-01-01T00:00:00.000Z" }));
   for (const id of [missing.id, future.id]) {
