@@ -321,8 +321,13 @@ begin
 
  v_reason:=case when v_target='cancelado' then coalesce(nullif(trim(coalesce(p_reason,'')),''),'Cancelado pela plataforma') end;
  update orders set status=v_target,cancellation_reason=v_reason,
-  cancel_request=case when v_target in ('cancelado','entregue') then null else cancel_request end
+  cancel_request=case when v_target in ('cancelado','entregue') then null else cancel_request end,
+  sync_error=case when v_target in ('cancelado','entregue') then null else sync_error end
  where id=existing.id;
+ -- The platform closed the order: queued actions for it are moot.
+ if v_target in ('cancelado','entregue') then
+  update marketplace_outbox set done_at=now() where order_id=existing.id and restaurant_id=existing.restaurant_id and done_at is null;
+ end if;
  insert into order_status_events(restaurant_id,order_id,status,reason,actor_kind)
  values(existing.restaurant_id,existing.id,v_target,v_reason,'plataforma');
 
@@ -499,14 +504,15 @@ language sql security definer set search_path=public as $$
 $$;
 
 -- p_error null = sent. The order shows the error until every failed action of it is sent.
--- After 20 failed attempts the row stops retrying (next_attempt_at = infinity) but stays
--- open, so the order keeps its sync_error for the board.
-create or replace function public.marketplace_outbox_done(p_id uuid,p_error text) returns void
+-- After 20 failed attempts (3 when the platform rejected the call, p_rejected) the row stops
+-- retrying (next_attempt_at = infinity) but stays open, so the order keeps its sync_error for the board.
+create or replace function public.marketplace_outbox_done(p_id uuid,p_error text,p_rejected boolean default false) returns void
 language plpgsql security definer set search_path=public as $$
 declare v marketplace_outbox;
 begin
  update marketplace_outbox set done_at=case when p_error is null then now() end,last_error=left(p_error,500),
-  next_attempt_at=case when p_error is not null and attempts>=20 then 'infinity'::timestamptz else next_attempt_at end
+  next_attempt_at=case when p_error is not null and attempts>=case when p_rejected then 3 else 20 end
+   then 'infinity'::timestamptz else next_attempt_at end
  where id=p_id and done_at is null returning * into v;
  if not found then return; end if;
  update orders set sync_error=case when p_error is not null then left(p_error,500) else
@@ -526,7 +532,7 @@ end $$;
 
 do $$ declare f text; begin
  foreach f in array array['marketplace_due_auto_accept(integer)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
-   'marketplace_claim_outbox(integer)','marketplace_outbox_done(uuid,text)','purge_marketplace_events()'] loop
+   'marketplace_claim_outbox(integer)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);
  end loop;

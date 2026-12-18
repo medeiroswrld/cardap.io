@@ -714,5 +714,58 @@ await ok("outbox backoff caps without overflow and gives up after 20 attempts", 
   await db.query("select marketplace_outbox_done($1,null)", [row.id]);
 });
 
+await ok("platform cancel or conclusion closes the order's open outbox rows", async () => {
+  await root();
+  for (const kind of ["cancelled", "concluded"]) {
+    const order = platformOrder();
+    const r = await createPlatform(order); // auto-accept on: confirm queued
+    const row = (await db.query("select id from marketplace_outbox where order_id=$1", [r.id])).rows[0];
+    await db.query("select * from marketplace_claim_outbox(1000)");
+    await db.query("select marketplace_outbox_done($1,'Falha')", [row.id]);
+    assert.equal((await orderRow(r.id)).sync_error, "Falha");
+    await platformEvent(order.externalId, kind);
+    const o = await orderRow(r.id);
+    assert.equal(o.sync_error, null, kind);
+    const left = (await db.query("select count(*)::int n from marketplace_outbox where order_id=$1 and done_at is null", [r.id])).rows[0].n;
+    assert.equal(left, 0, kind);
+  }
+  // A progress event leaves the queue alone.
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  await platformEvent(order.externalId, "preparing");
+  assert.equal((await db.query("select count(*)::int n from marketplace_outbox where order_id=$1 and done_at is null", [r.id])).rows[0].n, 1);
+});
+
+await ok("rejected outbox sends give up after 3 attempts, unavailable after 20", async () => {
+  await root();
+  const r = await createPlatform(platformOrder());
+  const row = (await db.query("select id from marketplace_outbox where order_id=$1", [r.id])).rows[0];
+  const dead = async () =>
+    (await db.query("select next_attempt_at='infinity'::timestamptz d from marketplace_outbox where id=$1", [row.id])).rows[0].d;
+  const attempt = async (rejected) => {
+    await db.query("update marketplace_outbox set next_attempt_at=now() where id=$1", [row.id]);
+    await db.query("select * from marketplace_claim_outbox(1000)");
+    await db.query("select marketplace_outbox_done($1,'Pedido já cancelado',$2)", [row.id, rejected]);
+  };
+  await attempt(true);
+  await attempt(true);
+  assert.equal(await dead(), false);
+  await attempt(false); // attempt 3 unavailable: keeps retrying
+  assert.equal(await dead(), false);
+  await attempt(true); // attempt 4 rejected: gives up
+  assert.equal(await dead(), true);
+  assert.equal((await orderRow(r.id)).sync_error, "Pedido já cancelado");
+  assert.equal((await db.query("select done_at from marketplace_outbox where id=$1", [row.id])).rows[0].done_at, null);
+  // Exactly 3 rejected attempts give up.
+  const r2 = await createPlatform(platformOrder());
+  const row2 = (await db.query("select id from marketplace_outbox where order_id=$1", [r2.id])).rows[0];
+  await db.query("update marketplace_outbox set attempts=2,next_attempt_at=now() where id=$1", [row2.id]);
+  await db.query("select * from marketplace_claim_outbox(1000)");
+  await db.query("select marketplace_outbox_done($1,'x',true)", [row2.id]);
+  assert.equal((await db.query("select next_attempt_at='infinity'::timestamptz d from marketplace_outbox where id=$1", [row2.id])).rows[0].d, true);
+  await db.query("select marketplace_outbox_done($1,null)", [row.id]);
+  await db.query("select marketplace_outbox_done($1,null)", [row2.id]);
+});
+
 await root();
 console.log(`${count} marketplace DB tests passed`);

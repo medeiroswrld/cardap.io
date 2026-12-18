@@ -19,8 +19,11 @@ import type { OutboxAction, PlatformItem, PlatformOrder } from "./types";
 
 type FetchLike = (
   url: string,
-  init?: { method?: string; headers?: Record<string, string>; body?: string },
+  init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+
+// A hung platform call must not eat the reconcile route's time budget.
+const REQUEST_TIMEOUT_MS = 10_000;
 
 type Deps = { fetch: FetchLike; env: Record<string, string | undefined>; now: () => number };
 
@@ -99,7 +102,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false) {
       let r;
       try {
-        r = await fetch(base + p, { method: m, headers, body });
+        r = await fetch(base + p, { method: m, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       } catch {
         throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       }
