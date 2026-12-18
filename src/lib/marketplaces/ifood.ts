@@ -11,6 +11,7 @@
  *   https://developer.ifood.com.br/pt-BR/docs/guides/authentication
  * Env (never logged): IFOOD_CLIENT_ID, IFOOD_CLIENT_SECRET, IFOOD_API_URL.
  */
+import { createHash } from "node:crypto";
 import { marketplaceError } from "./adapter";
 import type { MarketplaceAdapter, PlatformEvent, PlatformEventKind } from "./adapter";
 import { normalizeAddress, normalizeItems } from "./normalize";
@@ -44,6 +45,7 @@ const ACTION_PATHS: Record<OutboxAction, string> = {
 };
 
 const tokens = new Map<string, { value: string; expiresAt: number }>();
+const inflight = new Map<string, Promise<string>>();
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
@@ -66,15 +68,15 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     const clientId = env.IFOOD_CLIENT_ID;
     const clientSecret = env.IFOOD_CLIENT_SECRET;
     if (!base || !clientId || !clientSecret) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
-    const cacheKey = `${base}|${clientId}`;
+    const secretDigest = createHash("sha256").update(clientSecret).digest("hex").slice(0, 16);
+    const cacheKey = `${base}|${clientId}|${secretDigest}`;
     const credentials = new URLSearchParams({ grantType: "client_credentials", clientId, clientSecret }).toString();
 
-    async function token(): Promise<string> {
-      const hit = tokens.get(cacheKey);
-      if (hit && hit.expiresAt > now()) return hit.value;
+    async function fetchToken(): Promise<string> {
+      // Any failure here (including 401/403) means bad credentials or an outage: never "rejected".
       const r = await send("POST", "/authentication/v1.0/oauth/token", {
         "Content-Type": "application/x-www-form-urlencoded",
-      }, credentials);
+      }, credentials, true);
       const j = obj(r.body);
       const value = str(j.accessToken);
       if (!value) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
@@ -83,7 +85,18 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       return value;
     }
 
-    async function send(m: string, p: string, headers: Record<string, string>, body?: string) {
+    async function token(): Promise<string> {
+      const hit = tokens.get(cacheKey);
+      if (hit && hit.expiresAt > now()) return hit.value;
+      let p = inflight.get(cacheKey);
+      if (!p) {
+        p = fetchToken().finally(() => inflight.delete(cacheKey));
+        inflight.set(cacheKey, p);
+      }
+      return p;
+    }
+
+    async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false) {
       let r;
       try {
         r = await fetch(base + p, { method: m, headers, body });
@@ -98,16 +111,23 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
         parsed = undefined;
       }
       if (r.ok) return { status: r.status, body: parsed };
+      if (isToken) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+      if (r.status === 401) return { status: 401, body: parsed };
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
         throw marketplaceError("MARKETPLACE_REJECTED", platformMessage(parsed));
       }
       throw marketplaceError("MARKETPLACE_UNAVAILABLE");
     }
 
-    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
-    headers.Authorization = `Bearer ${await token()}`;
-    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-    return send(method, path, headers, opts.body === undefined ? undefined : JSON.stringify(opts.body));
+    const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const headers: Record<string, string> = { ...(opts.headers ?? {}), Authorization: `Bearer ${await token()}` };
+      if (payload !== undefined) headers["Content-Type"] = "application/json";
+      const r = await send(method, path, headers, payload);
+      if (r.status !== 401) return r;
+      tokens.delete(cacheKey); // stale or revoked token: refresh once, then give up
+    }
+    throw marketplaceError("MARKETPLACE_UNAVAILABLE");
   }
 
   function mapOrder(rawIn: unknown): PlatformOrder {
@@ -120,9 +140,9 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     const delivery = obj(raw.delivery);
     const payments = obj(raw.payments);
     const orderType = str(raw.orderType);
-    const fulfillment = orderType === "DELIVERY" ? "entrega" : orderType === "TAKEOUT" ? "retirada" : null;
+    const fulfillment = orderType === "DELIVERY" ? "entrega" : "retirada"; // anything not delivery is pickup; originalType keeps the platform value
     const externalId = str(raw.id);
-    if (!fulfillment || !externalId) throw marketplaceError("MARKETPLACE_REJECTED", `Unsupported order type: ${orderType}`);
+    if (!externalId) throw marketplaceError("MARKETPLACE_REJECTED", "Malformed order payload");
 
     const rawItems = Array.isArray(raw.items) ? raw.items : [];
     const items: PlatformItem[] = rawItems.map((x) => {

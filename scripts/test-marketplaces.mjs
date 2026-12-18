@@ -316,3 +316,122 @@ test("getAdapter: ifood adapter, 99food throws MARKETPLACE_UNAVAILABLE", async (
   assert.equal((await codeOf(n.fetchOrder("x"))).code, "MARKETPLACE_UNAVAILABLE");
   assert.throws(() => n.parseWebhook({}), { code: "MARKETPLACE_UNAVAILABLE" });
 });
+
+function customAdapter(handler, env = {}, clock = { t: 1_000_000 }) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    calls.push({ method: init.method ?? "GET", path: u.pathname, headers: init.headers ?? {} });
+    return handler(u.pathname, calls);
+  };
+  const adapter = ifoodMod.createIfoodAdapter({
+    fetch,
+    env: { IFOOD_CLIENT_ID: "cid-" + Math.random(), IFOOD_CLIENT_SECRET: "sec-1", IFOOD_API_URL: "https://api.test", ...env },
+    now: () => clock.t,
+  });
+  return { adapter, calls };
+}
+const TOKEN = "/authentication/v1.0/oauth/token";
+const nTokens = (calls) => calls.filter((c) => c.path === TOKEN).length;
+
+test("ifood: unknown orderType maps to retirada and keeps originalType", async () => {
+  const raw = { ...strip(json(FX + "order-takeout.raw.json")), orderType: "INDOOR" };
+  const { adapter } = makeFake({ "GET /order/v1.0/orders/o-take-1": res(200, raw) });
+  const o = await adapter.fetchOrder("o-take-1");
+  assert.equal(o.fulfillment, "retirada");
+  assert.equal(o.originalType, "INDOOR");
+  assert.equal(o.address, null);
+  assert.equal(o.externalLogistics, false);
+});
+
+test("ifood: empty or invalid order body is a clear MARKETPLACE_REJECTED", async () => {
+  for (const body of [undefined, [], { foo: 1 }]) {
+    const { adapter } = makeFake({ "GET /order/v1.0/orders/x": res(200, body) });
+    const e = await codeOf(adapter.fetchOrder("x"));
+    assert.equal(e.code, "MARKETPLACE_REJECTED");
+    assert.equal(e.platformMessage, "Malformed order payload");
+  }
+});
+
+test("ifood: 401 on an authenticated call clears the token and retries once", async () => {
+  let orderCalls = 0;
+  const { adapter, calls } = customAdapter((path) => {
+    if (path === TOKEN) return res(200, { accessToken: `tok-${nTokens(calls)}`, expiresIn: 3600 });
+    orderCalls++;
+    return orderCalls === 1 ? res(401, { message: "expired" }) : res(202);
+  });
+  await adapter.send("confirm", "o1");
+  assert.equal(nTokens(calls), 2);
+  assert.equal(calls.at(-1).headers.Authorization, "Bearer tok-2");
+});
+
+test("ifood: persistent 401 is MARKETPLACE_UNAVAILABLE after exactly one retry", async () => {
+  const { adapter, calls } = customAdapter((path) =>
+    path === TOKEN ? res(200, { accessToken: "t", expiresIn: 3600 }) : res(401, { message: "nope" }),
+  );
+  const e = await codeOf(adapter.send("confirm", "o1"));
+  assert.equal(e.code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(calls.filter((c) => c.path !== TOKEN).length, 2);
+});
+
+test("ifood: 401/403 from the token endpoint is UNAVAILABLE, so checkStoreAccess does not report no access", async () => {
+  for (const status of [401, 403]) {
+    const { adapter } = customAdapter((path) => (path === TOKEN ? res(status, { message: "bad credentials" }) : res(200, {})));
+    assert.equal((await codeOf(adapter.checkStoreAccess("m-1"))).code, "MARKETPLACE_UNAVAILABLE");
+    assert.equal((await codeOf(adapter.send("confirm", "o1"))).code, "MARKETPLACE_UNAVAILABLE");
+  }
+});
+
+test("ifood: a changed client secret fetches a new token", async () => {
+  const clock = { t: 1_000_000 };
+  const handler = (path, calls) => (path === TOKEN ? res(200, { accessToken: "t" + calls.length, expiresIn: 3600 }) : res(202));
+  const clientId = "cid-shared-" + Math.random();
+  const a = customAdapter(handler, { IFOOD_CLIENT_ID: clientId, IFOOD_CLIENT_SECRET: "sec-A" }, clock);
+  const b = customAdapter(handler, { IFOOD_CLIENT_ID: clientId, IFOOD_CLIENT_SECRET: "sec-B" }, clock);
+  const c = customAdapter(handler, { IFOOD_CLIENT_ID: clientId, IFOOD_CLIENT_SECRET: "sec-A" }, clock);
+  await a.adapter.send("confirm", "o1");
+  await b.adapter.send("confirm", "o1");
+  await c.adapter.send("confirm", "o1");
+  assert.equal(nTokens(a.calls), 1);
+  assert.equal(nTokens(b.calls), 1); // different secret: not served from A's cache
+  assert.equal(nTokens(c.calls), 0); // same secret: cache hit
+});
+
+test("ifood: concurrent first calls share one token request; failure clears it", async () => {
+  let fail = true;
+  const { adapter, calls } = customAdapter(async (path) => {
+    if (path === TOKEN) {
+      await new Promise((r) => setTimeout(r, 5));
+      return fail ? res(500) : res(200, { accessToken: "t", expiresIn: 3600 });
+    }
+    return res(202);
+  });
+  const bad = await Promise.all([codeOf(adapter.send("confirm", "a")), codeOf(adapter.send("confirm", "b"))]);
+  assert.deepEqual(bad.map((e) => e.code), ["MARKETPLACE_UNAVAILABLE", "MARKETPLACE_UNAVAILABLE"]);
+  assert.equal(nTokens(calls), 1);
+  fail = false;
+  await Promise.all([adapter.send("confirm", "a"), adapter.send("confirm", "b")]);
+  assert.equal(nTokens(calls), 2);
+});
+
+test("ifood: client secret and access token never appear in thrown errors", async () => {
+  const secret = "super-secret-value-xyz";
+  const accessToken = "access-token-value-abc";
+  const leak = `echo ${secret} ${accessToken}`;
+  const scenarios = [
+    (path) => (path === TOKEN ? res(401, { message: leak }) : res(200, {})),
+    (path) => (path === TOKEN ? res(200, { accessToken, expiresIn: 3600 }) : res(400, { message: "Pedido inválido" })),
+    (path) => (path === TOKEN ? res(200, { accessToken, expiresIn: 3600 }) : res(500, { message: leak })),
+    (path) => (path === TOKEN ? res(200, { accessToken, expiresIn: 3600 }) : res(401, { message: leak })),
+  ];
+  for (const handler of scenarios) {
+    const { adapter } = customAdapter(handler, { IFOOD_CLIENT_SECRET: secret });
+    const errs = [await codeOf(adapter.send("confirm", "o1")), await codeOf(adapter.fetchOrder("o1"))];
+    for (const e of errs) {
+      assert.ok(e);
+      for (const text of [e.message, e.platformMessage ?? "", String(e)]) {
+        assert.ok(!text.includes(secret) && !text.includes(accessToken), text);
+      }
+    }
+  }
+});
