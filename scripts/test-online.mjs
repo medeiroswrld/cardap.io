@@ -22,7 +22,7 @@ test("next action follows the database transitions", () => {
   assert.equal(flow.nextAction("saiu_para_entrega", "entrega").status, "entregue");
   assert.equal(flow.nextAction("entregue", "mesa"), null);
   assert.equal(flow.canCancel("saiu_para_entrega"), true);
-  assert.equal(flow.canCancel("pronto"), false);
+  assert.equal(flow.canCancel("pronto"), true);
   assert.equal(flow.canCancel("aguardando_aceite"), false);
 });
 

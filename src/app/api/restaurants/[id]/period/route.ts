@@ -1,6 +1,8 @@
 import { withRequestLogging } from "@/lib/observability/logger";
 import { z } from "zod";
 import { requireMember } from "@/lib/supabase/server";
+import { restaurantPlan } from "@/lib/billing-server";
+import { allows } from "@/lib/plans";
 import { apiError, noStore } from "@/lib/server-security";
 import { dayStart, addDays, rangeProblem, summarizePeriod, todayIn, type PeriodOrder } from "@/lib/period";
 
@@ -40,7 +42,7 @@ async function handleGET(request: Request, { params }: { params: Promise<{ id: s
       orders.push(...(data as PeriodOrder[]));
       if (data.length < PAGE) break;
     }
-    return Response.json(summarizePeriod(from, to, orders, role === "owner"), { headers: noStore });
+    return Response.json(summarizePeriod(from, to, orders, role === "owner" && allows(await restaurantPlan(id, supabase), "results")), { headers: noStore });
   } catch (error) {
     return apiError(error);
   }

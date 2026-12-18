@@ -4501,6 +4501,18 @@ tr:last-child > td {
   background: var(--surface);
   margin-top: 26px;
 }
+.delivery-progress {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+.delivery-progress p {
+  margin: 0;
+}
+.delivery-progress-meta {
+  color: var(--muted);
+  font-size: 14px;
+}
 .connected-order h2 {
   font-size: 21px;
   margin: 0;
@@ -5607,6 +5619,7 @@ h3,
 
 /* Spec K — Fome Play design system (management area + customer menu without its own theme). */
 html[data-app="gestao"],
+html[data-app="site"],
 html[data-app="menu"]:not([data-own-theme]) {
   --background: #f6f5f3;
   --sidebar: #ffffff;
@@ -5633,6 +5646,7 @@ html[data-app="menu"]:not([data-own-theme]) {
   --font-heading: "Poppins", sans-serif;
 }
 html[data-app="gestao"][data-mode="dark"],
+html[data-app="site"][data-mode="dark"],
 html[data-app="menu"][data-mode="dark"]:not([data-own-theme]) {
   --background: #161618;
   --sidebar: #1f1f22;
@@ -5652,7 +5666,8 @@ html[data-app="menu"][data-mode="dark"]:not([data-own-theme]) {
   --danger-text: #fecaca;
   --card-shadow: none;
 }
-html[data-app="gestao"] body {
+html[data-app="gestao"] body,
+html[data-app="site"] body {
   font-weight: 400;
 }
 .mode-toggle {
@@ -6314,7 +6329,16 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .win-back-days { width: fit-content; max-width: 100%; }
 .win-back-days > button { font-size: 13px; }
 .win-back-table small { display: block; }
+.win-back-called { color: var(--green); font-size: 12px; margin-bottom: 4px; }
+.win-back-queue { display: grid; gap: 8px; padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); }
+.win-back-queue p { margin: 0; }
+.win-back-queue-label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.win-back-queue-name { display: grid; gap: 2px; }
+.win-back-queue-name strong { font-size: 1.15rem; }
+.win-back-queue-name span { color: var(--muted); font-size: 13px; }
+.win-back-queue-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 @media (max-width: 640px) {
+  .win-back-queue-actions > a { flex: 1 1 100%; justify-content: center; }
   .win-back-table thead { display: none; }
   .win-back-table, .win-back-table tbody, .win-back-table tr, .win-back-table td { display: block; width: 100%; }
   .win-back-table tr { padding: 10px 0; border-top: 1px solid var(--border); }
@@ -6365,3 +6389,151 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .fin-toolbar-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-left: auto; }
 .fin-reloading { opacity: 0.6; transition: opacity 0.15s; }
 .fin-toolbar-actions { align-items: center; }
+
+/* Spec O — plan locks, billing tab, billing gate and overdue banner (gestão tokens, light and dark). */
+.connected-sidebar nav button .nav-lock { margin-left: auto; opacity: 0.7; flex: none; }
+.section-tabs button .tab-lock { margin-left: 6px; vertical-align: -2px; opacity: 0.75; }
+.plan-lock {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+  max-width: 560px; padding: 32px; margin: 8px 0 22px;
+}
+.plan-lock h2 { font-size: 24px; margin: 0; }
+.plan-lock p { margin: 0 0 8px; max-width: 46ch; }
+.plan-lock-icon {
+  display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; flex: none;
+  background: var(--soft); color: var(--brand-text, var(--brand));
+}
+.plan-lock-inline {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+}
+.plan-lock-inline > div { flex: 1 1 240px; min-width: 0; }
+.plan-lock-inline h2 { font-size: 17px; margin: 0 0 4px; }
+.plan-lock-inline p { margin: 0; font-size: 13px; }
+.plan-lock-inline .plan-lock-icon { width: 38px; height: 38px; }
+.theme-locked .plan-lock-inline { margin: 0; }
+
+.billing-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 11px 36px; font-size: 13px; font-weight: 500;
+  background: var(--warning-bg); color: var(--warning-text);
+  border-bottom: 1px solid var(--border);
+}
+.billing-banner > span { flex: 1 1 260px; min-width: 0; }
+.billing-banner .button { background: var(--warning-text); color: var(--warning-bg); }
+.billing-gate {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  padding: 26px; margin: 0 0 22px; max-width: 640px;
+}
+.billing-gate h2 { font-size: 20px; margin: 0; }
+.billing-gate p { margin: 0 0 6px; }
+.billing-gate-icon {
+  display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px;
+  background: var(--warning-bg); color: var(--warning-text);
+}
+
+.billing-plan-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.billing-plan-head h2 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 0; font-size: 26px; }
+.billing-founder {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px;
+  background: var(--warning-bg); color: var(--warning-text); font-size: 12px; font-weight: 600;
+}
+.billing-facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 20px 0 0;
+}
+.billing-facts > div { background: var(--soft); border-radius: var(--radius); padding: 14px 16px; }
+.billing-facts dt { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.billing-facts dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.billing-note { margin: 16px 0 0; padding: 11px 14px; border-radius: var(--radius); background: var(--soft); color: var(--text); font-size: 14px; }
+.connected-content .billing-note { color: var(--text); }
+.billing-done { margin: 14px 0 0; padding: 11px 14px; border-radius: var(--radius); background: var(--success-bg); color: var(--success-text) !important; font-size: 14px; font-weight: 500; }
+.billing-pay { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.billing-pay h2 { margin: 0 0 4px; }
+.billing-pay p { margin: 0; }
+.billing-pay .form-stack { flex: 1 1 280px; min-width: 0; gap: 12px; }
+.billing-cancel { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.billing-cancel h2 { margin: 0 0 4px; }
+.billing-cancel p { margin: 0; }
+.billing-invoices h2, .billing-change h2 { margin-bottom: 12px; }
+.billing-table-wrap { overflow-x: auto; }
+.billing-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.billing-table th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 12px 8px 0; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.billing-table td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.billing-table tr:last-child td { border-bottom: 0; }
+.billing-link { color: var(--brand-text, var(--brand)); font: inherit; font-weight: 600; text-decoration: underline; background: none; border: 0; padding: 0; cursor: pointer; }
+.billing-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.billing-choice {
+  display: flex; align-items: center; gap: 12px; padding: 14px 16px; cursor: pointer;
+  border: 1.5px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.billing-choice.selected { border-color: var(--brand); background: var(--soft); }
+.billing-choice:focus-within { outline: 3px solid color-mix(in srgb, var(--brand) 40%, transparent); outline-offset: 2px; }
+.billing-choice input { accent-color: var(--brand); flex: none; }
+.billing-choice span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.billing-choice strong { font-size: 14px; font-weight: 600; }
+.billing-choice small { font-size: 12px; color: var(--muted); }
+.billing-confirm { display: flex; flex-direction: column; gap: 16px; }
+.billing-confirm p { margin: 0; line-height: 1.6; }
+.billing-confirm-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+@media (max-width: 700px) {
+  .billing-banner { padding: 11px 16px; }
+  .plan-lock { padding: 24px 20px; }
+  .billing-plan-head h2 { font-size: 22px; }
+}
+.section-tabs button { display: inline-flex; align-items: center; gap: 6px; }
+.section-tabs button .tab-lock { margin-left: 0; vertical-align: baseline; }
+.plan-lock .eyebrow, .billing-plan-head .eyebrow {
+  font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--brand-text, var(--brand));
+}
+.connected-content .billing-table th { font-size: 12px; }
+.connected-content .billing-table td, .connected-content .billing-table .money-cell { font-size: 14px; }
+.connected-content .billing-table td:last-child { text-align: right; }
+.connected-content .billing-table th:last-child { width: 1%; }
+.billing-choice input[type="radio"] { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; flex: none; }
+.billing-pay .form-stack input { max-width: 320px; }
+.inline-icon-text { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Entregas: ao vivo, entregadores, acerto, regras */
+.live-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); gap: 18px; align-items: start; }
+.live-grid > [role="alert"], .live-grid > [role="status"] { grid-column: 1 / -1; }
+.live-map { display: grid; gap: 8px; min-width: 0; }
+.live-list, .live-cards, .courier-list, .settlement-list { min-width: 0; }
+.live-cards, .courier-list, .settlement-list, .live-orders, .device-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.live-card, .courier-card, .settlement-card, .live-empty { padding: 16px 18px; display: grid; gap: 10px; align-content: start; }
+.live-empty h2 { font-size: 17px; margin: 0; }
+.live-empty p { margin: 0; color: var(--muted); font-size: 14px; }
+.live-card-head, .settlement-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.live-orders { gap: 0; }
+.live-order { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.live-order-zone { color: var(--muted); }
+.live-tag { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface-2); color: var(--text); }
+.live-tag-ok { background: var(--success-bg); color: var(--success-text); }
+.live-tag-warn { background: var(--warning-bg); color: var(--warning-text); }
+.live-tag-danger { background: var(--danger-bg); color: var(--danger-text); }
+.courier-list { gap: 14px; }
+.courier-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 10px 16px; }
+.courier-card-head small { display: block; margin-top: 4px; color: var(--muted); font-size: 13px; }
+.courier-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pairing-box { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.pairing-box > div { display: grid; gap: 4px; }
+.pairing-box img { border-radius: 8px; background: #fff; }
+.pairing-code { font-size: 2.6rem; font-weight: 800; letter-spacing: 0.18em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.device-list { gap: 0; font-size: 14px; }
+.device-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; border-top: 1px solid var(--border); }
+.settlement-text { margin: 0; font-size: 15px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.settlement-card .button { justify-self: start; }
+.courier-switch { display: flex; align-items: flex-start; gap: 14px; }
+.courier-switch .switch { margin-top: 3px; }
+.courier-switch p { margin: 4px 0 0; }
+.courier-switch strong { font-size: 14px; }
+.courier-settings h3 { font-size: 15px; margin: 14px 0 0; }
+@media (max-width: 900px) {
+  .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .pairing-code { font-size: 2.2rem; }
+}
+.live-card-head .field-help, .courier-card .field-help, .settlement-card .field-help, .live-grid .field-help, .courier-settings .field-help { font-size: 13px; line-height: 1.5; }
+.courier-settings h3 { font-weight: 700; }
+.board-alerts { display: flex; flex-wrap: wrap; gap: 6px; }
+.delivery-issue { display: grid; gap: 8px; }
+.delivery-issue p { margin: 0; }
+.dispatch-couriers, .dispatch-others { border: 0; padding: 0; margin: 0; }
+.dispatch-couriers .checkbox-label, .dispatch-others .checkbox-label { min-height: 44px; }

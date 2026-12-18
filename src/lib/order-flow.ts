@@ -92,7 +92,12 @@ export function nextAction(
 }
 
 export function canCancel(status: OrderStatus) {
-  return ["aguardando_pagamento", "recebido", "em_preparo", "saiu_para_entrega"].includes(status);
+  return ["aguardando_pagamento", "recebido", "em_preparo", "pronto", "saiu_para_entrega"].includes(status);
+}
+
+// "Voltar para a loja": only an order that already left can come back.
+export function canReturnToStore(status: OrderStatus) {
+  return status === "saiu_para_entrega";
 }
 
 export function fulfillmentLabel(order: {

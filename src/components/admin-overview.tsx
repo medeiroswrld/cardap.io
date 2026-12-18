@@ -17,18 +17,26 @@ import type { Bills } from "@/lib/finance";
 import { matchesQuery, recentOrders } from "@/lib/overview";
 import type { Workspace } from "@/lib/connected-types";
 import { Button } from "./ui/button";
+import { PlanLockInline } from "./plan-lock";
+import { allows, type Plan } from "@/lib/plans";
 
 export function AdminOverview({
   data,
   owner,
   onOpenOrders,
   onOpenBills,
+  plan = "profissional",
+  onUpgrade,
 }: {
   data: Workspace;
   owner: boolean;
   onOpenOrders: () => void;
   onOpenBills?: () => void;
+  plan?: Plan;
+  onUpgrade?: () => void;
 }) {
+  const canResults = allows(plan, "results");
+  const canFinance = allows(plan, "finance");
   const [dueState, setDueState] = useState<{ key: string; count: number } | null>(null);
   const [query, setQuery] = useState("");
   const restaurantId = data.restaurant.id;
@@ -83,7 +91,7 @@ export function AdminOverview({
   const summary = current?.summary ?? null;
   const status = problem ? "invalid" : current ? current.status : "loading";
   useEffect(() => {
-    if (!owner) return;
+    if (!owner || !canFinance) return;
     let cancelled = false;
     requestJson<Bills>(`/api/restaurants/${restaurantId}/finance/bills`)
       .then((b) => {
@@ -93,7 +101,7 @@ export function AdminOverview({
     return () => {
       cancelled = true;
     };
-  }, [owner, restaurantId]);
+  }, [owner, canFinance, restaurantId]);
   const dueThisWeek = dueState && dueState.key === restaurantId ? dueState.count : 0;
 
   const open = useMemo(
@@ -126,7 +134,7 @@ export function AdminOverview({
   return (
     <div className="overview">
       <div className="overview-main">
-        {owner && dueThisWeek > 0 && (
+        {owner && canFinance && dueThisWeek > 0 && (
           <div className="notice fin-notice" role="status">
             <span>
               {dueThisWeek === 1 ? "1 conta vence esta semana" : `${dueThisWeek} contas vencem esta semana`}
@@ -209,7 +217,14 @@ export function AdminOverview({
             .
           </p>
         )}
-        {owner && (
+        {owner && !canResults && (
+          <PlanLockInline
+            title="Pratos mais pedidos"
+            benefit="Veja quais pratos mais vendem no período."
+            onUpgrade={() => onUpgrade?.()}
+          />
+        )}
+        {owner && canResults && (
           <section>
             <h2 className="overview-title">Pratos mais pedidos</h2>
             <p className="field-help">No período escolhido, só pedidos entregues.</p>

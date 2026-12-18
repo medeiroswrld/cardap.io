@@ -397,3 +397,15 @@ Subprojeto H, CRM de restaurante:
 - **Campanhas:** o painel lista somente clientes que autorizaram marketing e abre conversas no WhatsApp com a mensagem pronta; nada é enviado automaticamente.
 - **LGPD:** "Excluir dados do cliente" (confirmação digitando EXCLUIR) apaga etiquetas, anotações, endereços e consentimento e troca nome/telefone dos pedidos por "Cliente removido". Os textos de privacidade foram atualizados.
 - **Testes:** `npm run test:crm`; `test:database` também executa `scripts/test-crm.mjs`; teste hospedado opt-in `tests/crm-live.spec.ts` (só com `RUN_CONNECTED_LIVE=1` e a 012 aplicada; ainda não executado no Supabase real).
+
+## Complemento de 17/12/2026 (branch `melhorias/p-entregadores`)
+
+Subprojeto P, Entregadores e acompanhamento ao vivo:
+
+- **Migration `supabase/migrations/023_couriers.sql`: aplicar no Supabase hospedado ANTES do deploy deste código** (ordem: 023, variáveis na Vercel, site, APK). Tabelas `couriers`, `courier_devices`, `courier_pairing_codes`, `courier_pair_attempts`, `delivery_runs`, `courier_locations`, `courier_settlements`; colunas novas em `orders` (`run_id`, `courier_fee_cents`, `out_at`, `delivered_at`, `delivery_issue`) e `restaurants` (regras de acerto e localização da loja). `apply_order_transition` é a regra única de transições (usada por `advance_order` e pelas funções do motoboy). Funções do motoboy (`courier_*`) são só do `service_role`.
+- **Regras puras:** `src/lib/courier.ts`, `src/lib/courier-auth.ts`. **API:** `src/app/api/courier/**` (token do aparelho), `src/app/api/restaurants/[id]/{couriers,runs,courier-settings,orders/[orderId]/delivery-issue}`, cron `src/app/api/cron/purge-courier-locations` (`vercel.json`, 06:00 UTC, exige `CRON_SECRET`). **UI:** `src/components/couriers/`, `src/components/map/`; páginas `/e` (link web do motoboy) e `/entregador` (download).
+- **Plano:** `courier_tracking` = Profissional (mapa, alertas, rastreio ao cliente, Acerto e coleta de localização). Essencial mantém cadastro, despacho e app/link sem localização.
+- **Privacidade:** localização só entre "Saí" e o fim da saída; cliente vê só primeiro nome e posição enquanto o pedido está `saiu_para_entrega`; pontos apagados em 30 dias. `Permissions-Policy` agora `geolocation=(self)`.
+- **App Android:** `entregador-app/` (Expo). Build EAS e teste em aparelho real pendentes (`entregador-app/README.md`, checklist em `docs/piloto.md`).
+- **Env novas:** `CRON_SECRET`, `NEXT_PUBLIC_MAP_TILES_URL`, `NEXT_PUBLIC_MAP_TILES_ATTRIBUTION`.
+- **Testes:** `scripts/test-couriers-db.mjs` dentro de `test:database`; `tests/courier-web.spec.ts`; `tests/couriers.spec.ts` só roda com sessão de admin autenticada.

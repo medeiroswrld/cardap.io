@@ -351,7 +351,7 @@ test("every exported API method uses the wrapper with an allowlisted static rout
       }
     }
   }
-  assert.equal(count, 34);
+  assert.equal(count, 59);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
@@ -448,4 +448,60 @@ test("finance routes are allowlisted and DUE_DATE_REQUIRED maps to 400", () => {
   for (const route of ["finance/cash", "finance/month", "finance/bills", "finance/fees"])
     assert.equal(core.safeAction("GET", `/api/restaurants/[id]/${route}`), `GET /api/restaurants/[id]/${route}`);
   assert.equal(core.errorStatus(core.errorCode(new Error("DUE_DATE_REQUIRED"))), 400);
+});
+
+test("billing routes are allowlisted and billing errors map to statuses and messages", async () => {
+  for (const [method, route] of [
+    ["POST", "/api/billing/subscribe"],
+    ["POST", "/api/billing/asaas"],
+    ["GET", "/api/billing/founders"],
+    ["GET", "/api/restaurants/[id]/billing"],
+    ["POST", "/api/restaurants/[id]/billing"],
+  ])
+    assert.equal(core.safeAction(method, route), `${method} ${route}`);
+  const expected = { PLAN_REQUIRED: 403, EMAIL_IN_USE: 409, INVALID_DOCUMENT: 400, BILLING_UNAVAILABLE: 503, FOUNDER_CONFIRM_REQUIRED: 409, ASAAS_REJECTED: 502 };
+  const security = loader({ "./observability/logger": { logFailure: () => {} } })("src/lib/server-security.ts");
+  for (const [code, status] of Object.entries(expected)) {
+    assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);
+    const response = security.apiError(new Error(code));
+    assert.equal(response.status, status);
+    assert.notEqual((await response.json()).error, "Ocorreu uma falha interna. Tente novamente em instantes.");
+  }
+  assert.equal((await security.apiError(new Error("ASAAS_REJECTED")).json()).error, "O Asaas recusou a operação. Confira os dados e tente de novo.");
+  assert.equal((await security.apiError(new Error("PLAN_REQUIRED")).json()).error, "Disponível no plano Profissional.");
+});
+
+test("courier routes are allowlisted and courier codes map to statuses", () => {
+  for (const route of [
+    "/api/courier/pair",
+    "/api/courier/me",
+    "/api/courier/runs/[runId]/start",
+    "/api/courier/orders/[orderId]/finish",
+    "/api/courier/locations",
+    "/api/cron/purge-courier-locations",
+    ...[
+      "couriers",
+      "couriers/[courierId]",
+      "couriers/[courierId]/pairing-code",
+      "couriers/[courierId]/devices/[deviceId]",
+      "couriers/live",
+      "couriers/settlements",
+      "runs",
+      "orders/[orderId]/delivery-issue",
+      "courier-settings",
+    ].map((part) => `/api/restaurants/[id]/${part}`),
+  ])
+    assert.equal(core.safeAction("POST", route), `POST ${route}`);
+  const expected = {
+    COURIER_TOKEN_INVALID: 401,
+    PAIRING_CODE_INVALID: 400,
+    RUN_NOT_ACTIVE: 409,
+    ORDER_NOT_DISPATCHABLE: 409,
+    COURIER_BUSY: 409,
+    ALREADY_SETTLED: 409,
+    LOCATION_THROTTLED: 429,
+    TRACKING_NOT_IN_PLAN: 403,
+  };
+  for (const [code, status] of Object.entries(expected))
+    assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);
 });

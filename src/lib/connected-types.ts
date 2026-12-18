@@ -31,6 +31,10 @@ export type RestaurantRow = {
   menu_start_view?: "lista" | "reels";
   table_ask_contact?: boolean;
   ifood_fee_percent?: number | string;
+  courier_fee_from_cash?: boolean;
+  courier_paid_failed_runs?: boolean;
+  location_lat?: number | null;
+  location_lng?: number | null;
 };
 export type DeliveryZone = {
   id: string;
@@ -109,6 +113,21 @@ export type RealOrder = {
   created_at: string;
   estimate_minutes: number | null;
   cancellation_reason: string | null;
+  // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
+  run_id?: string | null;
+  out_at?: string | null;
+  delivery_issue?: string | null;
+  run_status?: string | null;
+  courier_id?: string | null;
+  courier_name?: string | null;
+  // Present only while out for delivery on a plan with tracking (first name only, never the trail).
+  courier?: {
+    first_name: string;
+    lat: number;
+    lng: number;
+    last_seen_at: string;
+    restaurant: { lat: number; lng: number } | null;
+  } | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
   pix_code?: string | null;
@@ -130,6 +149,21 @@ export type RealOrder = {
 export type Workspace = {
   restaurant: RestaurantRow;
   role: "owner" | "operations";
+  // Effective billing state (everyone); plan and the billing summary come only for the owner.
+  billing_state?: string;
+  plan?: "essencial" | "profissional";
+  billing?: {
+    plan: string;
+    cycle: "mensal" | "anual";
+    status: string;
+    founder: boolean;
+    price_cents: number;
+    current_period_end: string | null;
+    overdue_since: string | null;
+    cancel_at: string | null;
+    pending_plan: string | null;
+    pending_cycle: string | null;
+  } | null;
   pix: { pix_key: string; merchant_name: string; merchant_city: string } | null;
   feedback: {
     id: string;
@@ -169,6 +203,8 @@ export type Workspace = {
   }[];
 };
 export type Catalog = {
+  // Effective plan (restaurant_plan): Essencial menus show no upsell offers.
+  plan: "essencial" | "profissional";
   restaurant: RestaurantRow;
   options: OptionRow[];
   optionLinks: OptionLink[];
@@ -251,6 +287,7 @@ export function catalogState(catalog: Catalog): {
         .join(" • "),
       privacyEmail: catalog.restaurant.privacy_email,
       bagSuggestions: catalog.restaurant.bag_suggestions ?? [],
+      plan: catalog.plan,
       closedMessage: openingMessage(catalog.restaurant),
       weeklyHours: weeklyHours(catalog.restaurant.opening_hours),
       startView: catalog.restaurant.menu_start_view ?? "lista",

@@ -59,6 +59,18 @@ export default async function Page({
         interações. O convite para avaliar no Google abre um serviço
         externo; nenhum comentário do cardápio é publicado lá automaticamente.
       </p>
+      <h2>Localização do entregador</h2>
+      <p>
+        Nos restaurantes com o plano Profissional (ou Agência), o aplicativo do
+        entregador envia a localização do celular dele, e somente durante uma
+        entrega: do toque em &quot;Saí&quot; até a última entrega da saída. Fora
+        disso nada é coletado. A equipe do restaurante vê a posição e o trajeto
+        no mapa. Você vê apenas o primeiro nome do entregador e a posição
+        mais recente dele, e somente enquanto o seu pedido estiver saindo para
+        entrega; depois da entrega a posição deixa de aparecer. Os pontos de
+        localização são apagados automaticamente após 30 dias. Sua localização
+        não é coletada.
+      </p>
       <h2>Fale com o restaurante</h2>
       <p>
         Para solicitar acesso, correção, exclusão dos seus dados ou revogação de

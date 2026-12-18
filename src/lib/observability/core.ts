@@ -11,6 +11,11 @@ export const events = [
   "auth.callback_rejected",
   "auth.cookie_write_failed",
   "server.error",
+  "billing.founder_overflow",
+  "billing.notify_failed",
+  "billing.state_unavailable",
+  "billing.webhook_ignored",
+  "billing.webhook_unactivated",
   "server.started",
   "logger.identity_disabled",
   "server.fatal",
@@ -24,6 +29,8 @@ export const operations = [
   "supabase.orders",
   "supabase.feedback",
   "supabase.onboarding",
+  "supabase.billing",
+  "asaas.api",
   "supabase.media",
   "supabase.storage",
   "cloudflare.upload",
@@ -83,6 +90,23 @@ export const errorCodes = [
   "COUPON_USED",
   "LIMIT_REACHED",
   "DUE_DATE_REQUIRED",
+  "PLAN_REQUIRED",
+  "EMAIL_IN_USE",
+  "INVALID_DOCUMENT",
+  "BILLING_UNAVAILABLE",
+  "FOUNDER_CONFIRM_REQUIRED",
+  "WEAK_PASSWORD",
+  "ASAAS_REJECTED",
+  "HUMAN_CHECK_FAILED",
+  "HUMAN_CHECK_UNAVAILABLE",
+  "COURIER_TOKEN_INVALID",
+  "PAIRING_CODE_INVALID",
+  "RUN_NOT_ACTIVE",
+  "ORDER_NOT_DISPATCHABLE",
+  "COURIER_BUSY",
+  "ALREADY_SETTLED",
+  "LOCATION_THROTTLED",
+  "TRACKING_NOT_IN_PLAN",
   "23505",
   "42501",
   "PGRST116",
@@ -91,6 +115,10 @@ export type ErrorCode = (typeof errorCodes)[number];
 export type Fields = {
   operation?: (typeof operations)[number];
   errorCode?: ErrorCode;
+  // Asaas webhook event id (evt_...): an opaque provider id, never personal data.
+  eventId?: string;
+  // Asaas webhook event type (PAYMENT_DELETED...): a fixed provider vocabulary.
+  webhookEvent?: string;
   status?: number;
   durationMs?: number;
 };
@@ -107,8 +135,17 @@ const routes = new Set([
   "/api/auth",
   "/api/password",
   "/api/onboarding",
+  "/api/billing/subscribe",
+  "/api/billing/asaas",
+  "/api/billing/founders",
   "/api/catalog/[slug]",
   "/auth/confirm",
+  "/api/courier/pair",
+  "/api/courier/me",
+  "/api/courier/runs/[runId]/start",
+  "/api/courier/orders/[orderId]/finish",
+  "/api/courier/locations",
+  "/api/cron/purge-courier-locations",
   ...[
     "catalog",
     "workspace",
@@ -135,6 +172,17 @@ const routes = new Set([
     "finance/month",
     "finance/bills",
     "finance/fees",
+    "billing",
+    "couriers",
+    "couriers/[courierId]",
+    "couriers/[courierId]/pairing-code",
+    "couriers/[courierId]/devices/[deviceId]",
+    "couriers/live",
+    "couriers/settlements",
+    "runs",
+    "orders/[orderId]/delivery-issue",
+    "courier-settings",
+    "period",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);
 export function safeAction(method: string, route: string) {
@@ -205,11 +253,22 @@ export function errorCode(error: unknown): ErrorCode {
 }
 export function errorStatus(code: ErrorCode) {
   if (code === "RATE_LIMIT_UNAVAILABLE") return 503;
-  if (code === "RATE_LIMITED") return 429;
-  if (code === "STATE_CONFLICT") return 409;
-  if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED"].includes(code)) return 401;
+  if (code === "RATE_LIMITED" || code === "LOCATION_THROTTLED") return 429;
   if (
-    ["FORBIDDEN", "ORIGIN_REJECTED", "FEEDBACK_DISABLED", "42501"].includes(
+    [
+      "STATE_CONFLICT",
+      "RUN_NOT_ACTIVE",
+      "ORDER_NOT_DISPATCHABLE",
+      "COURIER_BUSY",
+      "ALREADY_SETTLED",
+    ].includes(code)
+  )
+    return 409;
+  if (code === "ASAAS_REJECTED") return 502;
+  if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED", "COURIER_TOKEN_INVALID"].includes(code))
+    return 401;
+  if (
+    ["FORBIDDEN", "ORIGIN_REJECTED", "FEEDBACK_DISABLED", "PLAN_REQUIRED", "TRACKING_NOT_IN_PLAN", "42501"].includes(
       code,
     )
   )
@@ -225,6 +284,8 @@ export function errorStatus(code: ErrorCode) {
       "COUPON_DUPLICATE",
       "COUPON_USED",
       "LIMIT_REACHED",
+      "EMAIL_IN_USE",
+      "FOUNDER_CONFIRM_REQUIRED",
     ].includes(code)
   )
     return 409;
@@ -247,10 +308,14 @@ export function errorStatus(code: ErrorCode) {
       "COUPON_MIN_ORDER",
       "COUPON_EXCEEDS_TOTAL",
       "DUE_DATE_REQUIRED",
+      "INVALID_DOCUMENT",
+      "WEAK_PASSWORD",
       "INVALID_PAYMENT",
       "INVALID_CHANGE",
       "AUTH_REJECTED",
       "VIDEO_UPLOAD_INCOMPLETE",
+      "HUMAN_CHECK_FAILED",
+      "PAIRING_CODE_INVALID",
     ].includes(code)
   )
     return 400;
@@ -263,6 +328,8 @@ export function errorStatus(code: ErrorCode) {
       "STREAM_STATUS_FAILED",
       "VIDEO_STORAGE_UNAVAILABLE",
       "AUTH_UNAVAILABLE",
+      "BILLING_UNAVAILABLE",
+      "HUMAN_CHECK_UNAVAILABLE",
     ].includes(code)
   )
     return 503;
@@ -333,6 +400,10 @@ export function createSafeLogger(
     const code = field(fields, "errorCode");
     if (member(operations, operation)) output.operation = operation;
     if (member(errorCodes, code)) output.errorCode = code;
+    const eventId = field(fields, "eventId");
+    if (typeof eventId === "string" && /^[A-Za-z0-9_&-]{1,120}$/.test(eventId)) output.eventId = eventId;
+    const webhookEvent = field(fields, "webhookEvent");
+    if (typeof webhookEvent === "string" && /^[A-Z_]{1,60}$/.test(webhookEvent)) output.webhookEvent = webhookEvent;
     for (const key of ["status", "durationMs"] as const) {
       const value = field(fields, key);
       if (

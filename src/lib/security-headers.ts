@@ -4,6 +4,8 @@
 // explicitly, in the narrowest directive it needs.
 export type SecurityHeaderOptions = {
   supabaseUrl?: string;
+  // NEXT_PUBLIC_MAP_TILES_URL template; its host is allowed in img-src only.
+  mapTilesUrl?: string;
   legacyStream: boolean;
   dev: boolean;
   https: boolean;
@@ -28,6 +30,22 @@ function supabaseOrigins(url?: string) {
   }
 }
 
+// Tile host of a Leaflet URL template (https only). A "{s}." subdomain
+// placeholder becomes the CSP wildcard "*.".
+function tileOrigins(template?: string): string[] {
+  if (!template) return [];
+  try {
+    const parsed = new URL(template.replace("{s}.", "s-placeholder."));
+    if (parsed.protocol !== "https:") return [];
+    const host = parsed.host.replace(/^s-placeholder\./, template.includes("{s}.") ? "*." : "s-placeholder.");
+    return [`https://${host}`];
+  } catch {
+    return [];
+  }
+}
+
+const TURNSTILE = "https://challenges.cloudflare.com";
+
 export function contentSecurityPolicy(o: SecurityHeaderOptions) {
   const supabase = supabaseOrigins(o.supabaseUrl);
   const stream = o.legacyStream ? STREAM_HOSTS : [];
@@ -35,9 +53,9 @@ export function contentSecurityPolicy(o: SecurityHeaderOptions) {
     "default-src": ["'self'"],
     // App Router inline bootstrap scripts need 'unsafe-inline' without nonces;
     // nonces would force dynamic rendering of every page.
-    "script-src": ["'self'", "'unsafe-inline'", ...(o.dev ? ["'unsafe-eval'"] : [])],
+    "script-src": ["'self'", "'unsafe-inline'", ...(o.dev ? ["'unsafe-eval'"] : []), TURNSTILE],
     "style-src": ["'self'", "'unsafe-inline'"],
-    "img-src": ["'self'", "data:", "blob:", ...supabase.http, ...stream],
+    "img-src": ["'self'", "data:", "blob:", ...supabase.http, ...stream, ...tileOrigins(o.mapTilesUrl)],
     "media-src": ["'self'", "blob:", ...supabase.http, ...stream],
     "connect-src": [
       "'self'",
@@ -46,6 +64,8 @@ export function contentSecurityPolicy(o: SecurityHeaderOptions) {
       ...stream,
       ...(o.dev ? ["ws:"] : []),
     ],
+    // Cloudflare Turnstile (anti-bot check on /assinar) renders in an iframe.
+    "frame-src": [TURNSTILE],
     "font-src": ["'self'", "data:"],
     "worker-src": ["'self'", "blob:"],
     "frame-ancestors": ["'none'"],
@@ -66,7 +86,7 @@ export function securityHeaders(o: SecurityHeaderOptions) {
     { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
     {
       key: "Permissions-Policy",
-      value: "camera=(), microphone=(), geolocation=(), payment=()",
+      value: "camera=(), microphone=(), geolocation=(self), payment=()",
     },
   ];
   if (o.https && !o.dev)
