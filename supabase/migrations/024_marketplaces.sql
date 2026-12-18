@@ -445,6 +445,25 @@ language sql stable security definer set search_path=public as $$
  limit greatest(coalesce(p_limit,20),0)
 $$;
 
+-- Accepts one due platform order (the due list above is a plain select and may race with the
+-- board): locks the order and does nothing unless it is still waiting and 6 minutes old.
+-- An order waiting for acceptance is never in a run, so locking only the order keeps the lock order.
+create or replace function public.platform_auto_accept(p_order uuid) returns boolean
+language plpgsql security definer set search_path=public as $$
+declare existing orders;
+begin
+ select * into existing from orders where id=p_order for update;
+ if not found or existing.channel='propria' or existing.status<>'aguardando_aceite'
+  or coalesce(existing.external_created_at,existing.created_at)>now()-interval '6 minutes' then
+  return false;
+ end if;
+ update orders set status='recebido',auto_accepted=true where id=p_order;
+ insert into order_status_events(restaurant_id,order_id,status,reason,actor_kind)
+ values(existing.restaurant_id,p_order,'recebido','Aceito automaticamente','plataforma');
+ insert into marketplace_outbox(restaurant_id,order_id,channel,action) values(existing.restaurant_id,p_order,existing.channel,'confirm');
+ return true;
+end $$;
+
 -- At most one reconcile per restaurant every 5 minutes, guarded by a 2-minute lease.
 create or replace function public.marketplace_claim_reconcile(p_restaurant uuid) returns boolean
 language plpgsql security definer set search_path=public as $$
@@ -469,21 +488,25 @@ begin
 end $$;
 
 -- Due outbound actions; each claim pushes the next attempt out (1, 2, 4 ... 60 minutes).
+-- The exponent is capped so a long-failing row never overflows power().
 create or replace function public.marketplace_claim_outbox(p_limit integer) returns setof public.marketplace_outbox
 language sql security definer set search_path=public as $$
  update marketplace_outbox m set attempts=m.attempts+1,
-  next_attempt_at=now()+least(power(2,m.attempts),60)*interval '1 minute'
+  next_attempt_at=now()+least(power(2,least(m.attempts,6)),60)*interval '1 minute'
  where m.id in (select id from marketplace_outbox where done_at is null and next_attempt_at<=now()
    order by next_attempt_at,created_at limit greatest(coalesce(p_limit,20),0) for update skip locked)
  returning m.*
 $$;
 
 -- p_error null = sent. The order shows the error until every failed action of it is sent.
+-- After 20 failed attempts the row stops retrying (next_attempt_at = infinity) but stays
+-- open, so the order keeps its sync_error for the board.
 create or replace function public.marketplace_outbox_done(p_id uuid,p_error text) returns void
 language plpgsql security definer set search_path=public as $$
 declare v marketplace_outbox;
 begin
- update marketplace_outbox set done_at=case when p_error is null then now() end,last_error=left(p_error,500)
+ update marketplace_outbox set done_at=case when p_error is null then now() end,last_error=left(p_error,500),
+  next_attempt_at=case when p_error is not null and attempts>=20 then 'infinity'::timestamptz else next_attempt_at end
  where id=p_id and done_at is null returning * into v;
  if not found then return; end if;
  update orders set sync_error=case when p_error is not null then left(p_error,500) else
@@ -502,7 +525,7 @@ begin
 end $$;
 
 do $$ declare f text; begin
- foreach f in array array['marketplace_due_auto_accept(integer)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
+ foreach f in array array['marketplace_due_auto_accept(integer)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
    'marketplace_claim_outbox(integer)','marketplace_outbox_done(uuid,text)','purge_marketplace_events()'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);

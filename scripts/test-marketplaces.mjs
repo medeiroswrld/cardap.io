@@ -435,3 +435,326 @@ test("ifood: client secret and access token never appear in thrown errors", asyn
     }
   }
 });
+
+// --- Processing services (process.ts) with an in-memory db and adapter ---
+const proc = load("src/lib/marketplaces/process.ts");
+
+function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1" }], now = () => new Date("2026-12-18T12:00:00.000Z") } = {}) {
+  const events = new Map(); // `${channel}:${id}` -> { channel, event, processed, error }
+  const orders = new Map(); // `${channel}:${externalId}` -> { id, status, syncError, restaurantId }
+  const outbox = [];
+  const touched = [];
+  const finished = [];
+  const claims = new Set();
+  let n = 0;
+  const sqlError = (code) => new Error(code);
+  return {
+    events, orders, outbox, touched, finished, links, claims,
+    async insertEvents(channel, list) {
+      const fresh = [];
+      for (const e of list) {
+        const key = `${channel}:${e.id}`;
+        if (events.has(key)) continue;
+        events.set(key, { channel, event: e, processed: false, error: null });
+        fresh.push(e.id);
+      }
+      for (const s of new Set(list.filter((e) => fresh.includes(e.id)).map((e) => e.storeId))) touched.push(`${channel}:${s}`);
+      return fresh;
+    },
+    async markEvent(channel, id, error) {
+      const row = events.get(`${channel}:${id}`);
+      row.processed = true;
+      row.error = error;
+    },
+    async pendingEvents(channel, storeIds, since) {
+      return [...events.values()]
+        .filter((r) => r.channel === channel && !r.processed && storeIds.includes(r.event.storeId) && new Date(r.event.at) >= since)
+        .map((r) => r.event);
+    },
+    async createPlatformOrder(channel, store, order) {
+      if (!links.some((l) => l.channel === channel && l.storeId === store)) throw sqlError("STORE_NOT_LINKED");
+      const key = `${channel}:${order.externalId}`;
+      if (orders.has(key)) return { id: orders.get(key).id, created: false };
+      const id = "o" + ++n;
+      orders.set(key, { id, status: "aguardando_aceite", createdAt: order.createdAt, syncError: null, channel, externalId: order.externalId });
+      return { id, created: true };
+    },
+    async applyPlatformEvent(channel, externalId, kind) {
+      const o = orders.get(`${channel}:${externalId}`);
+      if (!o) throw sqlError("NOT_FOUND");
+      if (kind === "cancelled") {
+        if (o.status === "cancelado") return { applied: false };
+        o.status = "cancelado";
+        return { applied: true };
+      }
+      if (kind === "confirmed" && o.status === "aguardando_aceite") {
+        o.status = "recebido";
+        return { applied: true };
+      }
+      return { applied: false };
+    },
+    async dueAutoAccept() {
+      return [...orders.values()]
+        .filter((o) => o.status === "aguardando_aceite" && now() - new Date(o.createdAt) >= 6 * 60_000)
+        .map((o) => o.id);
+    },
+    async autoAccept(id) {
+      const o = [...orders.values()].find((x) => x.id === id);
+      if (!o || o.status !== "aguardando_aceite") return false;
+      o.status = "recebido";
+      o.autoAccepted = true;
+      outbox.push({ id: "ob" + ++n, orderId: o.id, channel: o.channel, action: "confirm", payload: {}, externalId: o.externalId, done: false, error: null, due: true });
+      return true;
+    },
+    async claimOutbox(limit) {
+      const due = outbox.filter((r) => !r.done && r.due).slice(0, limit);
+      for (const r of due) r.due = false; // backoff: claimed rows wait for the next try
+      return due.map(({ id, channel, action, payload, externalId }) => ({ id, channel, action, payload, externalId }));
+    },
+    async outboxDone(id, error) {
+      const r = outbox.find((x) => x.id === id);
+      r.error = error;
+      r.done = error === null;
+      const o = [...orders.values()].find((x) => x.id === r.orderId);
+      o.syncError = error ?? (outbox.find((x) => x.orderId === r.orderId && !x.done && x.error)?.error ?? null);
+    },
+    async linksOf(restaurantId) {
+      return links.filter((l) => l.restaurantId === restaurantId);
+    },
+    async reconcileCandidates() {
+      return [...new Set(links.map((l) => l.restaurantId))];
+    },
+    async claimReconcile(restaurantId) {
+      if (claims.has(restaurantId)) return false;
+      claims.add(restaurantId);
+      return true;
+    },
+    async finishReconcile(restaurantId, error) {
+      finished.push({ restaurantId, error });
+    },
+  };
+}
+
+const platformOrderFor = (externalId, createdAt = "2026-12-18T11:59:00.000Z") => ({
+  externalId, displayId: "1234", storeId: "m-1", createdAt, scheduledFor: null, fulfillment: "entrega",
+  originalType: "DELIVERY", externalLogistics: false, customer: { name: "Ana", phone: "" }, address: null,
+  items: [{ name: "X", externalCode: null, quantity: 1, unitPriceCents: 1000, details: "" }],
+  deliveryFeeCents: 0, discountCents: 0, totalCents: 1000, payment: { method: "online", changeForCents: null }, raw: {},
+});
+
+function fakeAdapter({ poll = [], failFetch = false, failSend = null } = {}) {
+  const calls = { fetch: [], ack: [], send: [], poll: [] };
+  const state = { poll, failFetch, failSend };
+  return {
+    calls, state,
+    channel: "ifood",
+    async fetchOrder(id) {
+      calls.fetch.push(id);
+      if (state.failFetch) throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+      return platformOrderFor(id);
+    },
+    async pollEvents(stores) {
+      calls.poll.push(stores);
+      return state.poll;
+    },
+    async ackEvents(ids) {
+      calls.ack.push(ids);
+    },
+    async send(action, externalId, payload) {
+      calls.send.push({ action, externalId, payload });
+      if (state.failSend) throw Object.assign(new Error("MARKETPLACE_REJECTED"), { code: "MARKETPLACE_REJECTED", platformMessage: state.failSend });
+    },
+  };
+}
+const ev = (id, kind, externalOrderId, at = "2026-12-18T11:59:30.000Z") => ({ id, storeId: "m-1", externalOrderId, kind, reason: null, at });
+
+test("process: storeWebhookEvents keeps only new events and touches the store link", async () => {
+  const db = fakeDb();
+  const first = await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A"), ev("e2", "other", "A")], { db });
+  assert.deepEqual(first.map((e) => e.id), ["e1", "e2"]);
+  const again = await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A"), ev("e3", "confirmed", "A")], { db });
+  assert.deepEqual(again.map((e) => e.id), ["e3"]);
+  assert.ok(db.touched.includes("ifood:m-1"));
+  assert.deepEqual(await proc.storeWebhookEvents("ifood", [], { db }), []);
+});
+
+test("process: placed creates the order, status events apply, other is ignored", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const deps = { db, adapter };
+  const evs = [ev("e1", "placed", "A"), ev("e2", "confirmed", "A"), ev("e3", "confirmed", "A"), ev("e4", "other", "A")];
+  await proc.storeWebhookEvents("ifood", evs, { db });
+  assert.equal(await proc.processEvent(evs[0], deps), "created");
+  assert.equal(await proc.processEvent(evs[1], deps), "applied");
+  assert.equal(await proc.processEvent(evs[2], deps), "stale");
+  assert.equal(await proc.processEvent(evs[3], deps), "ignored");
+  for (const id of ["e1", "e2", "e3", "e4"]) assert.equal(db.events.get("ifood:" + id).processed, true, id);
+  assert.equal(db.orders.get("ifood:A").status, "recebido");
+});
+
+test("process: webhook and reconcile racing the same event make one order", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter({ poll: [ev("e1", "placed", "A")] });
+  const deps = { db, adapter, adapterFor: () => adapter };
+  const [stored] = await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A")], { db });
+  const [w, r] = await Promise.all([proc.processEvent(stored, deps), proc.reconcileRestaurant("r1", deps)]);
+  assert.equal(w, "created");
+  assert.equal(r.claimed, true);
+  assert.equal(db.orders.size, 1);
+  assert.deepEqual(db.finished, [{ restaurantId: "r1", error: null }]);
+});
+
+test("process: fetch failure leaves the event pending; a later reconcile creates the order", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter({ failFetch: true });
+  const deps = { db, adapter, adapterFor: () => adapter };
+  const [stored] = await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A")], { db });
+  assert.equal(await proc.processEvent(stored, deps), "pending");
+  assert.equal(db.events.get("ifood:e1").processed, false);
+  assert.equal(db.events.get("ifood:e1").error, null);
+  assert.equal(db.orders.size, 0);
+  adapter.state.failFetch = false;
+  const r = await proc.reconcileRestaurant("r1", deps);
+  assert.equal(r.claimed, true);
+  assert.equal(db.orders.size, 1);
+  assert.equal(db.events.get("ifood:e1").processed, true);
+});
+
+test("process: a cancel before its order stays pending, then applies after the order arrives", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const deps = { db, adapter, adapterFor: () => adapter };
+  const cancel = ev("e2", "cancelled", "A", "2026-12-18T11:59:50.000Z");
+  await proc.storeWebhookEvents("ifood", [cancel], { db });
+  assert.equal(await proc.processEvent(cancel, deps), "pending");
+  const row = db.events.get("ifood:e2");
+  assert.equal(row.processed, false);
+  assert.equal(row.error, null);
+  // The placed event shows up later; reconcile runs placed first, then the cancel.
+  await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A")], { db });
+  await proc.reconcileRestaurant("r1", deps);
+  assert.equal(db.orders.get("ifood:A").status, "cancelado");
+  assert.equal(row.processed, true);
+});
+
+test("process: unlinked store marks the event errored", async () => {
+  const db = fakeDb({ links: [] });
+  const adapter = fakeAdapter();
+  const e = { ...ev("e1", "placed", "A"), storeId: "m-9" };
+  await proc.storeWebhookEvents("ifood", [e], { db });
+  assert.equal(await proc.processEvent(e, { db, adapter }), "ignored");
+  const row = db.events.get("ifood:e1");
+  assert.equal(row.processed, true);
+  assert.equal(row.error, "STORE_NOT_LINKED");
+});
+
+test("process: outbound failure records sync_error and the next drain clears it", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter({ failSend: "Pedido já cancelado" });
+  const deps = { db, adapterFor: () => adapter };
+  db.orders.set("ifood:A", { id: "oA", status: "recebido", channel: "ifood", externalId: "A", syncError: null });
+  db.outbox.push({ id: "ob1", orderId: "oA", channel: "ifood", action: "confirm", payload: {}, externalId: "A", done: false, error: null, due: true });
+  assert.deepEqual(await proc.drainOutbox(deps), { sent: 0, failed: 1 });
+  assert.deepEqual(adapter.calls.send, [{ action: "confirm", externalId: "A", payload: {} }]);
+  assert.equal(db.orders.get("ifood:A").syncError, "Pedido já cancelado");
+  // Backoff passes; the platform answers now.
+  adapter.state.failSend = null;
+  db.outbox[0].due = true;
+  assert.deepEqual(await proc.drainOutbox(deps), { sent: 1, failed: 0 });
+  assert.equal(db.orders.get("ifood:A").syncError, null);
+  assert.equal(db.outbox[0].done, true);
+  assert.deepEqual(await proc.drainOutbox(deps), { sent: 0, failed: 0 });
+});
+
+test("process: a send failure without platform message records the error code", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  adapter.send = async () => {
+    throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+  };
+  db.orders.set("ifood:A", { id: "oA", status: "recebido", channel: "ifood", externalId: "A", syncError: null });
+  db.outbox.push({ id: "ob1", orderId: "oA", channel: "ifood", action: "confirm", payload: {}, externalId: "A", done: false, error: null, due: true });
+  await proc.drainOutbox({ db, adapterFor: () => adapter });
+  assert.equal(db.orders.get("ifood:A").syncError, "MARKETPLACE_UNAVAILABLE");
+});
+
+test("process: autoAcceptDue only touches due orders", async () => {
+  const db = fakeDb();
+  db.orders.set("ifood:old", { id: "o-old", status: "aguardando_aceite", createdAt: "2026-12-18T11:53:00.000Z", channel: "ifood", externalId: "old" });
+  db.orders.set("ifood:new", { id: "o-new", status: "aguardando_aceite", createdAt: "2026-12-18T11:56:00.000Z", channel: "ifood", externalId: "new" });
+  db.orders.set("ifood:done", { id: "o-done", status: "em_preparo", createdAt: "2026-12-18T11:00:00.000Z", channel: "ifood", externalId: "done" });
+  assert.equal(await proc.autoAcceptDue({ db }), 1);
+  assert.equal(db.orders.get("ifood:old").status, "recebido");
+  assert.equal(db.orders.get("ifood:old").autoAccepted, true);
+  assert.equal(db.orders.get("ifood:new").status, "aguardando_aceite");
+  assert.equal(db.orders.get("ifood:done").status, "em_preparo");
+  assert.deepEqual(db.outbox.map((r) => [r.orderId, r.action]), [["o-old", "confirm"]]);
+  // A due order the board accepted meanwhile is a no-op.
+  const raced = fakeDb();
+  raced.orders.set("ifood:x", { id: "o-x", status: "aguardando_aceite", createdAt: "2026-12-18T11:50:00.000Z", channel: "ifood", externalId: "x" });
+  const due = raced.dueAutoAccept;
+  raced.dueAutoAccept = async (l) => {
+    const ids = await due(l);
+    raced.orders.get("ifood:x").status = "recebido";
+    return ids;
+  };
+  assert.equal(await proc.autoAcceptDue({ db: raced }), 0);
+  assert.equal(raced.outbox.length, 0);
+});
+
+test("process: reconcile acks only processed events", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter({ poll: [ev("e1", "placed", "A"), ev("e2", "cancelled", "B"), ev("e3", "other", "A")] });
+  const r = await proc.reconcileRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(r.claimed, true);
+  assert.deepEqual(adapter.calls.poll, [["m-1"]]);
+  assert.deepEqual(adapter.calls.ack.flat().sort(), ["e1", "e3"]); // e2: its order is not here yet
+  assert.equal(db.events.get("ifood:e2").processed, false);
+  assert.deepEqual(db.finished, [{ restaurantId: "r1", error: null }]);
+});
+
+test("process: reconcile re-runs only stored events under 8 hours old", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const deps = { db, adapterFor: () => adapter, now: () => new Date("2026-12-18T12:00:00.000Z") };
+  await proc.storeWebhookEvents("ifood", [ev("old", "placed", "OLD", "2026-12-18T03:00:00.000Z"), ev("new", "placed", "NEW")], { db });
+  await proc.reconcileRestaurant("r1", deps);
+  assert.deepEqual(adapter.calls.fetch, ["NEW"]);
+  assert.equal(db.events.get("ifood:old").processed, false);
+});
+
+test("process: reconcile records errors on the link and never throws", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  adapter.pollEvents = async () => {
+    throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+  };
+  const r = await proc.reconcileRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(r.claimed, true);
+  assert.deepEqual(db.finished, [{ restaurantId: "r1", error: "MARKETPLACE_UNAVAILABLE" }]);
+  // Claim taken elsewhere: nothing runs.
+  const again = await proc.reconcileRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(again.claimed, false);
+  assert.equal(db.finished.length, 1);
+  // Even a failing finish is swallowed.
+  const broken = fakeDb();
+  broken.finishReconcile = async () => {
+    throw new Error("db down");
+  };
+  broken.claimReconcile = async () => true;
+  await proc.reconcileRestaurant("r1", { db: broken, adapterFor: () => fakeAdapter() });
+});
+
+test("process: reconcileAll auto-accepts, drains and reconciles at most 10 restaurants", async () => {
+  const links = Array.from({ length: 12 }, (_, i) => ({ restaurantId: "r" + i, channel: "ifood", storeId: "m-" + i }));
+  const db = fakeDb({ links });
+  db.orders.set("ifood:old", { id: "o-old", status: "aguardando_aceite", createdAt: "2026-12-18T11:50:00.000Z", channel: "ifood", externalId: "old" });
+  db.claims.add("r0"); // already reconciling elsewhere
+  const adapter = fakeAdapter();
+  const out = await proc.reconcileAll({ db, adapterFor: () => adapter });
+  assert.equal(out.autoAccepted, 1);
+  assert.deepEqual(out.outbox, { sent: 1, failed: 0 }); // the auto-accept confirm goes out in the same call
+  assert.equal(out.reconciled, 10);
+  assert.equal(db.finished.length, 10);
+  assert.ok(!db.finished.some((f) => f.restaurantId === "r0"));
+});

@@ -653,5 +653,66 @@ await ok("origin report keys platform orders by channel", async () => {
   assert.equal(by.instagram, undefined);
 });
 
+await ok("auto accept at six minutes enqueues confirm", async () => {
+  await root();
+  await db.query("update restaurants set auto_accept_orders=false where id=$1", [a]);
+  const due = await createPlatform(platformOrder({ createdAt: minutesAgo(6) }));
+  const early = await createPlatform(platformOrder({ createdAt: minutesAgo(5) }));
+  const raced = await createPlatform(platformOrder({ createdAt: minutesAgo(8) }));
+  await db.query("update restaurants set auto_accept_orders=true where id=$1", [a]);
+  const accept = async (id) => (await db.query("select platform_auto_accept($1) r", [id])).rows[0].r;
+  assert.equal(await accept(due.id), true);
+  const o = await orderRow(due.id);
+  assert.equal(o.status, "recebido");
+  assert.equal(o.auto_accepted, true);
+  const events = (await db.query("select status,reason,actor_kind,actor_id from order_status_events where order_id=$1 order by created_at,status", [due.id])).rows;
+  assert.deepEqual(events.at(-1), { status: "recebido", reason: "Aceito automaticamente", actor_kind: "plataforma", actor_id: null });
+  assert.deepEqual(await outbox(due.id), ["confirm"]);
+  // Second call (or a board accept first) is a no-op: no duplicate event or outbox row.
+  assert.equal(await accept(due.id), false);
+  assert.deepEqual(await outbox(due.id), ["confirm"]);
+  // Not yet due.
+  assert.equal(await accept(early.id), false);
+  assert.equal((await orderRow(early.id)).status, "aguardando_aceite");
+  // Board accepted it after the due list was read.
+  await setStatus(raced.id, "recebido");
+  assert.equal(await accept(raced.id), false);
+  assert.equal((await orderRow(raced.id)).auto_accepted, false);
+  // Own orders are never auto-accepted here.
+  const own = await insertOrder({ guestId: await guest() });
+  await setStatus(own, "aguardando_aceite", ", created_at=now()-interval '20 minutes'");
+  assert.equal(await accept(own), false);
+  assert.equal(await accept("00000000-0000-4000-8000-000000000000"), false);
+  await login(ownerA);
+  await rejects(() => db.query("select platform_auto_accept($1)", [due.id]), "permission denied");
+  await root();
+});
+
+await ok("outbox backoff caps without overflow and gives up after 20 attempts", async () => {
+  await root();
+  const r = await createPlatform(platformOrder());
+  const row = (await db.query("select id from marketplace_outbox where order_id=$1", [r.id])).rows[0];
+  await db.query("update marketplace_outbox set next_attempt_at=now(),attempts=5000 where id=$1", [row.id]);
+  // No overflow: a huge attempt count still waits 60 minutes.
+  const claimed = (await db.query("select * from marketplace_claim_outbox(1000)")).rows.find((x) => x.id === row.id);
+  assert.equal(claimed.attempts, 5001);
+  await db.query("update marketplace_outbox set next_attempt_at=now(),attempts=18 where id=$1", [row.id]);
+  await db.query("select * from marketplace_claim_outbox(1000)"); // attempt 19
+  await db.query("select marketplace_outbox_done($1,'HTTP 503')", [row.id]);
+  let out = (await db.query("select next_attempt_at<now()+interval '2 hours' soon from marketplace_outbox where id=$1", [row.id])).rows[0];
+  assert.equal(out.soon, true);
+  await db.query("update marketplace_outbox set next_attempt_at=now() where id=$1", [row.id]);
+  await db.query("select * from marketplace_claim_outbox(1000)"); // attempt 20
+  await db.query("select marketplace_outbox_done($1,'HTTP 503')", [row.id]);
+  out = (await db.query("select done_at,last_error,attempts,next_attempt_at='infinity'::timestamptz dead from marketplace_outbox where id=$1", [row.id])).rows[0];
+  assert.equal(out.attempts, 20);
+  assert.equal(out.dead, true);
+  assert.equal(out.done_at, null);
+  assert.equal(out.last_error, "HTTP 503");
+  assert.equal((await orderRow(r.id)).sync_error, "HTTP 503");
+  assert.ok(!(await db.query("select * from marketplace_claim_outbox(1000)")).rows.some((x) => x.id === row.id));
+  await db.query("select marketplace_outbox_done($1,null)", [row.id]);
+});
+
 await root();
 console.log(`${count} marketplace DB tests passed`);
