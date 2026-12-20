@@ -19,9 +19,12 @@ export const METHOD_LABELS: Record<string, string> = {
   pix: "Pix",
   mesa: "Mesa (pago no local)",
   outro: "Outro",
+  ifood: "iFood (pedidos)",
+  "99food": "99Food",
 };
 
-export type FinanceMethod = { method: string; orders: number; total_cents: number };
+// fee_cents comes only on the platform methods (ifood, 99food); 99Food has none until its fee is set.
+export type FinanceMethod = { method: string; orders: number; total_cents: number; fee_cents?: number };
 export type FinanceSales = {
   methods: FinanceMethod[];
   items_cents: number;
@@ -29,6 +32,7 @@ export type FinanceSales = {
   discount_cents: number;
   sold_cents: number;
   machine_fee_cents: number;
+  platform_fee_cents?: number;
 };
 export type CashDay = FinanceSales & {
   day: string;
@@ -79,6 +83,16 @@ export type Bills = {
   recently_paid: PaidBill[];
 };
 export type PaymentFees = { card_fee_percent: number; pix_fee_percent: number };
+
+export function methodFeeCents(m: FinanceMethod): number {
+  return m.fee_cents && m.fee_cents > 0 ? m.fee_cents : 0;
+}
+
+// The commission line only exists when there is a platform commission to show.
+export function platformFeeLine(sales: { platform_fee_cents?: number }): { label: string; cents: number } | null {
+  const cents = sales.platform_fee_cents ?? 0;
+  return cents > 0 ? { label: "Comissão estimada", cents } : null;
+}
 
 const METHOD_ORDER = ["dinheiro", "cartao", "pix", "mesa", "outro"];
 
@@ -157,4 +171,13 @@ export function clampCashDay(value: string, today: string): string | null {
   if (value < min) return min;
   if (value > today) return today;
   return value;
+}
+
+// Platform commission field: "" clears it (value null); otherwise 0 to 60 with up to 2 decimals. null = invalid.
+export function parseCommission(raw: string): { value: number | null } | null {
+  const t = raw.trim().replace(",", ".");
+  if (t === "") return { value: null };
+  if (!/^\d{1,2}(\.\d{1,2})?$/.test(t)) return null;
+  const n = Number(t);
+  return n >= 0 && n <= 60 ? { value: n } : null;
 }

@@ -375,6 +375,11 @@ await ok("finance shows iFood line and estimated fee", async () => {
   assert.equal(r.sold_cents, 43000);
   assert.equal(r.machine_fee_cents, 200); // card fee only on our own card sales
   assert.equal(r.platform_fee_cents, 6750); // 27% of iFood
+  // Per-channel estimate: own methods carry no fee_cents, 99Food shows 0 until its fee is set.
+  assert.deepEqual(
+    r.methods.map((m) => [m.method, m.fee_cents]),
+    [["ifood", 6750], ["cartao", undefined], ["99food", 0]],
+  );
   assert.equal(r.net_cents, 43000 - 200 - 6750);
   const m = await rpc("finance_month", b, "2026-07-01");
   assert.equal(m.sales.platform_fee_cents, 6750);
@@ -401,6 +406,7 @@ await ok("99 fee hidden until set", async () => {
   await rpc("set_food99_fee", b, 20);
   let r = await rpc("cash_day", b, D2);
   assert.equal(r.platform_fee_cents, 6750 + 1600);
+  assert.equal(r.methods.find((m) => m.method === "99food").fee_cents, 1600);
   assert.equal(r.net_cents, 43000 - 200 - 8350);
   assert.equal((await rpc("finance_month", b, "2026-07-01")).profit_cents, 43000 - 200 - 8350);
   await rejects(() => rpc("set_food99_fee", b, 60.01), "INVALID_INPUT");

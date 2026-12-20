@@ -649,6 +649,9 @@ await ok("origin report keys platform orders by channel", async () => {
   assert.ok(counts.ifood >= 2);
   assert.equal(by.ifood.orders, counts.ifood);
   assert.equal(by["99food"].orders, 1);
+  assert.equal(by.ifood.channel, "ifood");
+  assert.equal(by["99food"].channel, "99food");
+  assert.equal(by.direto.channel, undefined); // own rows keep their shape
   assert.equal(by.direto.orders, counts.propria);
   assert.equal(by.instagram, undefined);
 });

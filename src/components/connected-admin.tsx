@@ -70,6 +70,7 @@ import { FinanceMonthPanel } from "./finance-month";
 import { FinanceBills } from "./finance-bills";
 import { PaymentFeesSettings } from "./payment-fees-settings";
 import { ModeToggle } from "./mode-toggle";
+import { MarketplaceSettings } from "./marketplace-settings";
 import { PlanLock, PlanLockInline, PAGE_BENEFITS } from "./plan-lock";
 import { BillingSettings } from "./billing-settings";
 import { BillingGate, OverdueBanner, StaffBillingNotice } from "./billing-gate";
@@ -546,6 +547,15 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     <PlanLockInline
                       title="Taxas de cartão e Pix"
                       benefit="Informe as taxas para ver quanto sobra de cada venda no financeiro."
+                      onUpgrade={upgrade}
+                    />
+                  )}
+                  {allows(plan, "marketplace_orders") ? (
+                    <MarketplaceSettings restaurantId={id} busy={busy} />
+                  ) : (
+                    <PlanLockInline
+                      title="Pedidos do iFood e da 99Food"
+                      benefit="Receba os pedidos do iFood e da 99Food no mesmo quadro de pedidos do seu cardápio."
                       onUpgrade={upgrade}
                     />
                   )}

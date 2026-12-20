@@ -40,6 +40,9 @@ test("feature map and page plans", () => {
     assert.equal(p.pagePlan(page), "profissional", page);
   assert.equal(p.pageFeature("mes"), "finance");
   assert.equal(p.pageFeature("pedidos"), null);
+  assert.equal(p.FEATURES.marketplace_orders, "profissional");
+  assert.equal(p.allows("essencial", "marketplace_orders"), false);
+  assert.equal(p.allows("profissional", "marketplace_orders"), true);
   assert.equal(p.allows("essencial", "courier_tracking"), false);
   assert.equal(p.allows("profissional", "courier_tracking"), true);
   assert.equal(p.allows("agencia", "courier_tracking"), true);

@@ -748,9 +748,10 @@ begin
  select timezone into tz from restaurants where id=p_restaurant;
  m_start:=date_trunc('month',p_month)::date::timestamp at time zone tz;
  m_end:=(date_trunc('month',p_month)::date+interval '1 month')::timestamp at time zone tz;
- return coalesce((select jsonb_agg(jsonb_build_object('origin',k,'orders',n,'total_cents',t) order by t desc,k)
-  from (select case when channel<>'propria' then channel when fulfillment='mesa' then 'mesa' else coalesce(origin,'direto') end k,count(*)::int n,sum(total_cents)::bigint t
-        from orders where restaurant_id=p_restaurant and status='entregue' and created_at>=m_start and created_at<m_end group by 1) s),'[]'::jsonb);
+ return coalesce((select jsonb_agg(jsonb_build_object('origin',k,'orders',n,'total_cents',t)
+   || case when ch<>'propria' then jsonb_build_object('channel',ch) else '{}'::jsonb end order by t desc,k,ch)
+  from (select case when channel<>'propria' then channel when fulfillment='mesa' then 'mesa' else coalesce(origin,'direto') end k,channel ch,count(*)::int n,sum(total_cents)::bigint t
+        from orders where restaurant_id=p_restaurant and status='entregue' and created_at>=m_start and created_at<m_end group by 1,2) s),'[]'::jsonb);
 end $$;
 revoke all on function public.origin_report(uuid,date) from public,anon;
 grant execute on function public.origin_report(uuid,date) to authenticated;
@@ -766,7 +767,10 @@ language sql stable security invoker set search_path=public as $$
    and o.created_at>=(p_from::timestamp at time zone r.tz) and o.created_at<(p_to::timestamp at time zone r.tz)),
  g as (select m,count(*)::int n,sum(total_cents)::bigint t from o group by m)
  select jsonb_build_object(
-  'methods',coalesce((select jsonb_agg(jsonb_build_object('method',m,'orders',n,'total_cents',t) order by t desc,m) from g),'[]'::jsonb),
+  'methods',coalesce((select jsonb_agg(jsonb_build_object('method',m,'orders',n,'total_cents',t)
+     || case m when 'ifood' then jsonb_build_object('fee_cents',floor(t*coalesce((select ifoodp from r),0)/100.0)::bigint)
+               when '99food' then jsonb_build_object('fee_cents',coalesce(floor(t*(select food99p from r)/100.0)::bigint,0))
+               else '{}'::jsonb end order by t desc,m) from g),'[]'::jsonb),
   'items_cents',coalesce((select sum(total_cents-delivery_fee_cents+discount_cents) from o),0),
   'delivery_fees_cents',coalesce((select sum(delivery_fee_cents) from o),0),
   'discount_cents',coalesce((select sum(discount_cents) from o),0),

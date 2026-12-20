@@ -12,7 +12,19 @@ const channel = z.enum(["ifood", "99food"]);
 async function status(supabase: Db, id: string) {
   const { data, error } = await supabase.rpc("marketplace_status", { p_restaurant: id });
   if (error) throw error;
-  return { links: data ?? [] };
+  // Only whether 99Food is configured and the owner's own fee setting; never the credentials.
+  const { data: restaurant, error: feeError } = await supabase
+    .from("restaurants")
+    .select("food99_fee_percent")
+    .eq("id", id)
+    .single();
+  if (feeError) throw feeError;
+  const fee = restaurant?.food99_fee_percent;
+  return {
+    links: data ?? [],
+    food99Available: Boolean(process.env.FOOD99_APP_ID),
+    food99FeePercent: fee === null || fee === undefined ? null : Number(fee),
+  };
 }
 
 // Links of the restaurant (settings card and board). Any member: the board shows link errors.
@@ -47,6 +59,22 @@ async function handlePUT(request: Request, { params }: Context) {
   }
 }
 
+// 99Food commission used to estimate the channel's fee in Financeiro; null clears it.
+async function handlePATCH(request: Request, { params }: Context) {
+  try {
+    checkOrigin(request);
+    const id = z.uuid().parse((await params).id);
+    const { supabase } = await requireMember(id, true);
+    await requirePlan(id, "marketplace_orders", supabase);
+    const body = z.object({ food99FeePercent: z.number().min(0).max(60).nullable() }).parse(await request.json());
+    const { error } = await supabase.rpc("set_food99_fee", { p_restaurant: id, p_percent: body.food99FeePercent });
+    if (error) throw error;
+    return Response.json(await status(supabase, id), { headers: noStore });
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
 // Unlinking never needs the plan, so a restaurant whose plan dropped can stop receiving orders.
 async function handleDELETE(request: Request, { params }: Context) {
   try {
@@ -64,4 +92,5 @@ async function handleDELETE(request: Request, { params }: Context) {
 
 export const GET = withRequestLogging("/api/restaurants/[id]/marketplaces", handleGET);
 export const PUT = withRequestLogging("/api/restaurants/[id]/marketplaces", handlePUT);
+export const PATCH = withRequestLogging("/api/restaurants/[id]/marketplaces", handlePATCH);
 export const DELETE = withRequestLogging("/api/restaurants/[id]/marketplaces", handleDELETE);

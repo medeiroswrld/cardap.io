@@ -8,6 +8,7 @@ import { monthOptions } from "@/lib/results-report";
 import {
   EXPENSE_CATEGORIES,
   isFinanceDay,
+  platformFeeLine,
   percentChange,
   type ExpenseCategory,
   type FinanceEntry,
@@ -133,6 +134,13 @@ export function FinanceMonthPanel({
               <strong>{money(report.sales.machine_fee_cents)}</strong>
               <small>Estimada</small>
             </article>
+            {platformFeeLine(report.sales) && (
+              <article className="admin-panel fin-card">
+                <span>{platformFeeLine(report.sales)!.label}</span>
+                <strong>{money(platformFeeLine(report.sales)!.cents)}</strong>
+                <small>iFood e 99Food</small>
+              </article>
+            )}
             <article className="admin-panel fin-card">
               <span>Despesas</span>
               <strong>{money(report.expenses_cents)}</strong>
