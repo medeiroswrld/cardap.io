@@ -54,6 +54,9 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
 const str = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 const cents = (v: unknown) => Math.round((typeof v === "number" ? v : Number(v) || 0) * 100);
+// "R$ 0,00" / "-R$ 1,50", without locale data (the note is plain text on the ticket).
+const brl = (centsValue: number) =>
+  `${centsValue < 0 ? "-" : ""}R$ ${(Math.abs(centsValue) / 100).toFixed(2).replace(".", ",")}`;
 const iso = (v: unknown, fallback: number) => {
   const d = new Date(str(v));
   return Number.isNaN(d.getTime()) ? new Date(fallback).toISOString() : d.toISOString();
@@ -162,28 +165,44 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     const externalId = str(raw.id);
     if (!externalId) throw marketplaceError("MARKETPLACE_REJECTED", "Malformed order payload");
 
+    // Never drop a real order: odd values are mapped leniently and noted on the order; only a
+    // missing id or an order without items is refused.
     const rawItems = Array.isArray(raw.items) ? raw.items : [];
     const items: PlatformItem[] = rawItems.map((x) => {
       const it = obj(x);
-      const quantity = it.quantity;
-      if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 1) {
-        throw marketplaceError("MARKETPLACE_REJECTED", `Invalid item quantity: ${String(quantity)}`);
-      }
+      const asNumber = typeof it.quantity === "number" ? it.quantity : Number(it.quantity ?? NaN);
+      const exact = Number.isInteger(asNumber) && asNumber >= 1;
+      // A fractional quantity (e.g. by weight) is rounded up to whole units; the original goes in the details.
+      const quantity = exact ? asNumber : Number.isFinite(asNumber) && asNumber > 0 ? Math.max(1, Math.ceil(asNumber)) : 1;
+      const qtyNote = exact
+        ? []
+        : [`Qtd. original: ${Number.isFinite(asNumber) ? asNumber.toFixed(3).replace(".", ",") : String(it.quantity)}`];
       const options = (Array.isArray(it.options) ? it.options : []).map((o) => {
         const op = obj(o);
         return `${typeof op.quantity === "number" ? op.quantity : 1}x ${str(op.name)}`;
       });
       const obs = str(it.observations).trim();
       const optionsPrice = typeof it.optionsPrice === "number" ? it.optionsPrice : 0;
+      const unitPrice = typeof it.unitPrice === "number" ? it.unitPrice : 0;
+      // The line keeps the platform's value: unit price x original quantity + options, over the whole units.
+      const line = unitPrice * (exact ? quantity : Number.isFinite(asNumber) && asNumber > 0 ? asNumber : 1) + optionsPrice;
       return {
         name: str(it.name),
         externalCode: str(it.externalCode) || null,
         quantity,
-        unitPriceCents: cents((typeof it.unitPrice === "number" ? it.unitPrice : 0) + optionsPrice / quantity),
-        details: [...options, ...(obs ? [obs] : [])].join("; "),
+        unitPriceCents: cents(line / quantity),
+        details: [...options, ...(obs ? [obs] : []), ...qtyNote].join("; "),
       };
     });
     if (items.length === 0) throw marketplaceError("MARKETPLACE_REJECTED", "Order without items");
+    // orders.total_cents must be positive: a zero or negative platform total becomes 1 cent, with
+    // the platform's value on the first item.
+    const platformTotal = cents(total.orderAmount);
+    const totalCents = platformTotal > 0 ? platformTotal : 1;
+    if (platformTotal <= 0) {
+      const note = `Total na plataforma: ${brl(platformTotal)}`;
+      items[0] = { ...items[0], details: items[0].details ? `${note}; ${items[0].details}` : note };
+    }
 
     const addr = obj(delivery.deliveryAddress);
     const address =
@@ -228,7 +247,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       items: normalizeItems(items),
       deliveryFeeCents: cents(total.deliveryFee),
       discountCents: cents(total.benefits),
-      totalCents: cents(total.orderAmount),
+      totalCents,
       payment: { method, changeForCents: method === "dinheiro" && changeFor > 0 ? changeFor : null },
       raw,
     };

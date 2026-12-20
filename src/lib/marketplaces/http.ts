@@ -1,6 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { MarketplaceAdapter } from "./adapter";
-import { processEvent, processingOrder, storeWebhookEvents, type MarketplaceDb, type ReconcileAllResult } from "./process";
+import {
+  drainOutbox,
+  processEvent,
+  processingOrder,
+  storeWebhookEvents,
+  type MarketplaceDb,
+  type ProcessResult,
+  type ReconcileAllResult,
+} from "./process";
 import { verifySignature } from "./signature";
 import type { Channel } from "./types";
 
@@ -22,12 +30,18 @@ export type WebhookDeps = {
   /** Signing secret of the channel (iFood: IFOOD_CLIENT_SECRET); undefined when not configured. */
   secretFor: (channel: Channel) => string | undefined;
   now?: () => Date;
+  /** Waits between fetch retries of a new order (tests pass a fake). */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 // iFood signs the raw body with the app's client secret in this header. The 99Food header is a
 // placeholder until its partner docs are available (Task 11).
 const SIGNATURE_HEADER: Record<Channel, string> = { ifood: "x-ifood-signature", "99food": "x-99food-signature" };
 const PROCESS_BUDGET_MS = 20_000;
+// A new order the platform does not hand over yet (fetch unavailable) is fetched again after
+// these waits, while the 20 s budget lasts; then it stays pending for the cron (every minute).
+export const PLACED_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 export const MAX_WEBHOOK_BYTES = 256 * 1024;
 
 /** True when the declared Content-Length is over the webhook limit (checked before reading the body). */
@@ -53,8 +67,10 @@ export function isChannel(value: string): value is Channel {
 
 /**
  * Verifies the signature on the exact raw body, stores the events once each and answers 200;
- * the new events are processed after the response within a 20 s budget. Whatever is not
- * processed (budget, platform or database failure) stays pending for the reconcile.
+ * the new events are processed after the response within a 20 s budget. A 'placed' event whose
+ * order cannot be fetched yet is retried after 2, 5 and 10 s while the budget lasts; a created
+ * order has its queued platform call (confirm, with auto-accept on) sent right away. Whatever is
+ * not processed (budget, platform or database failure) stays pending for the reconcile.
  * A failure to store throws, so the route answers 5xx and the platform delivers again.
  */
 export async function handleWebhook(
@@ -87,12 +103,36 @@ export async function handleWebhook(
     body: { received: events.length, stored: fresh.length },
     after: fresh.length === 0 ? undefined : async () => {
       const deadline = clock().getTime() + PROCESS_BUDGET_MS;
+      const sleep = deps.sleep ?? wait;
+      const created: string[] = [];
+      const eventDeps = { db: deps.db, adapter, onCreated: (id: string) => created.push(id) };
       for (const event of processingOrder(fresh)) {
         if (clock().getTime() >= deadline) break;
+        let result: ProcessResult | "error";
         try {
-          await processEvent(event, { db: deps.db, adapter });
+          result = await processEvent(event, eventDeps);
         } catch {
           // Stays unprocessed in marketplace_events; the reconcile retries it.
+          result = "error";
+        }
+        if (event.kind !== "placed") continue;
+        for (const delay of PLACED_RETRY_DELAYS_MS) {
+          if (result !== "pending" || clock().getTime() + delay >= deadline) break;
+          await sleep(delay);
+          try {
+            result = await processEvent(event, eventDeps);
+          } catch {
+            result = "error";
+          }
+        }
+      }
+      // Send the confirm queued for each new order now, not on the next cron run.
+      for (const orderId of created) {
+        if (clock().getTime() >= deadline) break;
+        try {
+          await drainOutbox({ db: deps.db, adapterFor: deps.adapterFor, now: deps.now, deadline: new Date(deadline) }, 20, orderId);
+        } catch {
+          // Stays queued (sync_error on the card); the cron retries.
         }
       }
     },
@@ -131,4 +171,25 @@ export async function handleReconcile(authHeader: string | null, deps: Reconcile
       errors: out.errors.length,
     },
   };
+}
+
+/**
+ * The daily courier purge also runs the 7-day marketplace purge as a safety net, best effort:
+ * a failure (e.g. migration 024 not applied yet) is reported and counts as 0, never an error.
+ */
+export async function purgeEventsBestEffort(
+  run: () => PromiseLike<{ data: unknown; error: unknown }>,
+  onError: (error: unknown) => void,
+): Promise<number> {
+  try {
+    const { data, error } = await run();
+    if (error) {
+      onError(error);
+      return 0;
+    }
+    return Number(data) || 0;
+  } catch (error) {
+    onError(error);
+    return 0;
+  }
 }

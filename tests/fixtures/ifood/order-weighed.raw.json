@@ -1,0 +1,13 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "o-weigh-1", "displayId": "1006", "orderType": "TAKEOUT", "orderTiming": "IMMEDIATE", "createdAt": "2026-12-02T15:00:00Z",
+  "merchant": { "id": "m-1" },
+  "customer": { "name": "Caio", "phone": { "number": "0800 705 0505", "localizer": "222" } },
+  "items": [
+    { "name": "Queijo minas (kg)", "quantity": 0.35, "unitPrice": 50, "price": 17.5 },
+    { "name": "Pão", "quantity": 2, "unitPrice": 1, "price": 2 }
+  ],
+  "total": { "subTotal": 19.5, "deliveryFee": 0, "benefits": 19.5, "orderAmount": 0 },
+  "payments": { "prepaid": 0, "pending": 0, "methods": [{ "value": 0, "type": "ONLINE", "method": "CREDIT" }] },
+  "takeout": { "mode": "DEFAULT", "takeoutDateTime": "2026-12-02T15:20:00Z" }
+}

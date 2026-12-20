@@ -29,8 +29,14 @@ export interface MarketplaceDb {
   insertEvents(channel: Channel, events: PlatformEvent[]): Promise<string[]>;
   /** Marks a stored event processed; `error` set means processed with an error (never retried). */
   markEvent(channel: Channel, eventId: string, error: string | null): Promise<void>;
-  /** Stored events of these stores still unprocessed, received since `since`. */
+  /**
+   * Stored events of these stores still unprocessed, received since `since`. Events stored
+   * without a store id (the platform sent none) are included, so they are never lost: their
+   * order brings its own store id (create_platform_order falls back to it).
+   */
   pendingEvents(channel: Channel, storeIds: string[], since: Date): Promise<PlatformEvent[]>;
+  /** Unprocessed 'placed' events of any store received between `since` and `before`, oldest first. */
+  pendingPlaced(before: Date, since: Date, limit: number): Promise<{ channel: Channel; event: PlatformEvent }[]>;
   createPlatformOrder(channel: Channel, storeId: string, order: PlatformOrder): Promise<{ id: string; created: boolean }>;
   applyPlatformEvent(
     channel: Channel,
@@ -39,10 +45,13 @@ export interface MarketplaceDb {
     reason: string | null,
     payload: Record<string, unknown>,
   ): Promise<{ applied: boolean }>;
-  dueAutoAccept(limit: number): Promise<string[]>;
+  /** `restaurantId` limits the list to one restaurant. */
+  dueAutoAccept(limit: number, restaurantId?: string): Promise<string[]>;
   autoAccept(orderId: string): Promise<boolean>;
-  /** Due rows, oldest first; `orderId` limits the claim to that order's rows. */
-  claimOutbox(limit: number, orderId?: string): Promise<OutboxJob[]>;
+  /** Due rows, oldest first; `orderId` limits the claim to that order's rows, `restaurantId` to that restaurant's. */
+  claimOutbox(limit: number, orderId?: string, restaurantId?: string): Promise<OutboxJob[]>;
+  /** Applies restaurant cancellations the platform took but never answered (lost event); returns how many. */
+  resolveStaleCancels(restaurantId: string): Promise<number>;
   /** Makes an order's failed or given-up rows due now with a fresh attempt count; returns how many. */
   retryOutbox(restaurantId: string, orderId: string): Promise<number>;
   /** Shows an error on the store's link (settings card and board) until the next clean reconcile. */
@@ -61,6 +70,10 @@ export type EventDeps = {
   adapter: MarketplaceAdapter;
   /** Receives errors worth showing on the link (reconcile passes them to marketplace_finish_reconcile). */
   report?: (error: string) => void;
+  /** Called with the new order's id when a 'placed' event created it. */
+  onCreated?: (orderId: string) => void;
+  /** Called when the platform could not be reached (fetch failed with anything but a refusal). */
+  onUnavailable?: () => void;
 };
 export type JobDeps = {
   db: MarketplaceDb;
@@ -71,6 +84,13 @@ export type JobDeps = {
 };
 
 const RETRY_WINDOW_MS = 8 * 60 * 60_000;
+// reconcileAll retries young 'placed' events every run (the webhook already retried for ~17 s);
+// older ones are left to the 5-minute per-restaurant reconcile, so a lost order is not fetched every minute for hours.
+const PLACED_FAST_AFTER_MS = 20_000;
+const PLACED_FAST_WINDOW_MS = 30 * 60_000;
+const PLACED_FAST_LIMIT = 20;
+// Board-triggered sync (workspace route): a short budget, so it never runs long after the response.
+const RESTAURANT_SYNC_BUDGET_MS = 20_000;
 const RECONCILE_PER_CALL = 10;
 const RECONCILE_ALL_BUDGET_MS = 45_000;
 const SQL_CODES = ["NOT_FOUND", "STORE_NOT_LINKED", "INVALID_INPUT", "STALE_ORDER"] as const;
@@ -115,21 +135,23 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
     try {
       order = await adapter.fetchOrder(event.externalOrderId);
     } catch (e) {
+      // Platform unreachable: stays pending for a retry.
+      if (!isRejected(e)) {
+        deps.onUnavailable?.();
+        return "pending";
+      }
       // A rejected fetch (malformed order) will not get better: record it on the event and,
       // so a lost order never goes unnoticed, on the store's link.
-      if (isRejected(e)) {
-        const text = errorText(e);
-        await db.markEvent(channel, event.id, text);
-        const note = `Pedido ${event.externalOrderId} não pôde ser importado: ${text}`.slice(0, 500);
-        deps.report?.(note);
-        try {
-          await db.noteLinkError(channel, event.storeId, note);
-        } catch {
-          // The event already carries the error; the link note is best effort.
-        }
-        return "ignored";
+      const text = errorText(e);
+      await db.markEvent(channel, event.id, text);
+      const note = `Pedido ${event.externalOrderId} não pôde ser importado: ${text}`.slice(0, 500);
+      deps.report?.(note);
+      try {
+        await db.noteLinkError(channel, event.storeId, note);
+      } catch {
+        // The event already carries the error; the link note is best effort.
       }
-      return "pending";
+      return "ignored";
     }
     let result: { id: string; created: boolean };
     try {
@@ -143,6 +165,7 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
       throw e;
     }
     await db.markEvent(channel, event.id, null);
+    if (result.created) deps.onCreated?.(result.id);
     return result.created ? "created" : "stale";
   }
   let applied: boolean;
@@ -173,29 +196,46 @@ export async function storeWebhookEvents(
   return unique.filter((e) => fresh.has(e.id));
 }
 
-/** Sends due outbound actions; failures stay queued with backoff and mark the order's sync_error. */
+const DRAIN_ROUNDS = 4;
+
+/**
+ * Sends due outbound actions; failures stay queued with backoff and mark the order's sync_error.
+ * SQL hands out one order's actions in order (a later one waits for the earlier), so after a
+ * clean round the claim runs again to send the actions that were waiting (up to 4 rounds).
+ */
 export async function drainOutbox(
   deps: JobDeps,
   limit = 20,
   orderId?: string,
+  restaurantId?: string,
 ): Promise<{ sent: number; failed: number }> {
-  if (pastDeadline(deps)) return { sent: 0, failed: 0 };
-  const jobs = orderId ? await deps.db.claimOutbox(limit, orderId) : await deps.db.claimOutbox(limit);
   let sent = 0;
   let failed = 0;
-  for (const job of jobs) {
-    // Claimed but unsent rows simply wait for their backoff.
+  for (let round = 0; round < DRAIN_ROUNDS; round++) {
     if (pastDeadline(deps)) break;
-    try {
-      if (!job.externalId) throw new Error("NOT_FOUND");
-      await deps.adapterFor(job.channel).send(job.action, job.externalId, job.payload);
-    } catch (e) {
-      failed++;
-      await deps.db.outboxDone(job.id, errorText(e), isRejected(e));
-      continue;
+    const jobs =
+      orderId || restaurantId
+        ? await deps.db.claimOutbox(limit, orderId, restaurantId)
+        : await deps.db.claimOutbox(limit);
+    let roundSent = 0;
+    let roundFailed = 0;
+    for (const job of jobs) {
+      // Claimed but unsent rows simply wait for their backoff.
+      if (pastDeadline(deps)) break;
+      try {
+        if (!job.externalId) throw new Error("NOT_FOUND");
+        await deps.adapterFor(job.channel).send(job.action, job.externalId, job.payload);
+      } catch (e) {
+        roundFailed++;
+        await deps.db.outboxDone(job.id, errorText(e), isRejected(e));
+        continue;
+      }
+      roundSent++;
+      await deps.db.outboxDone(job.id, null);
     }
-    sent++;
-    await deps.db.outboxDone(job.id, null);
+    sent += roundSent;
+    failed += roundFailed;
+    if (roundSent === 0 || roundFailed > 0) break;
   }
   return { sent, failed };
 }
@@ -204,11 +244,13 @@ export async function drainOutbox(
 export async function autoAcceptDue(
   deps: { db: MarketplaceDb; now?: () => Date; deadline?: Date },
   limit = 20,
+  restaurantId?: string,
 ): Promise<number> {
   let accepted = 0;
   const late = () => pastDeadline(deps as JobDeps);
   if (late()) return 0;
-  for (const id of await deps.db.dueAutoAccept(limit)) {
+  const due = restaurantId ? await deps.db.dueAutoAccept(limit, restaurantId) : await deps.db.dueAutoAccept(limit);
+  for (const id of due) {
     if (late()) break;
     if (await deps.db.autoAccept(id)) accepted++;
   }
@@ -217,10 +259,14 @@ export async function autoAcceptDue(
 
 export type ReconcileResult = { claimed: boolean; processed: number; pending: number; error: string | null };
 
+const isUnavailable = (e: unknown) => (e as { code?: unknown } | null)?.code === "MARKETPLACE_UNAVAILABLE";
+
 /**
  * Polls the platforms for one restaurant's stores, processes what is missing, acks what was
  * processed and retries stored events still pending (up to 8 hours). Errors end up on the
- * links (marketplace_finish_reconcile); nothing is thrown.
+ * links (marketplace_finish_reconcile); nothing is thrown. The deadline is checked before each
+ * event; once a channel's platform is unavailable, no further call is made to it in this run
+ * (its 'placed' events and the ack wait; status events only touch the database and still apply).
  */
 export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): Promise<ReconcileResult> {
   const out: ReconcileResult = { claimed: false, processed: 0, pending: 0, error: null };
@@ -245,13 +291,16 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
 
   // Each channel on its own, so one platform's outage never stops the other.
   for (const [channel, storeIds] of byChannel) {
+    if (pastDeadline(deps)) break;
     try {
       const adapter = deps.adapterFor(channel);
+      let down = false;
       let polled: PlatformEvent[] = [];
       try {
         polled = await adapter.pollEvents(storeIds);
       } catch (e) {
         errors.push(errorText(e));
+        if (isUnavailable(e)) down = true;
       }
       const fresh = await storeWebhookEvents(channel, polled, deps);
       const stored = await deps.db.pendingEvents(channel, storeIds, since);
@@ -261,11 +310,22 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
       const results = new Map<string, ProcessResult | "error">();
       for (const event of batch) {
         let result: ProcessResult | "error";
-        try {
-          result = await processEvent(event, { db: deps.db, adapter, report: (text) => errors.push(text) });
-        } catch (e) {
-          errors.push(errorText(e));
-          result = "error";
+        if (pastDeadline(deps) || (down && event.kind === "placed")) {
+          result = "pending"; // left for the next run
+        } else {
+          try {
+            result = await processEvent(event, {
+              db: deps.db,
+              adapter,
+              report: (text) => errors.push(text),
+              onUnavailable: () => {
+                down = true;
+              },
+            });
+          } catch (e) {
+            errors.push(errorText(e));
+            result = "error";
+          }
         }
         results.set(event.id, result);
         if (result === "pending" || result === "error") out.pending++;
@@ -281,10 +341,16 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
         if (r !== undefined) return r !== "pending" && r !== "error";
         return !freshIds.has(id) && !pendingIds.has(id);
       });
-      if (ack.length > 0) await adapter.ackEvents(ack);
+      if (ack.length > 0 && !down) await adapter.ackEvents(ack);
     } catch (e) {
       errors.push(errorText(e));
     }
+  }
+  // A restaurant cancellation the platform took but never answered (both events lost).
+  try {
+    await deps.db.resolveStaleCancels(restaurantId);
+  } catch (e) {
+    errors.push(errorText(e));
   }
   out.error = errors.length > 0 ? [...new Set(errors)].join("; ") : null;
   try {
@@ -295,6 +361,39 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
   return out;
 }
 
+/**
+ * 'placed' events still pending 20 s after they arrived (the webhook's own retries are over),
+ * received in the last 30 minutes, retried on every cron run whatever the restaurant's reconcile
+ * claim. Once a channel is unavailable it is skipped for the rest of the run. Returns how many
+ * orders were created.
+ */
+export async function retryPendingPlaced(deps: JobDeps): Promise<number> {
+  if (pastDeadline(deps)) return 0;
+  const now = clock(deps).getTime();
+  const rows = await deps.db.pendingPlaced(
+    new Date(now - PLACED_FAST_AFTER_MS),
+    new Date(now - PLACED_FAST_WINDOW_MS),
+    PLACED_FAST_LIMIT,
+  );
+  const down = new Set<Channel>();
+  let created = 0;
+  for (const { channel, event } of rows) {
+    if (pastDeadline(deps)) break;
+    if (down.has(channel)) continue;
+    try {
+      const result = await processEvent(event, {
+        db: deps.db,
+        adapter: deps.adapterFor(channel),
+        onUnavailable: () => down.add(channel),
+      });
+      if (result === "created") created++;
+    } catch {
+      // Stays pending; the restaurant's reconcile records errors on its link.
+    }
+  }
+  return created;
+}
+
 export type ReconcileAllResult = {
   autoAccepted: number;
   outbox: { sent: number; failed: number };
@@ -302,7 +401,7 @@ export type ReconcileAllResult = {
   errors: string[];
 };
 
-/** Cron entry point: auto-accept, outbound queue, then up to 10 restaurant reconciles. */
+/** Cron entry point: auto-accept, outbound queue, young pending orders, then up to 10 restaurant reconciles. */
 export async function reconcileAll(input: JobDeps): Promise<ReconcileAllResult> {
   const deps: JobDeps = { ...input, deadline: input.deadline ?? new Date(clock(input).getTime() + RECONCILE_ALL_BUDGET_MS) };
   const out: ReconcileAllResult = { autoAccepted: 0, outbox: { sent: 0, failed: 0 }, reconciled: 0, errors: [] };
@@ -317,6 +416,15 @@ export async function reconcileAll(input: JobDeps): Promise<ReconcileAllResult> 
     out.errors.push(errorText(e));
   }
   try {
+    // New orders queue their confirm (auto-accept on): send it in this same run.
+    if ((await retryPendingPlaced(deps)) > 0) {
+      const more = await drainOutbox(deps);
+      out.outbox = { sent: out.outbox.sent + more.sent, failed: out.outbox.failed + more.failed };
+    }
+  } catch (e) {
+    out.errors.push(errorText(e));
+  }
+  try {
     for (const restaurantId of await deps.db.reconcileCandidates(RECONCILE_PER_CALL * 3)) {
       if (out.reconciled >= RECONCILE_PER_CALL || pastDeadline(deps)) break;
       if ((await reconcileRestaurant(restaurantId, deps)).claimed) out.reconciled++;
@@ -325,6 +433,27 @@ export async function reconcileAll(input: JobDeps): Promise<ReconcileAllResult> 
     out.errors.push(errorText(e));
   }
   return out;
+}
+
+/**
+ * Board-triggered sync of one restaurant (workspace route, after the response): its due
+ * auto-accepts and outbound actions, then its reconcile. The SQL claims keep this cheap and
+ * safe when several boards poll at once: due rows are claimed once (skip locked, with backoff)
+ * and the reconcile runs at most every 5 minutes. Never throws; 20 s budget.
+ */
+export async function syncRestaurant(restaurantId: string, input: JobDeps): Promise<void> {
+  const deps: JobDeps = { ...input, deadline: input.deadline ?? new Date(clock(input).getTime() + RESTAURANT_SYNC_BUDGET_MS) };
+  try {
+    await autoAcceptDue(deps, 20, restaurantId);
+  } catch {
+    // The cron retries.
+  }
+  try {
+    await drainOutbox(deps, 20, undefined, restaurantId);
+  } catch {
+    // Failed rows stay queued.
+  }
+  await reconcileRestaurant(restaurantId, deps);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +466,14 @@ function check<T>(r: { data: T; error: { message: string } | null }): T {
 }
 
 type EventRow = { external_event_id: string; external_store_id: string | null; kind: string; payload: Record<string, unknown> | null };
+const eventOf = (r: EventRow): PlatformEvent => ({
+  id: r.external_event_id,
+  storeId: r.external_store_id ?? "",
+  externalOrderId: String(r.payload?.externalOrderId ?? ""),
+  kind: r.kind as PlatformEvent["kind"],
+  reason: typeof r.payload?.reason === "string" ? r.payload.reason : null,
+  at: String(r.payload?.at ?? ""),
+});
 
 export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
   const rpc = async <T>(fn: string, args: Record<string, unknown>): Promise<T> => check(await client.rpc(fn, args)) as T;
@@ -393,25 +530,33 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
     },
     async pendingEvents(channel, storeIds, since) {
       if (storeIds.length === 0) return [];
-      const rows = check(
-        await client
+      const base = () =>
+        client
           .from("marketplace_events")
           .select("external_event_id,external_store_id,kind,payload")
           .eq("channel", channel)
-          .in("external_store_id", storeIds)
           .is("processed_at", null)
           .gte("received_at", since.toISOString())
           .order("received_at")
-          .limit(200),
-      ) as EventRow[];
-      return rows.map((r) => ({
-        id: r.external_event_id,
-        storeId: r.external_store_id ?? "",
-        externalOrderId: String(r.payload?.externalOrderId ?? ""),
-        kind: r.kind as PlatformEvent["kind"],
-        reason: typeof r.payload?.reason === "string" ? r.payload.reason : null,
-        at: String(r.payload?.at ?? ""),
-      }));
+          .limit(200);
+      // Two plain queries (no hand-built .or() list): the stores' events, and those stored without a store.
+      const [mine, orphan] = await Promise.all([base().in("external_store_id", storeIds), base().is("external_store_id", null)]);
+      const rows = [...(check(mine) as EventRow[]), ...(check(orphan) as EventRow[])];
+      return rows.map(eventOf);
+    },
+    async pendingPlaced(before, since, limit) {
+      const rows = check(
+        await client
+          .from("marketplace_events")
+          .select("channel,external_event_id,external_store_id,kind,payload")
+          .eq("kind", "placed")
+          .is("processed_at", null)
+          .gte("received_at", since.toISOString())
+          .lte("received_at", before.toISOString())
+          .order("received_at")
+          .limit(limit),
+      ) as (EventRow & { channel: Channel })[];
+      return rows.map((r) => ({ channel: r.channel, event: eventOf(r) }));
     },
     async createPlatformOrder(channel, storeId, order) {
       return rpc("create_platform_order", { p_channel: channel, p_store: storeId, p_order: order });
@@ -426,8 +571,8 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
       });
       return { applied: Boolean(r?.applied) };
     },
-    async dueAutoAccept(limit) {
-      const rows = await rpc<unknown[]>("marketplace_due_auto_accept", { p_limit: limit });
+    async dueAutoAccept(limit, restaurantId) {
+      const rows = await rpc<unknown[]>("marketplace_due_auto_accept", { p_limit: limit, p_restaurant: restaurantId ?? null });
       return (rows ?? []).map((r) =>
         typeof r === "string" ? r : String((r as Record<string, unknown>).marketplace_due_auto_accept),
       );
@@ -435,10 +580,10 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
     async autoAccept(orderId) {
       return Boolean(await rpc<boolean>("platform_auto_accept", { p_order: orderId }));
     },
-    async claimOutbox(limit, orderId) {
+    async claimOutbox(limit, orderId, restaurantId) {
       const rows = (await rpc<
         { id: string; order_id: string; channel: Channel; action: OutboxAction; payload: unknown }[]
-      >("marketplace_claim_outbox", { p_limit: limit, p_order: orderId ?? null })) ?? [];
+      >("marketplace_claim_outbox", { p_limit: limit, p_order: orderId ?? null, p_restaurant: restaurantId ?? null })) ?? [];
       if (rows.length === 0) return [];
       const orders = check(
         await client.from("orders").select("id,external_id").in("id", [...new Set(rows.map((r) => r.order_id))]),
@@ -451,6 +596,9 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         payload: r.payload,
         externalId: externalOf.get(r.order_id) ?? null,
       }));
+    },
+    async resolveStaleCancels(restaurantId) {
+      return Number(await rpc<number>("marketplace_resolve_stale_cancels", { p_restaurant: restaurantId })) || 0;
     },
     async retryOutbox(restaurantId, orderId) {
       return Number(await rpc<number>("marketplace_retry_outbox", { p_restaurant: restaurantId, p_order: orderId })) || 0;

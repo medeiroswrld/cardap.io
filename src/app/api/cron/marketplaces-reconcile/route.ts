@@ -27,3 +27,6 @@ async function handlePOST(request: Request) {
 }
 
 export const POST = withRequestLogging("/api/cron/marketplaces-reconcile", handlePOST);
+
+// The run stops starting work after 45 s; pg_net waits 55 s (025).
+export const maxDuration = 60;

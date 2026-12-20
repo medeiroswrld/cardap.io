@@ -27,3 +27,6 @@ async function handlePOST(request: Request, { params }: Context) {
 }
 
 export const POST = withRequestLogging("/api/marketplaces/[channel]/webhook", handlePOST);
+
+// The after() work (20 s budget, fetch retries) runs within this limit.
+export const maxDuration = 60;

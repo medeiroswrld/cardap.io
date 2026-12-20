@@ -161,7 +161,7 @@ export function scheduledLabel(order: ChannelOrder & { scheduled_for?: string | 
   return `Agendado para ${time}`;
 }
 
-// The platform's own order type (external_payload is the raw platform order), shown only when it is
+// The platform's own order type (external_payload keeps only { orderType }), shown only when it is
 // neither plain delivery nor takeout.
 const ORIGINAL_TYPES: Record<string, string | null> = { DELIVERY: null, TAKEOUT: null, INDOOR: "Consumo no local" };
 export function originalTypeLabel(order: ChannelOrder & { external_payload?: unknown }) {
@@ -185,6 +185,16 @@ function deadlineOf(order: DeadlineOrder) {
   return { channel, deadline: acceptDeadline(order.external_created_at || order.created_at, channel) };
 }
 
+// Screen readers hear the countdown only when its state changes, never every second.
+export function countdownAnnouncement(order: DeadlineOrder, now: number) {
+  const c = acceptCountdown(order, now);
+  const channel = platformChannel(order);
+  if (!c || !channel || c.state === "ok") return "";
+  return c.state === "expired"
+    ? `Prazo do ${channelNames[channel]} esgotado para o pedido`
+    : `Prazo do ${channelNames[channel]} acabando: aceite ou recuse o pedido`;
+}
+
 export function acceptCountdown(order: DeadlineOrder, now: number) {
   const d = deadlineOf(order);
   if (!d) return null;
@@ -201,6 +211,62 @@ export function deadlineWarningIds(orders: DeadlineOrder[], now: number) {
 
 export function autoAcceptedIds(orders: (ChannelOrder & { id: string; auto_accepted?: boolean })[]) {
   return orders.filter((o) => platformChannel(o) && o.auto_accepted === true).map((o) => o.id);
+}
+
+// ---- Cancellation requests (orders.cancel_request, see apply_platform_event in 024).
+type CancelOrder = ChannelOrder & {
+  cancel_request?: { kind?: string | null; reason?: string | null; platform_reason?: string | null } | null;
+};
+export type CancelRequestKind = "customer" | "merchant" | "merchant_refused";
+export function cancelRequestKind(order: CancelOrder): CancelRequestKind | null {
+  if (!platformChannel(order) || !order.cancel_request) return null;
+  const kind = order.cancel_request.kind;
+  if (kind === "merchant" || kind === "merchant_refused") return kind;
+  return kind ? null : "customer";
+}
+
+// Delivered by the platform's courier, but the platform never concluded it: a manual way out.
+export function canMarkDelivered(order: ChannelOrder & { external_logistics?: boolean | null; fulfillment: string; status: string }) {
+  return collectsOnPlatform(order) && (order.status === "pronto" || order.status === "saiu_para_entrega");
+}
+
+const OPEN_STATUSES = new Set<string>(OPEN);
+const BEFORE_KITCHEN = new Set(["aguardando_pagamento", "aguardando_aceite"]);
+
+type WatchedOrder = CancelOrder & { id: string; number: number | string; status: string; cancellation_reason?: string | null };
+export type PlatformWatch = Map<string, { status: string; cancelKind: CancelRequestKind | null }>;
+export type PlatformNotice = { id: string; text: string };
+
+/**
+ * Board alerts for what the platform decided on its own: an open order cancelled by the platform
+ * or the customer, and a restaurant cancellation the platform refused. `previous` is null on the
+ * first load (nothing alerts then); each change alerts once, as it is seen.
+ * A cancellation the restaurant itself asked for is not news when it lands.
+ */
+export function watchPlatformOrders(previous: PlatformWatch | null, orders: WatchedOrder[]) {
+  const next: PlatformWatch = new Map();
+  const notices: PlatformNotice[] = [];
+  for (const order of orders) {
+    const channel = platformChannel(order);
+    if (!channel) continue;
+    const cancelKind = cancelRequestKind(order);
+    next.set(order.id, { status: order.status, cancelKind });
+    const before = previous?.get(order.id);
+    if (!before) continue;
+    const name = channelNames[channel];
+    if (order.status === "cancelado" && OPEN_STATUSES.has(before.status) && before.cancelKind !== "merchant") {
+      const reason = order.cancellation_reason?.trim().replace(/[.!]+$/, "") || "sem motivo informado";
+      const separate = BEFORE_KITCHEN.has(before.status) ? "" : " Separe o pedido se já estiver em preparo.";
+      notices.push({ id: `cancel:${order.id}`, text: `Pedido #${order.number} do ${name} cancelado: ${reason}.${separate}` });
+    } else if (cancelKind === "merchant_refused" && before.cancelKind !== "merchant_refused" && OPEN_STATUSES.has(order.status)) {
+      const why = order.cancel_request?.platform_reason?.trim();
+      notices.push({
+        id: `refused:${order.id}`,
+        text: `O ${name} recusou o cancelamento do pedido #${order.number}.${why ? ` ${why}` : ""}`,
+      });
+    }
+  }
+  return { next, notices };
 }
 
 // marketplace_status rows (workspace response).

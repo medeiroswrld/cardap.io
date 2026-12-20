@@ -17,7 +17,8 @@ type PlatformOrderRow = {
   status: string;
   channel: Channel;
   external_id: string;
-  cancel_request: { reason?: string | null } | null;
+  // kind absent: the customer asked; 'merchant': our request is pending; 'merchant_refused': the platform said no.
+  cancel_request: { reason?: string | null; kind?: string | null } | null;
 };
 const OPEN = ["aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"];
 
@@ -29,15 +30,22 @@ async function failure(error: unknown) {
   return Response.json({ ...(await response.json()), platformMessage }, { status: response.status, headers: noStore });
 }
 
-// Platform decisions (cancel accepted, customer request answered) applied by the server. Idempotent
-// and valid from any open state, so a later platform event for the same change is a no-op.
-async function applyPlatform(order: PlatformOrderRow, kind: "cancelled" | "cancel_request_closed", reason: string | null) {
+// Platform decisions (customer request answered, our cancel request taken) applied by the server,
+// with the staff member as actor for the audit trail. Idempotent and valid from any open state,
+// so a later platform event for the same change is a no-op.
+async function applyPlatform(
+  order: PlatformOrderRow,
+  kind: "cancelled" | "cancel_request_closed" | "merchant_cancel_requested",
+  reason: string | null,
+  actor: string,
+) {
   const { data, error } = await serviceClient().rpc("apply_platform_event", {
     p_channel: order.channel,
     p_external_id: order.external_id,
     p_kind: kind,
     p_reason: reason,
     p_payload: {},
+    p_actor: actor,
   });
   if (error) throw error;
   return data;
@@ -87,25 +95,27 @@ async function handlePOST(request: Request, { params }: Context) {
   try {
     checkOrigin(request);
     const { id, orderId } = await ids(params);
-    const { supabase } = await requireMember(id);
+    const { supabase, user } = await requireMember(id);
     const body = action.parse(await request.json());
     const order = await platformOrder(supabase, id, orderId);
 
     if (body.action === "cancel") {
-      if (!OPEN.includes(order.status)) throw new Error("STALE_ORDER");
-      // The platform decides first; only a cancellation it accepted is applied here (members
-      // cannot cancel platform orders through advance_order).
+      if (!OPEN.includes(order.status) || order.cancel_request?.kind === "merchant") throw new Error("STALE_ORDER");
+      // The platform decides first (members cannot cancel platform orders through advance_order).
+      // A 2xx only means the platform took the request: the order stays open as "Cancelamento
+      // solicitado" until the platform's cancelled event (or its refusal) arrives.
       await getAdapter(order.channel).requestCancel(order.external_id, body.code, body.reason);
-      return Response.json(await applyPlatform(order, "cancelled", body.reason), { headers: noStore });
+      return Response.json(await applyPlatform(order, "merchant_cancel_requested", body.reason, user.id), { headers: noStore });
     }
 
     if (body.action === "answer_cancel") {
-      if (!OPEN.includes(order.status) || !order.cancel_request) throw new Error("STALE_ORDER");
+      // Only a customer's request is answered here (ours carry a kind).
+      if (!OPEN.includes(order.status) || !order.cancel_request || order.cancel_request.kind) throw new Error("STALE_ORDER");
       await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept);
       // The platform confirmed the answer: reflect it now instead of waiting for its event.
       const data = body.accept
-        ? await applyPlatform(order, "cancelled", order.cancel_request.reason || "Cancelamento pedido pelo cliente")
-        : await applyPlatform(order, "cancel_request_closed", null);
+        ? await applyPlatform(order, "cancelled", order.cancel_request.reason || "Cancelamento pedido pelo cliente", user.id)
+        : await applyPlatform(order, "cancel_request_closed", null, user.id);
       return Response.json(data, { headers: noStore });
     }
 

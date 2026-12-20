@@ -337,6 +337,11 @@ test("every exported API method uses the wrapper with an allowlisted static rout
         "Export must be wrapped: " + file,
       );
       for (const decl of statement.declarationList.declarations) {
+        // Route segment config allowed unwrapped: maxDuration as a plain number literal only.
+        if (decl.name.getText(tree) === "maxDuration") {
+          assert.ok(decl.initializer && ts.isNumericLiteral(decl.initializer), "maxDuration must be a number: " + file);
+          continue;
+        }
         const call = decl.initializer;
         assert.ok(
           ts.isCallExpression(call) &&

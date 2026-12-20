@@ -185,7 +185,7 @@ test("ifood: token is cached across calls and refreshed after expires_in - 60s",
   assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 2);
 });
 
-for (const name of ["own", "ifood-logistics", "takeout", "scheduled", "cash", "odd"]) {
+for (const name of ["own", "ifood-logistics", "takeout", "scheduled", "cash", "odd", "weighed"]) {
   test(`ifood: fetchOrder maps order-${name} to its normalized order`, async () => {
     const raw = json(`${FX}order-${name}.raw.json`);
     assert.ok(raw._derived);
@@ -205,13 +205,23 @@ test("ifood: odd fixture matches the fixed normalized fixture (raw ignored)", ()
   assert.ok(fixed.items.length === 3);
 });
 
-test("ifood: invalid quantity throws MARKETPLACE_REJECTED, missing logistics flag is false, change only for cash", async () => {
+test("ifood: odd quantities are kept (rounded up, original noted), missing logistics flag is false, change only for cash", async () => {
   const base = strip(json(FX + "order-own.raw.json"));
-  for (const q of [0, 1.5, -2, "2", null]) {
-    const bad = { ...base, items: [{ ...base.items[0], quantity: q }] };
-    const { adapter } = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, bad) });
-    const e = await codeOf(adapter.fetchOrder("o-own-1"));
-    assert.equal(e?.code, "MARKETPLACE_REJECTED", String(q));
+  const item0 = { ...base.items[0], options: [], optionsPrice: 0, observations: "", unitPrice: 10 };
+  for (const [q, quantity, note, unitPriceCents] of [
+    [0, 1, "Qtd. original: 0,000", 1000],
+    [1.5, 2, "Qtd. original: 1,500", 750],
+    [0.35, 1, "Qtd. original: 0,350", 350],
+    [-2, 1, "Qtd. original: -2,000", 1000],
+    ["2", 2, null, 1000],
+    [null, 1, "Qtd. original: null", 1000],
+  ]) {
+    const odd = { ...base, items: [{ ...item0, quantity: q }] };
+    const { adapter } = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, odd) });
+    const [it] = (await adapter.fetchOrder("o-own-1")).items;
+    assert.equal(it.quantity, quantity, String(q));
+    assert.equal(it.unitPriceCents, unitPriceCents, String(q));
+    assert.equal(it.details, note ?? "", String(q));
   }
   const nologi = { ...base, delivery: { ...base.delivery, deliveredBy: undefined } };
   const f = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, nologi) });
@@ -344,6 +354,23 @@ test("ifood: unknown orderType maps to retirada and keeps originalType", async (
   assert.equal(o.externalLogistics, false);
 });
 
+test("ifood: zero or negative total becomes 1 cent with the platform value noted; only no id or no items are refused", async () => {
+  const base = strip(json(FX + "order-own.raw.json"));
+  for (const [amount, note] of [[0, "Total na plataforma: R$ 0,00"], [-1.5, "Total na plataforma: -R$ 1,50"]]) {
+    const { adapter } = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, { ...base, total: { ...base.total, orderAmount: amount } }) });
+    const o = await adapter.fetchOrder("o-own-1");
+    assert.equal(o.totalCents, 1);
+    assert.ok(o.items[0].details.startsWith(note), o.items[0].details);
+  }
+  const ok = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, base) });
+  const normal = await ok.adapter.fetchOrder("o-own-1");
+  assert.ok(!normal.items[0].details.includes("Total na plataforma"));
+  const noItems = makeFake({ "GET /order/v1.0/orders/o-own-1": res(200, { ...base, items: [] }) });
+  const e = await codeOf(noItems.adapter.fetchOrder("o-own-1"));
+  assert.equal(e?.code, "MARKETPLACE_REJECTED");
+  assert.equal(e.platformMessage, "Order without items");
+});
+
 test("ifood: empty or invalid order body is a clear MARKETPLACE_REJECTED", async () => {
   for (const body of [undefined, [], { foo: 1 }]) {
     const { adapter } = makeFake({ "GET /order/v1.0/orders/x": res(200, body) });
@@ -468,15 +495,33 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
     },
     async pendingEvents(channel, storeIds, since) {
       return [...events.values()]
-        .filter((r) => r.channel === channel && !r.processed && storeIds.includes(r.event.storeId) && r.receivedAt >= since)
+        .filter((r) => r.channel === channel && !r.processed && (storeIds.includes(r.event.storeId) || !r.event.storeId) && r.receivedAt >= since)
         .map((r) => r.event);
     },
-    async createPlatformOrder(channel, store, order) {
-      if (!links.some((l) => l.channel === channel && l.storeId === store)) throw sqlError("STORE_NOT_LINKED");
+    async pendingPlaced(before, since, limit) {
+      return [...events.values()]
+        .filter((r) => r.event.kind === "placed" && !r.processed && r.receivedAt >= since && r.receivedAt <= before)
+        .slice(0, limit)
+        .map((r) => ({ channel: r.channel, event: r.event }));
+    },
+    staleCancels: [],
+    async resolveStaleCancels(restaurantId) {
+      this.staleCancels.push(restaurantId);
+      return 0;
+    },
+    async createPlatformOrder(channel, storeIn, order) {
+      // Like SQL: the event's store, else the order's own.
+      const store = storeIn || order.storeId;
+      const link = links.find((l) => l.channel === channel && l.storeId === store);
+      if (!link) throw sqlError("STORE_NOT_LINKED");
       const key = `${channel}:${order.externalId}`;
       if (orders.has(key)) return { id: orders.get(key).id, created: false };
       const id = "o" + ++n;
-      orders.set(key, { id, status: "aguardando_aceite", createdAt: order.createdAt, syncError: null, channel, externalId: order.externalId });
+      orders.set(key, { id, status: "aguardando_aceite", createdAt: order.createdAt, syncError: null, channel, externalId: order.externalId, restaurantId: link.restaurantId });
+      if (this.autoAcceptOnCreate) {
+        orders.get(key).status = "recebido";
+        outbox.push({ id: "ob" + ++n, orderId: id, channel, action: "confirm", payload: {}, externalId: order.externalId, done: false, error: null, due: true });
+      }
       return { id, created: true };
     },
     async applyPlatformEvent(channel, externalId, kind) {
@@ -493,9 +538,10 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
       }
       return { applied: false };
     },
-    async dueAutoAccept() {
+    async dueAutoAccept(limit, restaurantId) {
       return [...orders.values()]
         .filter((o) => o.status === "aguardando_aceite" && now() - new Date(o.createdAt) >= 6 * 60_000)
+        .filter((o) => !restaurantId || o.restaurantId === restaurantId)
         .map((o) => o.id);
     },
     async autoAccept(id) {
@@ -506,8 +552,13 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
       outbox.push({ id: "ob" + ++n, orderId: o.id, channel: o.channel, action: "confirm", payload: {}, externalId: o.externalId, done: false, error: null, due: true });
       return true;
     },
-    async claimOutbox(limit) {
-      const due = outbox.filter((r) => !r.done && r.due).slice(0, limit);
+    async claimOutbox(limit, orderId, restaurantId) {
+      const restaurantOf = (r) => [...orders.values()].find((o) => o.id === r.orderId)?.restaurantId;
+      const due = outbox
+        .filter((r) => !r.done && r.due)
+        .filter((r) => !orderId || r.orderId === orderId)
+        .filter((r) => !restaurantId || restaurantOf(r) === restaurantId)
+        .slice(0, limit);
       for (const r of due) r.due = false; // backoff: claimed rows wait for the next try
       return due.map(({ id, channel, action, payload, externalId }) => ({ id, channel, action, payload, externalId }));
     },
@@ -924,7 +975,8 @@ test("process: drainOutbox can be limited to one order", async () => {
   }
   const adapter = fakeAdapter();
   assert.deepEqual(await proc.drainOutbox({ db, adapterFor: () => adapter }, 20, "oA"), { sent: 1, failed: 0 });
-  assert.deepEqual(seen, ["oA"]);
+  // After a clean round the claim runs again (an action waiting behind the sent one); always for oA.
+  assert.deepEqual([...new Set(seen)], ["oA"]);
   assert.deepEqual(adapter.calls.send.map((s) => s.externalId), ["A"]);
 });
 
@@ -1239,6 +1291,291 @@ test("025 cron migration reads the secret from the vault and has no literal toke
   assert.match(code, /cron\.unschedule/);
   assert.match(code, /'\* \* \* \* \*'/);
   assert.match(code, /https:\/\/fomeplay\.com\.br\/api\/cron\/marketplaces-reconcile/);
+  // Longer than the route's 45 s budget.
+  assert.match(code, /timeout_milliseconds\s*:=\s*55000/);
   const db = fs.readFileSync("scripts/lib/test-db.mjs", "utf8");
   assert.doesNotMatch(db, /025_marketplaces_cron/);
+});
+
+// ---- Final review fixes ----
+const unavailable = () => Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+
+test("process: placed reports the created order id and an unreachable platform", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const created = [];
+  let down = 0;
+  const deps = { db, adapter, onCreated: (id) => created.push(id), onUnavailable: () => down++ };
+  const [e] = await proc.storeWebhookEvents("ifood", [ev("c1", "placed", "A")], { db });
+  assert.equal(await proc.processEvent(e, deps), "created");
+  assert.deepEqual(created, [db.orders.get("ifood:A").id]);
+  assert.equal(await proc.processEvent(e, deps), "stale"); // second time: no new order, no callback
+  assert.equal(created.length, 1);
+  adapter.state.failFetch = true;
+  const [f] = await proc.storeWebhookEvents("ifood", [ev("c2", "placed", "B")], { db });
+  assert.equal(await proc.processEvent(f, deps), "pending");
+  assert.equal(down, 1);
+  adapter.state.failFetch = "rejected";
+  assert.equal(await proc.processEvent(f, deps), "ignored");
+  assert.equal(down, 1); // a refusal is not an outage
+});
+
+test("process: an event without a store id is retried by reconcile and lands via the order's store", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const noStore = { ...ev("ns1", "placed", "NS"), storeId: "" };
+  await proc.storeWebhookEvents("ifood", [noStore], { db });
+  await proc.reconcileRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(db.orders.get("ifood:NS")?.restaurantId, "r1");
+  assert.equal(db.events.get("ifood:ns1").processed, true);
+});
+
+test("process: reconcile makes no further platform call to a channel after its first UNAVAILABLE", async () => {
+  // Poll fails: stored placed events wait (no fetch), status events still apply, nothing is acked.
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  db.orders.set("ifood:K", { id: "oK", status: "recebido", channel: "ifood", externalId: "K", restaurantId: "r1" });
+  await proc.storeWebhookEvents("ifood", [ev("p1", "placed", "P1"), ev("k1", "cancelled", "K")], { db });
+  adapter.pollEvents = async () => {
+    throw unavailable();
+  };
+  const r = await proc.reconcileRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.deepEqual(adapter.calls.fetch, []);
+  assert.equal(db.orders.get("ifood:K").status, "cancelado");
+  assert.equal(db.events.get("ifood:p1").processed, false);
+  assert.equal(r.pending, 1);
+  // Fetch fails on the first placed event: the next ones are not fetched in this run.
+  const db2 = fakeDb();
+  const a2 = fakeAdapter({ poll: [ev("q1", "placed", "Q1"), ev("q2", "placed", "Q2"), ev("q3", "placed", "Q3")] });
+  a2.state.failFetch = true;
+  const r2 = await proc.reconcileRestaurant("r1", { db: db2, adapterFor: () => a2 });
+  assert.equal(a2.calls.fetch.length, 1);
+  assert.equal(r2.pending, 3);
+  assert.deepEqual(a2.calls.ack, []);
+});
+
+test("process: reconcile checks the deadline before each event", async () => {
+  let t = Date.parse("2026-12-18T12:00:00.000Z");
+  const db = fakeDb();
+  const adapter = fakeAdapter({ poll: [ev("d1", "placed", "D1"), ev("d2", "placed", "D2"), ev("d3", "placed", "D3")] });
+  const fetch = adapter.fetchOrder;
+  adapter.fetchOrder = async (id) => {
+    t += 10_000;
+    return fetch(id);
+  };
+  const r = await proc.reconcileRestaurant("r1", {
+    db,
+    adapterFor: () => adapter,
+    now: () => new Date(t),
+    deadline: new Date(t + 15_000),
+  });
+  assert.deepEqual(adapter.calls.fetch, ["D1", "D2"]); // started at 0 s and 10 s; 20 s is past 15 s
+  assert.equal(r.processed, 2);
+  assert.equal(r.pending, 1);
+  assert.equal(db.events.get("ifood:d3").processed, false);
+  assert.deepEqual(adapter.calls.ack.flat().sort(), ["d1", "d2"]);
+});
+
+test("process: reconcile resolves stale restaurant cancellations", async () => {
+  const db = fakeDb();
+  await proc.reconcileRestaurant("r1", { db, adapterFor: () => fakeAdapter() });
+  assert.deepEqual(db.staleCancels, ["r1"]);
+  // A failure there ends up on the link, never thrown.
+  const broken = fakeDb();
+  broken.resolveStaleCancels = async () => {
+    throw new Error("db down");
+  };
+  const r = await proc.reconcileRestaurant("r1", { db: broken, adapterFor: () => fakeAdapter() });
+  assert.equal(r.error, "db down");
+});
+
+test("process: reconcileAll retries young pending placed events every run, whatever the claim", async () => {
+  const db = fakeDb();
+  db.autoAcceptOnCreate = true;
+  const adapter = fakeAdapter();
+  await proc.storeWebhookEvents("ifood", [ev("y1", "placed", "Y1"), ev("y2", "placed", "Y2"), ev("y3", "placed", "Y3")], { db });
+  const ago = (ms) => new Date(Date.now() - ms);
+  db.events.get("ifood:y1").receivedAt = ago(25_000); // due
+  db.events.get("ifood:y2").receivedAt = ago(5_000); // the webhook may still be retrying
+  db.events.get("ifood:y3").receivedAt = ago(31 * 60_000); // left to the 5-minute reconcile
+  db.claims.add("r1"); // reconciled a minute ago: no claim this run
+  const out = await proc.reconcileAll({ db, adapterFor: () => adapter });
+  assert.deepEqual(adapter.calls.fetch, ["Y1"]);
+  assert.equal(db.orders.get("ifood:Y1").status, "recebido");
+  assert.deepEqual(out.outbox, { sent: 1, failed: 0 }); // its confirm goes out in the same run
+  assert.equal(out.reconciled, 0);
+  // An unreachable platform stops that channel's retries for the run.
+  const db2 = fakeDb();
+  const a2 = fakeAdapter();
+  a2.state.failFetch = true;
+  await proc.storeWebhookEvents("ifood", [ev("z1", "placed", "Z1"), ev("z2", "placed", "Z2")], { db: db2 });
+  for (const id of ["z1", "z2"]) db2.events.get("ifood:" + id).receivedAt = ago(60_000);
+  db2.claims.add("r1");
+  await proc.retryPendingPlaced({ db: db2, adapterFor: () => a2 });
+  assert.equal(a2.calls.fetch.length, 1);
+});
+
+test("process: syncRestaurant auto-accepts and drains only that restaurant, then reconciles it", async () => {
+  const links = [
+    { restaurantId: "r1", channel: "ifood", storeId: "m-1" },
+    { restaurantId: "r2", channel: "ifood", storeId: "m-2" },
+  ];
+  const db = fakeDb({ links });
+  const old = "2026-12-18T11:50:00.000Z";
+  db.orders.set("ifood:a", { id: "oa", status: "aguardando_aceite", createdAt: old, channel: "ifood", externalId: "a", restaurantId: "r1" });
+  db.orders.set("ifood:b", { id: "ob", status: "aguardando_aceite", createdAt: old, channel: "ifood", externalId: "b", restaurantId: "r2" });
+  const adapter = fakeAdapter();
+  await proc.syncRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(db.orders.get("ifood:a").status, "recebido");
+  assert.equal(db.orders.get("ifood:b").status, "aguardando_aceite");
+  assert.deepEqual(adapter.calls.send.map((s) => s.externalId), ["a"]);
+  assert.deepEqual(adapter.calls.poll, [["m-1"]]);
+  // A second board poll: nothing due, the reconcile claim is taken, no platform call.
+  await proc.syncRestaurant("r1", { db, adapterFor: () => adapter });
+  assert.equal(adapter.calls.send.length, 1);
+  assert.equal(adapter.calls.poll.length, 1);
+  // Never throws.
+  const broken = fakeDb();
+  broken.dueAutoAccept = async () => {
+    throw new Error("db down");
+  };
+  broken.claimOutbox = async () => {
+    throw new Error("db down");
+  };
+  await proc.syncRestaurant("r1", { db: broken, adapterFor: () => fakeAdapter() });
+});
+
+test("webhook: a placed event is fetched again after 2, 5 and 10 s, then its confirm is sent", async () => {
+  let t = Date.parse("2026-12-18T12:00:00.000Z");
+  const slept = [];
+  const { deps, db, adapter } = webhookDeps({
+    now: () => new Date(t),
+    sleep: async (ms) => {
+      slept.push(ms);
+      t += ms;
+    },
+  });
+  db.autoAcceptOnCreate = true;
+  let failures = 2;
+  const fetch = adapter.fetchOrder;
+  adapter.fetchOrder = async (id) => {
+    if (failures-- > 0) {
+      adapter.calls.fetch.push(id);
+      throw unavailable();
+    }
+    return fetch(id);
+  };
+  const body = JSON.stringify([{ id: "r1", kind: "placed", orderId: "R" }]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  await r.after();
+  assert.deepEqual(slept, [2000, 5000]);
+  assert.deepEqual(adapter.calls.fetch, ["R", "R", "R"]);
+  assert.equal(db.orders.get("ifood:R").status, "recebido");
+  assert.deepEqual(adapter.calls.send, [{ action: "confirm", externalId: "R", payload: {} }]);
+  assert.equal(db.outbox[0].done, true);
+});
+
+test("webhook: fetch retries stop inside the 20 s budget and leave the event pending", async () => {
+  let t = Date.parse("2026-12-18T12:00:00.000Z");
+  const slept = [];
+  const { deps, db, adapter } = webhookDeps({
+    now: () => new Date(t),
+    sleep: async (ms) => {
+      slept.push(ms);
+      t += ms;
+    },
+  });
+  adapter.state.failFetch = true;
+  const fetch = adapter.fetchOrder;
+  adapter.fetchOrder = async (id) => {
+    t += 3_000; // each attempt takes 3 s
+    return fetch(id);
+  };
+  const body = JSON.stringify([{ id: "s1", kind: "placed", orderId: "S" }]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  await r.after();
+  // 0-3 s, wait 2 -> 5-8 s, wait 5 -> 13-16 s; 16 + 10 is past 20: no third retry.
+  assert.deepEqual(slept, [2000, 5000]);
+  assert.equal(adapter.calls.fetch.length, 3);
+  assert.equal(db.events.get("ifood:s1").processed, false);
+  // No order, nothing to send.
+  assert.deepEqual(adapter.calls.send, []);
+});
+
+test("webhook: status events are never retried; a created order without queued calls sends nothing", async () => {
+  const slept = [];
+  const { deps, adapter } = webhookDeps({ sleep: async (ms) => slept.push(ms) });
+  const body = JSON.stringify([{ id: "n1", kind: "cancelled", orderId: "nope" }, { id: "n2", kind: "placed", orderId: "N" }]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  await r.after();
+  assert.deepEqual(slept, []);
+  assert.deepEqual(adapter.calls.send, []);
+});
+
+test("purgeEventsBestEffort never fails the courier purge", async () => {
+  const seen = [];
+  assert.equal(await http.purgeEventsBestEffort(async () => ({ data: 4, error: null }), (e) => seen.push(e)), 4);
+  assert.equal(await http.purgeEventsBestEffort(async () => ({ data: null, error: { code: "PGRST202" } }), (e) => seen.push(e)), 0);
+  assert.equal(await http.purgeEventsBestEffort(async () => { throw new Error("network"); }, (e) => seen.push(e)), 0);
+  assert.equal(seen.length, 2);
+  const route = fs.readFileSync("src/app/api/cron/purge-courier-locations/route.ts", "utf8");
+  assert.match(route, /purgeEventsBestEffort\(/);
+  assert.doesNotMatch(route, /if \(events\.error\) throw/);
+});
+
+test("webhook and cron routes export maxDuration 60", () => {
+  for (const file of ["src/app/api/marketplaces/[channel]/webhook/route.ts", "src/app/api/cron/marketplaces-reconcile/route.ts"]) {
+    assert.match(fs.readFileSync(file, "utf8"), /^export const maxDuration = 60;$/m, file);
+  }
+});
+
+const W = (over) => ({ id: "w", number: 12, channel: "ifood", status: "recebido", cancel_request: null, cancellation_reason: null, ...over });
+
+test("board: platform cancellations alert once, with the separate hint past acceptance", () => {
+  const first = board.watchPlatformOrders(null, [W({ status: "em_preparo" }), W({ id: "own", channel: "propria", status: "recebido" })]);
+  assert.deepEqual(first.notices, []); // first load is never news
+  const waiting = board.watchPlatformOrders(first.next, [W({ status: "em_preparo" }), W({ id: "v", number: 13, status: "aguardando_aceite" })]);
+  assert.deepEqual(waiting.notices, []);
+  const cancelled = board.watchPlatformOrders(waiting.next, [
+    W({ status: "cancelado", cancellation_reason: "Cliente desistiu." }),
+    W({ id: "v", number: 13, status: "cancelado", cancellation_reason: "" }),
+  ]);
+  assert.deepEqual(cancelled.notices, [
+    { id: "cancel:w", text: "Pedido #12 do iFood cancelado: Cliente desistiu. Separe o pedido se já estiver em preparo." },
+    { id: "cancel:v", text: "Pedido #13 do iFood cancelado: sem motivo informado." },
+  ]);
+  // Seen once: the next refresh is quiet.
+  assert.deepEqual(board.watchPlatformOrders(cancelled.next, [W({ status: "cancelado" })]).notices, []);
+  // Own orders never alert.
+  const own = board.watchPlatformOrders(first.next, [W({ id: "own", channel: "propria", status: "cancelado" })]);
+  assert.deepEqual(own.notices, []);
+});
+
+test("board: our own cancellation is quiet when it lands; a refusal alerts once", () => {
+  const pending = board.watchPlatformOrders(null, [W({ cancel_request: { kind: "merchant", reason: "Falta" } })]);
+  assert.deepEqual(board.watchPlatformOrders(pending.next, [W({ status: "cancelado", cancellation_reason: "Falta" })]).notices, []);
+  const refused = board.watchPlatformOrders(pending.next, [W({ cancel_request: { kind: "merchant_refused", reason: "Falta", platform_reason: "Pedido já saiu." } })]);
+  assert.deepEqual(refused.notices, [{ id: "refused:w", text: "O iFood recusou o cancelamento do pedido #12. Pedido já saiu." }]);
+  assert.deepEqual(board.watchPlatformOrders(refused.next, [W({ cancel_request: { kind: "merchant_refused" } })]).notices, []);
+});
+
+test("board: cancel request kinds, manual delivery and countdown announcements", () => {
+  assert.equal(board.cancelRequestKind(W({ cancel_request: { reason: "x" } })), "customer");
+  assert.equal(board.cancelRequestKind(W({ cancel_request: { kind: "merchant" } })), "merchant");
+  assert.equal(board.cancelRequestKind(W({ cancel_request: { kind: "merchant_refused" } })), "merchant_refused");
+  assert.equal(board.cancelRequestKind(W({})), null);
+  assert.equal(board.cancelRequestKind(W({ channel: "propria", cancel_request: { reason: "x" } })), null);
+  const collected = { channel: "ifood", external_logistics: true, fulfillment: "entrega" };
+  assert.equal(board.canMarkDelivered({ ...collected, status: "pronto" }), true);
+  assert.equal(board.canMarkDelivered({ ...collected, status: "saiu_para_entrega" }), true);
+  assert.equal(board.canMarkDelivered({ ...collected, status: "em_preparo" }), false);
+  assert.equal(board.canMarkDelivered({ ...collected, external_logistics: false, status: "pronto" }), false);
+  assert.equal(board.canMarkDelivered({ ...collected, channel: "propria", status: "pronto" }), false);
+  const placed = Date.parse("2026-12-18T12:00:00.000Z");
+  const o = { id: "c", channel: "ifood", status: "aguardando_aceite", created_at: new Date(placed).toISOString() };
+  assert.equal(board.countdownAnnouncement(o, placed + 60_000), "");
+  const warn = board.countdownAnnouncement(o, placed + 5.5 * 60_000);
+  assert.equal(warn, board.countdownAnnouncement(o, placed + 6 * 60_000)); // same text every second
+  assert.match(warn, /acabando/);
+  assert.match(board.countdownAnnouncement(o, placed + 9 * 60_000), /esgotado/);
 });

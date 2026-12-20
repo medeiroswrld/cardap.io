@@ -8,9 +8,9 @@ import { apiError, noStore } from "@/lib/server-security";
 import { withCourierRun } from "@/lib/embed";
 import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
-import { reconcileRestaurant } from "@/lib/marketplaces/process";
+import { syncRestaurant } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
-// The raw platform order stays on the server; the board only needs its order type.
+// external_payload holds only { orderType } (024); kept narrow here too, for rows stored before that.
 function withPlatformType<T extends object>(order: T): T {
   const raw = (order as { external_payload?: unknown }).external_payload as { orderType?: unknown } | null | undefined;
   if (!raw) return order;
@@ -228,9 +228,14 @@ async function handleGET(
     // The link status is optional here: a failed read must not break the board.
     if (marketplaceStatus.error)
       logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
-    // An open board doubles as the reconcile trigger for its own restaurant, after the response.
-    // The claim in SQL makes it a no-op without an active link or within 5 minutes of the last run.
-    afterResponse(() => reconcileRestaurant(id, marketplaceDeps()));
+    // An open board doubles as the sync trigger for its own restaurant, after the response, so
+    // confirming platform orders never depends on the Supabase cron alone: due auto-accepts, due
+    // outbound actions, then the reconcile. SQL claims keep it cheap and idempotent across boards
+    // (due rows are claimed once, with backoff; the reconcile runs at most every 5 minutes).
+    // Skipped without an active link (a failed status read still tries: the claims decide).
+    const links = (marketplaceStatus.data ?? []) as { status?: string }[];
+    if (marketplaceStatus.error || links.some((l) => l.status !== "desvinculado"))
+      afterResponse(() => syncRestaurant(id, marketplaceDeps()));
     return Response.json(
       {
         restaurant: restaurant.data,

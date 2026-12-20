@@ -162,16 +162,6 @@ async function handlePATCH(request: Request, { params }: Context) {
         estimate: z.number().int().min(1).max(180).optional(),
       })
       .parse(await request.json());
-    const channelOf = async () => {
-      const { data: row, error: rowError } = await supabase
-        .from("orders")
-        .select("channel")
-        .eq("restaurant_id", id)
-        .eq("id", orderId)
-        .maybeSingle();
-      if (rowError) throw rowError;
-      return row?.channel as string | undefined;
-    };
     const { data, error } = await supabase.rpc("advance_order", {
       p_restaurant: id,
       p_order: orderId,
@@ -196,11 +186,9 @@ async function handlePATCH(request: Request, { params }: Context) {
       );
     }
     // The transition queued the platform call (platform orders only) in its transaction: send it
-    // after the response; failures stay queued and show on the card as sync_error.
-    afterResponse(async () => {
-      const channel = await channelOf();
-      if (channel && channel !== "propria") await drainOutbox(marketplaceDeps(), 20, orderId);
-    });
+    // after the response; failures stay queued and show on the card as sync_error. For an own
+    // order the claim simply returns nothing.
+    afterResponse(() => drainOutbox(marketplaceDeps(), 20, orderId));
     return Response.json(data, { headers: noStore });
   } catch (error) {
     return apiError(error);
