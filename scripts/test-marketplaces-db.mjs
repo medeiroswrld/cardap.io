@@ -190,7 +190,8 @@ await ok("duplicate create returns the same order", async () => {
   assert.equal(o.external_logistics, false);
   assert.equal(o.payment_method, "online");
   assert.equal(o.guest_session_id, null);
-  assert.deepEqual(o.external_payload, order.raw);
+  // Privacy: only the platform order type is kept from the raw payload.
+  assert.deepEqual(o.external_payload, { orderType: "DELIVERY" });
   const events = (await db.query("select status,actor_kind,actor_id from order_status_events where order_id=$1", [first.id])).rows;
   assert.deepEqual(events, [{ status: "recebido", actor_kind: "plataforma", actor_id: null }]);
   assert.deepEqual(await outbox(first.id), ["confirm"]);
@@ -930,6 +931,203 @@ await ok("claim_reconcile returns false without locking when nothing is due", as
   assert.equal(await claim(), false);
   const src = (await db.query("select prosrc from pg_proc where proname='marketplace_claim_reconcile'")).rows[0].prosrc;
   assert.ok(src.indexOf("not exists") >= 0 && src.indexOf("not exists") < src.indexOf("for update"), "pre-check before any lock");
+});
+
+// --- Final review fixes ---
+await ok("only the order type is kept from the platform payload", async () => {
+  const withRaw = await createPlatform(
+    platformOrder({ originalType: "INDOOR", raw: { id: "x", customer: { name: "Maria", documentNumber: "123" }, delivery: { deliveryAddress: { streetName: "Rua" } } } }),
+  );
+  assert.deepEqual((await orderRow(withRaw.id)).external_payload, { orderType: "INDOOR" });
+  const noType = await createPlatform(platformOrder({ originalType: "" }));
+  assert.equal((await orderRow(noType.id)).external_payload, null);
+  const src = (await db.query("select prosrc from pg_proc where proname='create_platform_order'")).rows[0].prosrc;
+  assert.ok(!src.includes("'raw'"), "the raw payload is never stored");
+});
+
+await ok("store comes from the event or, without one, from the order; a mismatch is refused", async () => {
+  const fromOrder = await createPlatform(platformOrder(), "ifood", "");
+  assert.equal(fromOrder.created, true);
+  assert.equal((await orderRow(fromOrder.id)).external_store_id, "st-1");
+  const nullStore = await createPlatform(platformOrder(), "ifood", null);
+  assert.equal(nullStore.created, true);
+  await rejects(() => createPlatform(platformOrder({ storeId: "st-1" }), "ifood", oddFixture.storeId), "INVALID_INPUT");
+  // Event store only (order without storeId) still works.
+  const eventOnly = await createPlatform(platformOrder({ storeId: "" }), "ifood", "st-1");
+  assert.equal(eventOnly.created, true);
+  await rejects(() => createPlatform(platformOrder({ storeId: "" }), "ifood", ""), "STORE_NOT_LINKED");
+});
+
+// The cancelled event of an order (events of one test often share created_at).
+const cancelEvent = async (id) =>
+  (await db.query("select status,actor_kind,actor_id,reason from order_status_events where order_id=$1 and status='cancelado'", [id])).rows;
+
+await ok("a restaurant cancel waits for the platform, keeps the staff actor and reason", async () => {
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  const pending = await platformEvent(order.externalId, "merchant_cancel_requested", "Falta de item");
+  assert.deepEqual(pending, { id: r.id, applied: true, status: "recebido" });
+  // p_actor goes through the 6-argument form.
+  await root();
+  await db.query("select apply_platform_event('ifood',$1,'merchant_cancel_requested','Falta de item','{}',$2)", [order.externalId, ownerA]);
+  let o = await orderRow(r.id);
+  assert.equal(o.status, "recebido");
+  assert.equal(o.cancel_request.kind, "merchant");
+  assert.equal(o.cancel_request.reason, "Falta de item");
+  assert.equal(o.cancel_request.actor_id, ownerA);
+  assert.ok(o.cancel_request.requested_at);
+  // CAR echoing our own request does not turn it into a customer request.
+  assert.equal((await platformEvent(order.externalId, "cancel_requested", "eco")).applied, false);
+  assert.equal((await orderRow(r.id)).cancel_request.kind, "merchant");
+  // The platform's CAN applies it with the staff reason and actor.
+  const done = await platformEvent(order.externalId, "cancelled");
+  assert.deepEqual(done, { id: r.id, applied: true, status: "cancelado" });
+  o = await orderRow(r.id);
+  assert.equal(o.cancellation_reason, "Falta de item");
+  assert.equal(o.cancel_request, null);
+  assert.deepEqual(await cancelEvent(r.id), [{ status: "cancelado", actor_kind: "equipe", actor_id: ownerA, reason: "Falta de item" }]);
+  // A platform-initiated cancel has no actor.
+  const other = platformOrder();
+  const r2 = await createPlatform(other);
+  await platformEvent(other.externalId, "cancelled", "Cliente desistiu");
+  assert.deepEqual(await cancelEvent(r2.id), [{ status: "cancelado", actor_kind: "plataforma", actor_id: null, reason: "Cliente desistiu" }]);
+  // Answering a customer request (staff accept) records the actor through p_actor.
+  const third = platformOrder();
+  const r3 = await createPlatform(third);
+  await root();
+  await db.query("select apply_platform_event('ifood',$1,'cancelled','Pedido do cliente','{}',$2)", [third.externalId, ownerA]);
+  assert.deepEqual(await cancelEvent(r3.id), [{ status: "cancelado", actor_kind: "equipe", actor_id: ownerA, reason: "Pedido do cliente" }]);
+});
+
+await ok("a refused restaurant cancel clears the pending marker and flags the refusal", async () => {
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  await platformEvent(order.externalId, "merchant_cancel_requested", "Sem entregador");
+  const refused = await platformEvent(order.externalId, "cancel_request_closed", "Pedido já saiu");
+  assert.deepEqual(refused, { id: r.id, applied: true, status: "recebido" });
+  const o = await orderRow(r.id);
+  assert.equal(o.status, "recebido");
+  assert.equal(o.cancel_request.kind, "merchant_refused");
+  assert.equal(o.cancel_request.reason, "Sem entregador");
+  assert.equal(o.cancel_request.platform_reason, "Pedido já saiu");
+  // A second CARF is a no-op; a later customer request replaces the notice.
+  assert.equal((await platformEvent(order.externalId, "cancel_request_closed")).applied, false);
+  assert.equal((await platformEvent(order.externalId, "cancel_requested", "Cliente desistiu")).applied, true);
+  assert.deepEqual((await orderRow(r.id)).cancel_request, { reason: "Cliente desistiu", expires_at: null });
+  // Customer request flow unchanged: CARF closes it.
+  assert.equal((await platformEvent(order.externalId, "cancel_request_closed")).applied, true);
+  assert.equal((await orderRow(r.id)).cancel_request, null);
+});
+
+await ok("a pending refusal is never auto-accepted; stale pending cancels resolve on reconcile", async () => {
+  await db.query("update restaurants set auto_accept_orders=false where id=$1", [a]);
+  const waiting = platformOrder({ createdAt: minutesAgo(7) });
+  const w = await createPlatform(waiting);
+  await db.query("update restaurants set auto_accept_orders=true where id=$1", [a]);
+  await platformEvent(waiting.externalId, "merchant_cancel_requested", "Sem estoque");
+  const due = (await db.query("select * from marketplace_due_auto_accept(1000) id")).rows.map((x) => x.id);
+  assert.ok(!due.includes(w.id));
+  assert.equal((await db.query("select platform_auto_accept($1) r", [w.id])).rows[0].r, false);
+  assert.equal((await orderRow(w.id)).status, "aguardando_aceite");
+  // Restaurant-scoped due list.
+  await db.query("update orders set cancel_request=null where id=$1", [w.id]);
+  assert.ok((await db.query("select * from marketplace_due_auto_accept(1000,$1) id", [a])).rows.some((x) => x.id === w.id));
+  assert.ok(!(await db.query("select * from marketplace_due_auto_accept(1000,$1) id", [b])).rows.some((x) => x.id === w.id));
+  await platformEvent(waiting.externalId, "merchant_cancel_requested", "Sem estoque");
+
+  const fresh = platformOrder();
+  const f = await createPlatform(fresh);
+  await platformEvent(fresh.externalId, "merchant_cancel_requested", "Loja fechando");
+  const resolve = async (rest) => (await db.query("select marketplace_resolve_stale_cancels($1) n", [rest])).rows[0].n;
+  assert.equal(await resolve(a), 0); // too recent
+  await db.query(
+    "update orders set cancel_request=jsonb_set(cancel_request,'{requested_at}',to_jsonb(now()-interval '16 minutes')) where id = any($1)",
+    [[w.id, f.id]],
+  );
+  assert.equal(await resolve(b), 0); // other restaurant
+  assert.equal(await resolve(a), 2);
+  for (const [id, reason] of [[w.id, "Sem estoque"], [f.id, "Loja fechando"]]) {
+    const o = await orderRow(id);
+    assert.equal(o.status, "cancelado");
+    assert.equal(o.cancellation_reason, reason);
+  }
+  assert.equal(await resolve(a), 0);
+  await login(ownerA);
+  await rejects(() => db.query("select marketplace_resolve_stale_cancels($1)", [a]), "permission denied");
+  await root();
+});
+
+await ok("outbox rows of one order go out in order; given-up rows do not hold them back", async () => {
+  await root();
+  const r = await createPlatform(platformOrder()); // confirm queued
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, r.id]);
+  await root();
+  await db.query("update marketplace_outbox set created_at=now()-interval '1 minute' where order_id=$1 and action='confirm'", [r.id]);
+  const claim = async (...args) => (await db.query(`select * from marketplace_claim_outbox(${args.map((_, i) => "$" + (i + 1)).join(",")})`, args)).rows;
+  let got = await claim(1000, r.id);
+  assert.deepEqual(got.map((x) => x.action), ["confirm"]);
+  // confirm failed and is waiting to retry: start_preparation still waits.
+  await db.query("select marketplace_outbox_done($1,'HTTP 503')", [got[0].id]);
+  await db.query("update marketplace_outbox set next_attempt_at=now() where order_id=$1 and action='start_preparation'", [r.id]);
+  assert.deepEqual(await claim(1000, r.id), []);
+  // confirm sent: start_preparation goes.
+  await db.query("update marketplace_outbox set next_attempt_at=now() where order_id=$1 and action='confirm'", [r.id]);
+  got = await claim(1000, r.id);
+  assert.deepEqual(got.map((x) => x.action), ["confirm"]);
+  await db.query("select marketplace_outbox_done($1,null)", [got[0].id]);
+  got = await claim(1000, r.id);
+  assert.deepEqual(got.map((x) => x.action), ["start_preparation"]);
+  await db.query("select marketplace_outbox_done($1,null)", [got[0].id]);
+  // A given-up row does not freeze later actions.
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'em_preparo','pronto')", [a, r.id]);
+  await root();
+  const r2 = await createPlatform(platformOrder());
+  await db.query("update marketplace_outbox set next_attempt_at='infinity',created_at=now()-interval '1 minute' where order_id=$1", [r2.id]);
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, r2.id]);
+  await root();
+  assert.deepEqual((await claim(1000, r2.id)).map((x) => x.action), ["start_preparation"]);
+  // Restaurant-scoped claim only returns that restaurant's rows.
+  const rb = await createPlatform({ ...oddFixture, externalId: "odd-claim" });
+  const mine = await claim(1000, null, b);
+  assert.ok(mine.length >= 1 && mine.every((x) => x.restaurant_id === b));
+  assert.ok(mine.some((x) => x.order_id === rb.id));
+  await db.query("update marketplace_outbox set done_at=now() where order_id = any($1)", [[r.id, r2.id, rb.id]]);
+});
+
+await ok("outbox_done locks the order before its outbox row", async () => {
+  const src = (await db.query("select prosrc from pg_proc where proname='marketplace_outbox_done'")).rows[0].prosrc;
+  const lock = src.indexOf("from orders where id=v_order");
+  assert.ok(lock > 0 && lock < src.indexOf("update marketplace_outbox"), "order lock first");
+  await db.query("select marketplace_outbox_done('00000000-0000-4000-8000-000000000000',null)"); // unknown id: no-op
+});
+
+await ok("erasing a customer clears their platform orders' payload and item details", async () => {
+  await root();
+  const phone = "11977776666";
+  const contact = (
+    await db.query("insert into contacts(restaurant_id,name,phone) values($1,'Rita',$2) returning id", [a, phone])
+  ).rows[0].id;
+  const p = await createPlatform(
+    platformOrder({ customer: { name: "Rita", phone }, items: [{ name: "Pizza", externalCode: null, quantity: 1, unitPriceCents: 4500, details: "Sem cebola; tocar campainha da Rita" }] }),
+  );
+  const other = await createPlatform(platformOrder({ customer: { name: "Outra", phone: "11911112222" } }));
+  await setStatus(p.id, "entregue");
+  await login(ownerA);
+  const res = (await db.query("select crm_erase_customer($1,$2) r", [a, contact])).rows[0].r;
+  await root();
+  assert.ok(res.orders_affected >= 1);
+  const o = await orderRow(p.id);
+  assert.equal(o.customer_name, "Cliente removido");
+  assert.equal(o.customer_phone, "");
+  assert.equal(o.external_payload, null);
+  assert.deepEqual((await db.query("select details from order_items where order_id=$1", [p.id])).rows, [{ details: "" }]);
+  assert.equal(Number((await db.query("select count(*) from order_addresses where order_id=$1", [p.id])).rows[0].count), 0);
+  // Another customer's platform order is untouched.
+  assert.deepEqual((await orderRow(other.id)).external_payload, { orderType: "DELIVERY" });
+  assert.deepEqual((await db.query("select details from order_items where order_id=$1", [other.id])).rows, [{ details: "Sem cebola" }]);
 });
 
 await root();

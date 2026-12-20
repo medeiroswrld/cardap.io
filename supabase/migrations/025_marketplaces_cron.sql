@@ -19,7 +19,8 @@ create extension if not exists pg_net;
 -- Re-runnable: drop any previous job with the same name.
 select cron.unschedule(jobid) from cron.job where jobname = 'marketplaces-reconcile';
 
--- Every minute. The Bearer token is read from the Vault at each run.
+-- Every minute. The Bearer token is read from the Vault at each run. The 55 s timeout is longer
+-- than the route's 45 s work budget (the route's maxDuration is 60 s), so a slow run is not cut off.
 select cron.schedule(
   'marketplaces-reconcile',
   '* * * * *',
@@ -31,7 +32,7 @@ select cron.schedule(
       'Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'cron_secret' limit 1)
     ),
     body := '{}'::jsonb,
-    timeout_milliseconds := 30000
+    timeout_milliseconds := 55000
   );
   $job$
 );

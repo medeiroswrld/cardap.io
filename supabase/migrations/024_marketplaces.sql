@@ -233,19 +233,27 @@ grant execute on function public.advance_order(uuid,uuid,text,text,text,integer)
 -- ---------------------------------------------------------------------------
 -- Platform orders (service_role only). p_order is the normalized PlatformOrder JSON
 -- (src/lib/marketplaces/types.ts); values are trusted to fit the column checks.
+-- The store comes from the event (p_store) or, when the event carried none, from the order
+-- itself (p_order.storeId); both present and different is refused.
+-- Privacy: only the platform order type is kept from the raw payload (external_payload =
+-- {"orderType": ...}); the customer's data lives in the order columns like any own order.
 -- ---------------------------------------------------------------------------
 create or replace function public.create_platform_order(p_channel text,p_store text,p_order jsonb) returns jsonb
 language plpgsql security definer set search_path=public as $$
 declare v_ext text:=p_order->>'externalId'; v_id uuid; v_rest restaurants; v_status text; v_fulfillment text; v_method text;
  v_addr jsonb:=p_order->'address'; item jsonb;
+ v_event_store text:=nullif(trim(coalesce(p_store,'')),''); v_order_store text:=nullif(trim(coalesce(p_order->>'storeId','')),'');
+ v_store text;
 begin
  if p_channel is null or p_channel not in ('ifood','99food') or length(trim(coalesce(v_ext,'')))=0
   or jsonb_typeof(p_order->'items')<>'array' or jsonb_array_length(p_order->'items')=0 then raise exception 'INVALID_INPUT'; end if;
+ if v_event_store is not null and v_order_store is not null and v_event_store<>v_order_store then raise exception 'INVALID_INPUT'; end if;
+ v_store:=coalesce(v_event_store,v_order_store);
  select id into v_id from orders where channel=p_channel and external_id=v_ext;
  if found then return jsonb_build_object('id',v_id,'created',false); end if;
 
  select r.* into v_rest from marketplace_links l join restaurants r on r.id=l.restaurant_id
-  where l.channel=p_channel and l.external_store_id=p_store and l.status<>'desvinculado';
+  where l.channel=p_channel and l.external_store_id=v_store and l.status<>'desvinculado';
  if not found then raise exception 'STORE_NOT_LINKED'; end if;
 
  v_status:=case when v_rest.auto_accept_orders then 'recebido' else 'aguardando_aceite' end;
@@ -259,7 +267,9 @@ begin
   v_fulfillment,case when v_fulfillment='entrega' then coalesce((p_order->>'deliveryFeeCents')::integer,0) else 0 end,
   v_method,case when v_method='dinheiro' then (p_order#>>'{payment,changeForCents}')::integer end,coalesce((p_order->>'discountCents')::integer,0),
   p_channel,v_ext,p_order->>'displayId',coalesce((p_order->>'externalLogistics')::boolean,false),
-  (p_order->>'scheduledFor')::timestamptz,p_order->'raw',p_store,
+  (p_order->>'scheduledFor')::timestamptz,
+  case when nullif(trim(coalesce(p_order->>'originalType','')),'') is not null
+   then jsonb_build_object('orderType',left(p_order->>'originalType',40)) end,v_store,
   least(coalesce((p_order->>'createdAt')::timestamptz,now()),now()))
  on conflict (channel,external_id) where external_id is not null do nothing
  returning id into v_id;
@@ -288,14 +298,30 @@ end $$;
 
 -- Status changes decided by the platform. Never enqueues outbox rows.
 -- Lock order: run, then the run's orders by id, then the order.
-create or replace function public.apply_platform_event(p_channel text,p_external_id text,p_kind text,p_reason text,p_payload jsonb) returns jsonb
+--
+-- Cancellation requests live in orders.cancel_request:
+--   {reason, expires_at}                                  the customer asked the platform to cancel
+--                                                         (the board answers with accept/deny);
+--   {kind:'merchant', reason, requested_at, actor_id}     the restaurant asked (kind
+--                                                         'merchant_cancel_requested', set by the board
+--                                                         route after the platform answered 2xx): the
+--                                                         order stays open, "Cancelamento solicitado";
+--   {kind:'merchant_refused', reason, platform_reason, at} the platform refused that request.
+-- The platform's 'cancelled' then applies cancelado (keeping the staff reason and actor of a
+-- merchant request); 'cancel_request_closed' (iFood CARF) while a merchant request is pending
+-- means the platform refused it.
+-- ASSUMPTION (confirm at iFood homologation, docs/piloto.md): CARF (CANCELLATION_REQUEST_FAILED)
+-- answers the restaurant's own requestCancellation, and CAR (CANCELLATION_REQUESTED) may be the
+-- echo of that same request, so CAR is ignored while a merchant request is pending.
+-- p_actor: the staff member behind a board action (audit trail); null for platform events.
+create or replace function public.apply_platform_event(p_channel text,p_external_id text,p_kind text,p_reason text,p_payload jsonb,p_actor uuid default null) returns jsonb
 language plpgsql security definer set search_path=public as $$
 declare existing orders; v_id uuid; pre_run uuid; v_run delivery_runs; v_target text; tries integer:=0;
  v_rank constant text[]:=array['aguardando_aceite','recebido','em_preparo','pronto','saiu_para_entrega','entregue'];
- v_open boolean; v_reason text;
+ v_open boolean; v_reason text; v_req_kind text; v_actor uuid;
 begin
  if p_channel is null or p_channel not in ('ifood','99food') or p_kind is null
-  or p_kind not in ('confirmed','preparing','ready','dispatched','concluded','cancelled','cancel_requested','cancel_request_closed') then
+  or p_kind not in ('confirmed','preparing','ready','dispatched','concluded','cancelled','cancel_requested','cancel_request_closed','merchant_cancel_requested') then
   raise exception 'INVALID_INPUT';
  end if;
  loop
@@ -316,13 +342,30 @@ begin
  if not v_open then
   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
  end if;
+ v_req_kind:=existing.cancel_request->>'kind';
 
- if p_kind='cancel_requested' then
+ if p_kind='merchant_cancel_requested' then
+  update orders set cancel_request=jsonb_build_object('kind','merchant',
+    'reason',coalesce(nullif(trim(coalesce(p_reason,'')),''),'Cancelado pela loja'),'requested_at',now(),'actor_id',p_actor)
+  where id=existing.id;
+  return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
+ elsif p_kind='cancel_requested' then
+  -- Our own pending request: CAR may be its echo (see the assumption above).
+  if v_req_kind='merchant' then
+   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
+  end if;
   update orders set cancel_request=jsonb_build_object('reason',p_reason,'expires_at',coalesce(p_payload->>'expires_at',p_payload->>'expiresAt'))
   where id=existing.id;
   return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
  elsif p_kind='cancel_request_closed' then
-  if existing.cancel_request is null then
+  if v_req_kind='merchant' then
+   -- The platform refused the restaurant's cancellation: the order goes on; the board alerts.
+   update orders set cancel_request=jsonb_build_object('kind','merchant_refused','reason',existing.cancel_request->>'reason',
+     'platform_reason',nullif(trim(coalesce(p_reason,'')),''),'at',now())
+   where id=existing.id;
+   return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
+  end if;
+  if existing.cancel_request is null or v_req_kind is not null then
    return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
   end if;
   update orders set cancel_request=null where id=existing.id;
@@ -338,7 +381,13 @@ begin
   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
  end if;
 
- v_reason:=case when v_target='cancelado' then coalesce(nullif(trim(coalesce(p_reason,'')),''),'Cancelado pela plataforma') end;
+ -- A cancellation the restaurant asked for keeps its reason and the staff member behind it.
+ v_actor:=p_actor;
+ if v_target='cancelado' and v_req_kind='merchant' then
+  v_actor:=coalesce(v_actor,(select u.id from auth.users u where u.id::text=existing.cancel_request->>'actor_id'));
+ end if;
+ v_reason:=case when v_target='cancelado' then coalesce(nullif(trim(coalesce(p_reason,'')),''),
+   case when v_req_kind='merchant' then nullif(trim(coalesce(existing.cancel_request->>'reason','')),'') end,'Cancelado pela plataforma') end;
  update orders set status=v_target,cancellation_reason=v_reason,
   cancel_request=case when v_target in ('cancelado','entregue') then null else cancel_request end,
   sync_error=case when v_target in ('cancelado','entregue') then null else sync_error end
@@ -347,8 +396,8 @@ begin
  if v_target in ('cancelado','entregue') then
   update marketplace_outbox set done_at=now() where order_id=existing.id and restaurant_id=existing.restaurant_id and done_at is null;
  end if;
- insert into order_status_events(restaurant_id,order_id,status,reason,actor_kind)
- values(existing.restaurant_id,existing.id,v_target,v_reason,'plataforma');
+ insert into order_status_events(restaurant_id,order_id,status,reason,actor_kind,actor_id)
+ values(existing.restaurant_id,existing.id,v_target,v_reason,case when v_actor is not null then 'equipe' else 'plataforma' end,v_actor);
 
  if v_target='entregue' then
   update orders set delivered_at=now() where id=existing.id;
@@ -373,8 +422,25 @@ begin
  return jsonb_build_object('id',existing.id,'applied',true,'status',v_target);
 end $$;
 
+-- Reconcile fallback for a lost platform answer: a restaurant cancellation the platform took
+-- (2xx) with neither its 'cancelled' nor its refusal seen after p_minutes is applied as cancelled,
+-- as it was before the request became pending. The polled events normally settle it far sooner.
+create or replace function public.marketplace_resolve_stale_cancels(p_restaurant uuid,p_minutes integer default 15) returns integer
+language plpgsql security definer set search_path=public as $$
+declare r record; n integer:=0;
+begin
+ for r in select channel,external_id from orders
+  where restaurant_id=p_restaurant and channel<>'propria' and cancel_request->>'kind'='merchant'
+   and status in ('aguardando_aceite','recebido','em_preparo','pronto','saiu_para_entrega')
+   and marketplace_ts(cancel_request->>'requested_at')<=now()-make_interval(mins=>greatest(coalesce(p_minutes,15),1))
+  order by id limit 50 loop
+  if (public.apply_platform_event(r.channel,r.external_id,'cancelled',null,'{}'::jsonb,null)->>'applied')::boolean then n:=n+1; end if;
+ end loop;
+ return n;
+end $$;
+
 do $$ declare f text; begin
- foreach f in array array['create_platform_order(text,text,jsonb)','apply_platform_event(text,text,text,text,jsonb)'] loop
+ foreach f in array array['create_platform_order(text,text,jsonb)','apply_platform_event(text,text,text,text,jsonb,uuid)'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);
  end loop;
@@ -467,11 +533,15 @@ revoke all on function public.marketplace_ts(text) from public, anon, authentica
 -- Operations helpers for the reconcile job (service_role only).
 -- ---------------------------------------------------------------------------
 
--- Platform orders nobody accepted or refused within 6 minutes of being placed on the platform.
-create or replace function public.marketplace_due_auto_accept(p_limit integer) returns setof uuid
+-- Platform orders nobody accepted or refused within 6 minutes of being placed on the platform
+-- (a refusal still waiting for the platform's answer is not accepted). p_restaurant limits the
+-- list to one restaurant (its open board triggers this too).
+create or replace function public.marketplace_due_auto_accept(p_limit integer,p_restaurant uuid default null) returns setof uuid
 language sql stable security definer set search_path=public as $$
  select id from orders
  where channel<>'propria' and status='aguardando_aceite' and coalesce(external_created_at,created_at)<=now()-interval '6 minutes'
+  and (p_restaurant is null or restaurant_id=p_restaurant)
+  and (cancel_request is null or cancel_request->>'kind' is distinct from 'merchant')
  order by coalesce(external_created_at,created_at),id
  limit greatest(coalesce(p_limit,20),0)
 $$;
@@ -485,7 +555,8 @@ declare existing orders;
 begin
  select * into existing from orders where id=p_order for update;
  if not found or existing.channel='propria' or existing.status<>'aguardando_aceite'
-  or coalesce(existing.external_created_at,existing.created_at)>now()-interval '6 minutes' then
+  or coalesce(existing.external_created_at,existing.created_at)>now()-interval '6 minutes'
+  or existing.cancel_request->>'kind' is not distinct from 'merchant' then
   return false;
  end if;
  update orders set status='recebido',auto_accepted=true where id=p_order;
@@ -525,14 +596,20 @@ end $$;
 
 -- Due outbound actions; each claim pushes the next attempt out (1, 2, 4 ... 60 minutes).
 -- The exponent is capped so a long-failing row never overflows power(). p_order limits the
--- claim to one order (the board sends right after its own transition or a retry).
-create or replace function public.marketplace_claim_outbox(p_limit integer,p_order uuid default null) returns setof public.marketplace_outbox
+-- claim to one order (the board sends right after its own transition or a retry), p_restaurant
+-- to one restaurant. Actions of one order go out in order: a row waits while an older row of
+-- the same order is still open and retrying (a given-up row no longer holds the later ones back,
+-- or one refused call would freeze the order's sync for good).
+create or replace function public.marketplace_claim_outbox(p_limit integer,p_order uuid default null,p_restaurant uuid default null) returns setof public.marketplace_outbox
 language sql security definer set search_path=public as $$
  update marketplace_outbox m set attempts=m.attempts+1,
   next_attempt_at=now()+least(power(2,least(m.attempts,6)),60)*interval '1 minute'
- where m.id in (select id from marketplace_outbox where done_at is null and next_attempt_at<=now()
-   and (p_order is null or order_id=p_order)
-   order by next_attempt_at,created_at limit greatest(coalesce(p_limit,20),0) for update skip locked)
+ where m.id in (select x.id from marketplace_outbox x where x.done_at is null and x.next_attempt_at<=now()
+   and (p_order is null or x.order_id=p_order)
+   and (p_restaurant is null or x.restaurant_id=p_restaurant)
+   and not exists(select 1 from marketplace_outbox o where o.order_id=x.order_id and o.restaurant_id=x.restaurant_id
+     and o.done_at is null and o.next_attempt_at<>'infinity'::timestamptz and o.created_at<x.created_at)
+   order by x.next_attempt_at,x.created_at limit greatest(coalesce(p_limit,20),0) for update skip locked)
  returning m.*
 $$;
 
@@ -553,8 +630,13 @@ end $$;
 -- retrying (next_attempt_at = infinity) but stays open, so the order keeps its sync_error for the board.
 create or replace function public.marketplace_outbox_done(p_id uuid,p_error text,p_rejected boolean default false) returns void
 language plpgsql security definer set search_path=public as $$
-declare v marketplace_outbox;
+declare v marketplace_outbox; v_order uuid; v_rest uuid;
 begin
+ -- The order first, then its outbox row: the same lock order as the cancel paths
+ -- (apply_order_transition / apply_platform_event lock the order, then close its rows).
+ select order_id,restaurant_id into v_order,v_rest from marketplace_outbox where id=p_id;
+ if not found then return; end if;
+ perform 1 from orders where id=v_order and restaurant_id=v_rest for update;
  update marketplace_outbox set done_at=case when p_error is null then now() end,last_error=left(p_error,500),
   next_attempt_at=case when p_error is not null and attempts>=case when p_rejected then 3 else 20 end
    then 'infinity'::timestamptz else next_attempt_at end
@@ -576,8 +658,9 @@ begin
 end $$;
 
 do $$ declare f text; begin
- foreach f in array array['marketplace_due_auto_accept(integer)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
-   'marketplace_claim_outbox(integer,uuid)','marketplace_retry_outbox(uuid,uuid)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()'] loop
+ foreach f in array array['marketplace_due_auto_accept(integer,uuid)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
+   'marketplace_claim_outbox(integer,uuid,uuid)','marketplace_retry_outbox(uuid,uuid)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()',
+   'marketplace_resolve_stale_cancels(uuid,integer)'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);
  end loop;
@@ -665,6 +748,46 @@ begin
 end $$;
 revoke all on function public.crm_customer(uuid,uuid) from public, anon;
 grant execute on function public.crm_customer(uuid,uuid) to authenticated;
+
+-- Erasure (body as in 014): the customer is identified by the contact's phone, as before. Their
+-- platform orders with that same phone also lose what the platform sent about them: the kept
+-- payload (order type only, see create_platform_order) and the item details (options and the
+-- customer's notes).
+create or replace function public.crm_erase_customer(p_restaurant uuid, p_contact uuid) returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare c contacts; affected integer;
+begin
+  if not is_member(p_restaurant, true) then raise exception 'FORBIDDEN'; end if;
+  select * into c from contacts where id = p_contact and restaurant_id = p_restaurant for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if exists(select 1 from orders where restaurant_id = p_restaurant and customer_phone = c.phone
+      and status in ('aguardando_pagamento','aguardando_aceite','recebido','em_preparo','pronto','saiu_para_entrega')) then
+    raise exception 'CUSTOMER_HAS_OPEN_ORDERS';
+  end if;
+  delete from order_addresses a using orders o
+    where a.order_id = o.id and a.restaurant_id = o.restaurant_id and o.restaurant_id = p_restaurant and o.customer_phone = c.phone;
+  -- Free text written by the customer or about the cancellation can hold personal data: clear it too.
+  update order_items i set note = '' from orders o
+    where i.order_id = o.id and i.restaurant_id = o.restaurant_id and o.restaurant_id = p_restaurant
+      and o.customer_phone = c.phone and i.note <> '';
+  update order_items i set details = '' from orders o
+    where i.order_id = o.id and i.restaurant_id = o.restaurant_id and o.restaurant_id = p_restaurant
+      and o.customer_phone = c.phone and o.channel <> 'propria' and coalesce(i.details, '') <> '';
+  update order_status_events e set reason = null from orders o
+    where e.order_id = o.id and e.restaurant_id = o.restaurant_id and o.restaurant_id = p_restaurant
+      and o.customer_phone = c.phone and e.reason is not null;
+  update orders set customer_name = 'Cliente removido', customer_phone = '', cancellation_reason = null,
+      external_payload = case when channel <> 'propria' then null else external_payload end,
+      cancel_request = null
+    where restaurant_id = p_restaurant and customer_phone = c.phone;
+  get diagnostics affected = row_count;
+  delete from marketing_consent_events where restaurant_id = p_restaurant and contact_id = c.id;
+  delete from contacts where id = c.id and restaurant_id = p_restaurant;
+  insert into data_erasure_events(restaurant_id, actor_id, orders_affected) values (p_restaurant, auth.uid(), affected);
+  return jsonb_build_object('orders_affected', affected);
+end $$;
+revoke all on function public.crm_erase_customer(uuid,uuid) from public, anon;
+grant execute on function public.crm_erase_customer(uuid,uuid) to authenticated;
 
 create or replace function public.results_report(p_restaurant uuid,p_month date) returns jsonb
 language plpgsql stable security definer set search_path=public as $$
