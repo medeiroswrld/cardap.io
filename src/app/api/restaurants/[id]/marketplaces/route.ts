@@ -66,7 +66,7 @@ async function handlePATCH(request: Request, { params }: Context) {
     const id = z.uuid().parse((await params).id);
     const { supabase } = await requireMember(id, true);
     await requirePlan(id, "marketplace_orders", supabase);
-    const body = z.object({ food99FeePercent: z.number().min(0).max(60).nullable() }).parse(await request.json());
+    const body = z.object({ food99FeePercent: z.number().min(0).max(60).refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6).nullable() }).parse(await request.json());
     const { error } = await supabase.rpc("set_food99_fee", { p_restaurant: id, p_percent: body.food99FeePercent });
     if (error) throw error;
     return Response.json(await status(supabase, id), { headers: noStore });

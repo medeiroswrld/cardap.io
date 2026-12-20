@@ -84,7 +84,10 @@ function ChannelBlock({
             type="button"
             variant="outline"
             disabled={busy || working}
-            onClick={() => void run(() => requestJson<Status>(`${endpoint}?channel=${channel}`, {}, "DELETE"))}
+            onClick={() => {
+              if (!window.confirm(`Desvincular a loja do ${name}? Você deixará de receber os pedidos.`)) return;
+              void run(() => requestJson<Status>(`${endpoint}?channel=${channel}`, {}, "DELETE"));
+            }}
           >
             Desvincular
           </Button>
