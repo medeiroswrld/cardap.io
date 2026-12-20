@@ -129,7 +129,7 @@ Critérios de sucesso:
 
 - `orders`:
   - `channel text not null default 'propria' check (channel in ('propria','ifood','99food'))`
-  - `external_id text`, `external_display_id text`, `external_logistics boolean` (true = entregador da plataforma), `scheduled_for timestamptz`, `external_payload jsonb` (o pedido como veio, para exibição e auditoria)
+  - `external_id text`, `external_display_id text`, `external_logistics boolean` (true = entregador da plataforma), `scheduled_for timestamptz`, `external_payload jsonb` (só `{orderType}`, o tipo do pedido na plataforma; por privacidade o pedido bruto não é guardado — decisão da revisão final)
   - `unique (channel, external_id)`; check: `channel = 'propria'` ⇔ `external_id is null`
   - `guest_session_id` passa a aceitar nulo **só** para `channel <> 'propria'` (check); `customer_phone` aceita o telefone/localizador que a plataforma fornecer (pode ser mascarado).
   - `payment_method` ganha o valor `online` (pago na plataforma); os checks de pagamento existentes continuam valendo para `channel = 'propria'`.
