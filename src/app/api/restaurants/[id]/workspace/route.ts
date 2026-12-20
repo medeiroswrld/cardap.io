@@ -10,6 +10,13 @@ import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
 import { reconcileRestaurant } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
+// The raw platform order stays on the server; the board only needs its order type.
+function withPlatformType<T extends object>(order: T): T {
+  const raw = (order as { external_payload?: unknown }).external_payload as { orderType?: unknown } | null | undefined;
+  if (!raw) return order;
+  return { ...order, external_payload: typeof raw.orderType === "string" ? { orderType: raw.orderType } : null };
+}
+
 async function handleGET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -31,6 +38,7 @@ async function handleGET(
       options,
       optionLinks,
       zones,
+      marketplaceStatus,
     ] = await Promise.all([
       supabase.from("restaurants").select("*").eq("id", id).single(),
       supabase
@@ -76,6 +84,8 @@ async function handleGET(
         .select("*")
         .eq("restaurant_id", id)
         .order("position"),
+      // iFood/99Food links for the board notices ([] without a link).
+      supabase.rpc("marketplace_status", { p_restaurant: id }),
     ]);
     if (
       [
@@ -102,7 +112,8 @@ async function handleGET(
     await Promise.all(
       pendingOnline.map(async (order) => {
         // Phone is "" after CRM erasure: nothing to match, so not a first order.
-        if (order.customer_phone === "") {
+        // Platform orders never take part in customer matching.
+        if (order.customer_phone === "" || (order.channel && order.channel !== "propria")) {
           order.first_order = false;
           return;
         }
@@ -214,6 +225,9 @@ async function handleGET(
       feedback = reviews.data;
       pix = pixRow.error ? null : pixRow.data;
     }
+    // The link status is optional here: a failed read must not break the board.
+    if (marketplaceStatus.error)
+      logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
     // An open board doubles as the reconcile trigger for its own restaurant, after the response.
     // The claim in SQL makes it a no-op without an active link or within 5 minutes of the last run.
     afterResponse(() => reconcileRestaurant(id, marketplaceDeps()));
@@ -230,7 +244,8 @@ async function handleGET(
         media: media.data,
         tables: tables.data,
         zones: zones.data,
-        orders: (orders.data || []).map(withCourierRun),
+        orders: (orders.data || []).map((order) => withPlatformType(withCourierRun(order))),
+        marketplace_status: marketplaceStatus.error ? [] : (marketplaceStatus.data ?? []),
         metrics,
         photoMetrics,
         feedback,

@@ -17,9 +17,14 @@ export type TicketOrder = {
   delivery_fee_cents: number;
   coupon_code?: string | null;
   discount_cents?: number;
-  payment_method: PaymentMethod | null;
+  // "online": paid on the platform (iFood, 99Food).
+  payment_method: PaymentMethod | "online" | null;
   change_for_cents: number | null;
   estimate_minutes: number | null;
+  // Platform orders only; own orders have channel 'propria' (or none) and print as before.
+  channel?: string | null;
+  external_display_id?: string | null;
+  scheduled_for?: string | null;
   order_status_events?: { status: string }[];
   dining_tables: { number: number } | null;
   order_addresses: {
@@ -36,8 +41,12 @@ export type TicketOrder = {
     note: string;
     removed_ingredients: string[];
     add_ons: AddOn[];
+    // Platform items: options and notes as one line.
+    details?: string | null;
   }[];
 };
+
+const PLATFORM_NAMES: Record<string, string> = { ifood: "iFood", "99food": "99Food" };
 
 const brl = (cents: number) =>
   (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
@@ -89,6 +98,7 @@ export function ticketHtml(
       if (item.add_ons.length)
         lines.push(`<div class="sub">+ ${e(item.add_ons.map((o) => o.name).join(", "))}</div>`);
       if (item.note) lines.push(`<div class="sub">OBS: ${e(item.note)}</div>`);
+      if (item.details) lines.push(`<div class="sub">${e(item.details)}</div>`);
       return lines.join("");
     })
     .join("");
@@ -100,10 +110,22 @@ export function ticketHtml(
   const parts: string[] = [
     `<div class="center strong">${e(restaurantName)}</div>`,
     `<div class="center big">PEDIDO #${order.number}</div>`,
+  ];
+  const platform = order.channel ? PLATFORM_NAMES[order.channel] : undefined;
+  if (platform) {
+    parts.push(
+      `<div class="center big">${e(`${platform.toUpperCase()}${order.external_display_id ? ` #${order.external_display_id}` : ""}`)}</div>`,
+    );
+    if (order.scheduled_for) {
+      const at = new Date(order.scheduled_for).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone });
+      parts.push(`<div class="center strong">AGENDADO PARA ${e(at)}</div>`);
+    }
+  }
+  parts.push(
     `<div class="center strong">${e(where.toUpperCase())}</div>`,
     `<div class="center">${e(when)}</div>`,
     `<hr>`,
-  ];
+  );
   if (order.customer_name) parts.push(`<div>Cliente: ${e(order.customer_name)}</div>`);
   if (online && order.customer_phone)
     parts.push(`<div>Tel: ${e(formatPhone(order.customer_phone))}</div>`);
@@ -131,7 +153,9 @@ export function ticketHtml(
   const prepaidPix =
     order.payment_method === "pix" &&
     paysFirst({ order_status_events: order.order_status_events ?? [] });
-  if (order.payment_method) {
+  if (order.payment_method === "online") {
+    parts.push(`<div class="strong">Pagamento: ${e(`Pago online no ${platform ?? "aplicativo"}`)}</div>`);
+  } else if (order.payment_method) {
     parts.push(`<div>Pagamento: ${e(prepaidPix ? "Pix (pago pelo cardápio)" : paymentNames[order.payment_method])}</div>`);
     if (order.change_for_cents)
       parts.push(

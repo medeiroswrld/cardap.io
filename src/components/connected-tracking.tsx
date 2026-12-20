@@ -220,7 +220,7 @@ export function ConnectedTracking({
               · {order.order_addresses.zone_name}
             </p>
           )}
-          {order.payment_method && (
+          {order.payment_method && order.payment_method !== "online" && (
             <p>
               Pagamento: {paymentLabel(order.payment_method, paysFirst(order))}
               {order.change_for_cents
@@ -274,10 +274,10 @@ export function ConnectedTracking({
                   <div className="feedback-product-buttons">
                     {Array.from(
                       new Map(
-                        order.order_items.map((item) => [
-                          item.product_id,
-                          item,
-                        ]),
+                        // Guest tracking only shows own orders, whose items always have a product.
+                        order.order_items.flatMap((item) =>
+                          item.product_id ? [[item.product_id, { ...item, product_id: item.product_id }] as const] : [],
+                        ),
                       ).values(),
                     ).map((item) => (
                       <button

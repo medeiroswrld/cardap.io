@@ -4,6 +4,8 @@ export class ApiRequestError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
     public readonly code?: string,
+    // A platform's own refusal text (iFood/99Food board actions), shown under the generic message.
+    public readonly platformMessage?: string,
   ) {
     super(requestId ? `${message} Referência: ${requestId}` : message);
     this.name = "ApiRequestError";
@@ -104,6 +106,7 @@ export async function requestJson<T>(
       typeof data.error === "string" && Object.hasOwn(apiErrorMessages, data.error)
         ? data.error
         : undefined,
+      typeof data.platformMessage === "string" && data.platformMessage ? data.platformMessage : undefined,
     );
   }
   return data as T;

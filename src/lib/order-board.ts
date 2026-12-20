@@ -1,4 +1,6 @@
-import { statusLabel, type OrderStatus } from "./order-flow";
+import { nextAction, statusLabel, type Fulfillment, type OrderStatus } from "./order-flow";
+import { acceptDeadline, deadlineState } from "./marketplaces/status";
+import { allows, stateBlocks, type Plan } from "./plans";
 
 const OPEN: OrderStatus[] = [
   "aguardando_pagamento",
@@ -46,6 +48,8 @@ type BoardOrder = {
   run_id?: string | null;
   run_status?: string | null;
   courier_id?: string | null;
+  channel?: string | null;
+  external_logistics?: boolean | null;
 };
 
 // Courier shape returned by GET /couriers (only what the board needs).
@@ -57,6 +61,7 @@ const OPEN_RUN = ["atribuida", "em_rota"];
 // as long as there is at least one active courier to choose.
 export function canDispatch(order: BoardOrder, couriers: { active: boolean }[]) {
   return (
+    !collectsOnPlatform(order) &&
     order.fulfillment === "entrega" &&
     order.status === "pronto" &&
     !order.run_id &&
@@ -67,7 +72,12 @@ export function canDispatch(order: BoardOrder, couriers: { active: boolean }[]) 
 // Other ready delivery orders that can ride in the same run.
 export function dispatchCandidates<T extends BoardOrder>(orders: T[], exceptId: string): T[] {
   return orders.filter(
-    (o) => o.id !== exceptId && o.fulfillment === "entrega" && o.status === "pronto" && !o.run_id,
+    (o) =>
+      o.id !== exceptId &&
+      !collectsOnPlatform(o) &&
+      o.fulfillment === "entrega" &&
+      o.status === "pronto" &&
+      !o.run_id,
   );
 }
 
@@ -107,3 +117,122 @@ export const alertLabels: Record<CardAlert["kind"], string> = {
   sem_sinal: "Sem sinal do entregador",
   problema: "Problema na entrega",
 };
+
+// ---- Platform orders (iFood, 99Food). Own orders (channel 'propria' or absent) get null/false everywhere.
+export type PlatformChannel = "ifood" | "99food";
+export const channelNames: Record<PlatformChannel, string> = { ifood: "iFood", "99food": "99Food" };
+
+type ChannelOrder = { channel?: string | null };
+export function platformChannel(order: ChannelOrder): PlatformChannel | null {
+  return order.channel === "ifood" || order.channel === "99food" ? order.channel : null;
+}
+
+// Delivered by the platform's own courier: the board stops at "pronto" (NULL counts as false).
+export function collectsOnPlatform(order: ChannelOrder & { external_logistics?: boolean | null; fulfillment: string }) {
+  return !!platformChannel(order) && order.external_logistics === true && order.fulfillment === "entrega";
+}
+
+export function waitingPickupLabel(
+  order: ChannelOrder & { external_logistics?: boolean | null; fulfillment: string; status: string },
+) {
+  const channel = platformChannel(order);
+  return channel && order.status === "pronto" && collectsOnPlatform(order)
+    ? `Aguardando coleta (${channelNames[channel]})`
+    : null;
+}
+
+// The board's main step: none while a platform courier is coming (the platform concludes the order).
+export function boardNextAction(
+  order: ChannelOrder & { external_logistics?: boolean | null; fulfillment: Fulfillment; status: OrderStatus },
+) {
+  if (collectsOnPlatform(order) && (order.status === "pronto" || order.status === "saiu_para_entrega")) return null;
+  return nextAction(order.status, order.fulfillment);
+}
+
+export function platformBadge(order: ChannelOrder & { external_display_id?: string | null }) {
+  const channel = platformChannel(order);
+  if (!channel) return null;
+  return { name: channelNames[channel], displayId: order.external_display_id ? `#${order.external_display_id}` : null };
+}
+
+export function scheduledLabel(order: ChannelOrder & { scheduled_for?: string | null }, timeZone?: string) {
+  if (!platformChannel(order) || !order.scheduled_for) return null;
+  const time = new Date(order.scheduled_for).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone });
+  return `Agendado para ${time}`;
+}
+
+// The platform's own order type (external_payload is the raw platform order), shown only when it is
+// neither plain delivery nor takeout.
+const ORIGINAL_TYPES: Record<string, string | null> = { DELIVERY: null, TAKEOUT: null, INDOOR: "Consumo no local" };
+export function originalTypeLabel(order: ChannelOrder & { external_payload?: unknown }) {
+  if (!platformChannel(order)) return null;
+  const payload = order.external_payload as { orderType?: unknown } | null | undefined;
+  const type = typeof payload?.orderType === "string" ? payload.orderType.trim() : "";
+  if (!type) return null;
+  return Object.hasOwn(ORIGINAL_TYPES, type) ? ORIGINAL_TYPES[type] : type.slice(0, 40);
+}
+
+export function onlinePaymentLabel(channel: PlatformChannel) {
+  return `Pago online no ${channelNames[channel]}`;
+}
+
+type DeadlineOrder = ChannelOrder & { id: string; status: string; created_at: string; external_created_at?: string | null };
+
+// Deadlines count from the platform placement time (external_created_at), falling back to created_at.
+function deadlineOf(order: DeadlineOrder) {
+  const channel = platformChannel(order);
+  if (!channel || order.status !== "aguardando_aceite") return null;
+  return { channel, deadline: acceptDeadline(order.external_created_at || order.created_at, channel) };
+}
+
+export function acceptCountdown(order: DeadlineOrder, now: number) {
+  const d = deadlineOf(order);
+  if (!d) return null;
+  const state = deadlineState(new Date(now), d.deadline);
+  if (state === "expired") return { state, label: `Prazo do ${channelNames[d.channel]} esgotado` };
+  const seconds = Math.ceil((d.deadline.getTime() - now) / 1000);
+  return { state, label: `Aceite em ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` };
+}
+
+// Platform orders past the warning mark (3 minutes left, or expired): the alert plays once more for each.
+export function deadlineWarningIds(orders: DeadlineOrder[], now: number) {
+  return orders.filter((o) => (acceptCountdown(o, now)?.state ?? "ok") !== "ok").map((o) => o.id);
+}
+
+export function autoAcceptedIds(orders: (ChannelOrder & { id: string; auto_accepted?: boolean })[]) {
+  return orders.filter((o) => platformChannel(o) && o.auto_accepted === true).map((o) => o.id);
+}
+
+// marketplace_status rows (workspace response).
+export type MarketplaceLink = {
+  channel: PlatformChannel;
+  external_store_id: string;
+  status: "ativo" | "erro" | "desvinculado";
+  last_event_at?: string | null;
+  last_error?: string | null;
+  pending_orders: number;
+  failed_orders: number;
+};
+
+export function hasActiveLink(links: MarketplaceLink[]) {
+  return links.some((l) => l.status !== "desvinculado");
+}
+
+export function platformNotices(links: MarketplaceLink[]) {
+  const notices: string[] = [];
+  for (const l of links) {
+    if (l.status === "desvinculado") continue;
+    const name = channelNames[l.channel];
+    if (l.pending_orders > 0) notices.push(`Pedido do ${name} chegando…`);
+    if (l.failed_orders > 0) notices.push(`Um pedido do ${name} não pôde ser importado. Confira no portal do ${name}.`);
+  }
+  return notices;
+}
+
+// Linked store outside the plan (or billing blocked): orders keep arriving, with a fixed notice.
+export function planBanner(links: MarketplaceLink[], plan: Plan, billingState: string) {
+  const active = links.filter((l) => l.status !== "desvinculado");
+  if (!active.length || (allows(plan, "marketplace_orders") && !stateBlocks(billingState))) return null;
+  const names = [...new Set(active.map((l) => channelNames[l.channel]))].join(" e ");
+  return `Os pedidos do ${names} continuam entrando. Regularize o plano Profissional para manter a integração.`;
+}

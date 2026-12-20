@@ -1117,3 +1117,114 @@ test("ifood: a 4xx platform message echoing the client secret or token is scrubb
 test("PLATFORM_ORDER_ACTION has its message", () => {
   assert.equal(load("src/lib/client-api.ts").apiErrorMessages.PLATFORM_ORDER_ACTION, "Pedidos de plataforma são cancelados pelo botão da plataforma.");
 });
+
+// ---- Task 8: order board helpers ----
+const board = load("src/lib/order-board.ts");
+const couriersOn = [{ active: true }];
+const own = { id: "p1", status: "pronto", fulfillment: "entrega", run_id: null, created_at: "2026-12-20T20:00:00.000Z" };
+const ifoodOrder = {
+  ...own,
+  id: "i1",
+  channel: "ifood",
+  external_display_id: "4821",
+  external_logistics: true,
+  external_created_at: "2026-12-20T19:59:00.000Z",
+};
+
+test("board: canDispatch is false for platform-collected orders, unchanged otherwise", () => {
+  assert.equal(board.canDispatch(own, couriersOn), true);
+  assert.equal(board.canDispatch({ ...own, channel: "propria" }, couriersOn), true);
+  assert.equal(board.canDispatch(ifoodOrder, couriersOn), false);
+  // Store delivery of a platform order (external_logistics false or NULL) dispatches as usual.
+  assert.equal(board.canDispatch({ ...ifoodOrder, external_logistics: false }, couriersOn), true);
+  assert.equal(board.canDispatch({ ...ifoodOrder, external_logistics: null }, couriersOn), true);
+  assert.deepEqual(board.dispatchCandidates([own, ifoodOrder, { ...own, id: "p2" }], "p1").map((o) => o.id), ["p2"]);
+});
+
+test("board: platform-collected ready orders wait for pickup and have no next step", () => {
+  assert.equal(board.collectsOnPlatform(ifoodOrder), true);
+  assert.equal(board.collectsOnPlatform({ ...ifoodOrder, external_logistics: null }), false);
+  assert.equal(board.collectsOnPlatform(own), false);
+  assert.equal(board.waitingPickupLabel(ifoodOrder), "Aguardando coleta (iFood)");
+  assert.equal(board.waitingPickupLabel({ ...ifoodOrder, channel: "99food" }), "Aguardando coleta (99Food)");
+  assert.equal(board.waitingPickupLabel({ ...ifoodOrder, status: "em_preparo" }), null);
+  assert.equal(board.waitingPickupLabel(own), null);
+  assert.equal(board.boardNextAction(ifoodOrder), null);
+  assert.deepEqual(board.boardNextAction(own), { status: "saiu_para_entrega", label: "Saiu para entrega" });
+  assert.deepEqual(board.boardNextAction({ ...ifoodOrder, status: "em_preparo" }), { status: "pronto", label: "Marcar pronto" });
+  assert.deepEqual(board.boardNextAction({ ...ifoodOrder, external_logistics: false }), { status: "saiu_para_entrega", label: "Saiu para entrega" });
+});
+
+test("board: platform badge, display id, scheduled time and original type", () => {
+  assert.equal(board.platformBadge(own), null);
+  assert.equal(board.platformBadge({ ...own, channel: "propria" }), null);
+  assert.deepEqual(board.platformBadge(ifoodOrder), { name: "iFood", displayId: "#4821" });
+  assert.deepEqual(board.platformBadge({ ...ifoodOrder, channel: "99food", external_display_id: null }), { name: "99Food", displayId: null });
+  assert.equal(board.scheduledLabel(own, "America/Sao_Paulo"), null);
+  assert.equal(
+    board.scheduledLabel({ ...ifoodOrder, scheduled_for: "2026-12-20T23:30:00.000Z" }, "America/Sao_Paulo"),
+    "Agendado para 20:30",
+  );
+  assert.equal(board.originalTypeLabel(ifoodOrder), null);
+  assert.equal(board.originalTypeLabel({ ...ifoodOrder, external_payload: { orderType: "DELIVERY" } }), null);
+  assert.equal(board.originalTypeLabel({ ...ifoodOrder, external_payload: { orderType: "TAKEOUT" } }), null);
+  assert.equal(board.originalTypeLabel({ ...ifoodOrder, external_payload: { orderType: "INDOOR" } }), "Consumo no local");
+  assert.equal(board.originalTypeLabel({ ...ifoodOrder, external_payload: { orderType: "DINE_X" } }), "DINE_X");
+  assert.equal(board.originalTypeLabel({ ...own, external_payload: { orderType: "INDOOR" } }), null);
+});
+
+test("board: accept countdown counts from the platform placement time", () => {
+  const waiting = { ...ifoodOrder, status: "aguardando_aceite" };
+  const placed = Date.parse(waiting.external_created_at);
+  assert.equal(board.acceptCountdown({ ...own, status: "aguardando_aceite" }, placed), null);
+  assert.equal(board.acceptCountdown({ ...waiting, status: "recebido" }, placed), null);
+  assert.deepEqual(board.acceptCountdown(waiting, placed + 30_000), { state: "ok", label: "Aceite em 7:30" });
+  assert.deepEqual(board.acceptCountdown(waiting, placed + 5 * 60_000 + 1), { state: "warning", label: "Aceite em 3:00" });
+  assert.deepEqual(board.acceptCountdown(waiting, placed + 8 * 60_000), { state: "expired", label: "Prazo do iFood esgotado" });
+  // No platform placement time: falls back to created_at.
+  const fallback = { ...waiting, external_created_at: null };
+  assert.equal(board.acceptCountdown(fallback, Date.parse(own.created_at) + 60_000).label, "Aceite em 7:00");
+});
+
+test("board: deadline warnings and fresh auto-accepted orders", () => {
+  const placed = Date.parse(ifoodOrder.external_created_at);
+  const orders = [
+    { ...ifoodOrder, id: "w", status: "aguardando_aceite" },
+    { ...ifoodOrder, id: "x", status: "aguardando_aceite", external_created_at: new Date(placed + 4 * 60_000).toISOString() },
+    { ...own, id: "o", status: "aguardando_aceite" },
+    { ...ifoodOrder, id: "a", status: "recebido", auto_accepted: true },
+    { ...ifoodOrder, id: "b", status: "recebido", auto_accepted: false },
+  ];
+  assert.deepEqual(board.deadlineWarningIds(orders, placed + 5.5 * 60_000), ["w"]);
+  assert.deepEqual(board.deadlineWarningIds(orders, placed + 9 * 60_000), ["w", "x"]);
+  assert.deepEqual(board.autoAcceptedIds(orders), ["a"]);
+});
+
+test("board: platform notices and plan banner", () => {
+  const link = (over) => ({ channel: "ifood", external_store_id: "m1", status: "ativo", pending_orders: 0, failed_orders: 0, ...over });
+  assert.deepEqual(board.platformNotices([]), []);
+  assert.deepEqual(board.platformNotices([link()]), []);
+  assert.deepEqual(board.platformNotices([link({ pending_orders: 2 })]), ["Pedido do iFood chegando…"]);
+  assert.deepEqual(board.platformNotices([link({ failed_orders: 1 })]), [
+    "Um pedido do iFood não pôde ser importado. Confira no portal do iFood.",
+  ]);
+  assert.deepEqual(board.platformNotices([link({ channel: "99food", pending_orders: 1 })]), ["Pedido do 99Food chegando…"]);
+  assert.equal(board.hasActiveLink([link({ status: "desvinculado" })]), false);
+  assert.equal(board.hasActiveLink([link({ status: "erro" })]), true);
+  const text = "Os pedidos do iFood continuam entrando. Regularize o plano Profissional para manter a integração.";
+  assert.equal(board.planBanner([link()], "profissional", "ativo"), null);
+  assert.equal(board.planBanner([link()], "essencial", "ativo"), text);
+  assert.equal(board.planBanner([link()], "profissional", "bloqueado"), text);
+  assert.equal(board.planBanner([link()], "profissional", "atrasado"), null);
+  assert.equal(board.planBanner([link({ status: "desvinculado" })], "essencial", "bloqueado"), null);
+  assert.equal(board.planBanner([], "essencial", "bloqueado"), null);
+  assert.equal(
+    board.planBanner([link({ channel: "99food" })], "essencial", "ativo"),
+    "Os pedidos do 99Food continuam entrando. Regularize o plano Profissional para manter a integração.",
+  );
+});
+
+test("board: platform payment label", () => {
+  assert.equal(board.onlinePaymentLabel("ifood"), "Pago online no iFood");
+  assert.equal(board.onlinePaymentLabel("99food"), "Pago online no 99Food");
+});
