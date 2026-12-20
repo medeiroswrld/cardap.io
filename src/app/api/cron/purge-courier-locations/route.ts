@@ -13,7 +13,10 @@ async function handleGET(request: Request) {
       return Response.json({ error: "Entre na sua conta para continuar." }, { status: 401, headers: noStore });
     const { data, error } = await serviceClient().rpc("purge_courier_locations");
     if (error) throw error;
-    return Response.json({ deleted: data ?? 0 }, { headers: noStore });
+    // Safety net for the 7-day raw marketplace events (the reconcile cron also purges them).
+    const events = await serviceClient().rpc("purge_marketplace_events");
+    if (events.error) throw events.error;
+    return Response.json({ deleted: data ?? 0, events: events.data ?? 0 }, { headers: noStore });
   } catch (error) {
     return apiError(error);
   }

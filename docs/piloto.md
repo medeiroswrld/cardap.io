@@ -112,3 +112,23 @@ Ordem:
 3. Publicar o site; testar despacho e o link `/e` num celular.
 4. Gerar o APK, concluir o teste manual acima no Android real e só então publicar o link em `/entregador`.
 5. Conta Google Play e declaração de uso de localização em segundo plano (pode correr em paralelo): justificar que a localização é coletada só durante a entrega em andamento, com notificação fixa visível, para que o restaurante e o cliente acompanhem a entrega; anexar o vídeo da tela de aviso e do pedido de permissão "o tempo todo". O texto de privacidade do restaurante já descreve a coleta.
+
+## Publicação da integração iFood / 99Food (subprojeto Q)
+
+Ordem:
+
+1. **Aplicar `supabase/migrations/024_marketplaces.sql` no Supabase de produção ANTES de publicar o código.** O quadro e o Financeiro passam a usar `channel` e as tabelas `marketplace_*`.
+2. Publicar o site (deploy). Configurar na Vercel `IFOOD_CLIENT_ID`, `IFOOD_CLIENT_SECRET`, `IFOOD_API_URL` e, quando a 99 liberar, `FOOD99_APP_ID`, `FOOD99_APP_SECRET`, `FOOD99_API_URL`. O `CRON_SECRET` já existe (Entregadores).
+3. **Criar o segredo no Vault do Supabase**, com o mesmo valor do `CRON_SECRET`: habilitar `pg_cron` e `pg_net` e rodar `select vault.create_secret('<valor-do-CRON_SECRET>', 'cron_secret');` no editor SQL (o valor não deve ficar salvo em arquivo).
+4. **Aplicar `supabase/migrations/025_marketplaces_cron.sql`** à mão (agenda a chamada a cada 1 minuto em `/api/cron/marketplaces-reconcile`; pode ser rodada de novo, pois remove o agendamento anterior). Ela não entra nos testes automáticos.
+5. Vincular uma loja de teste (Configurações, plano Profissional) e conferir o pedido no quadro.
+
+O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro e o sandbox.
+
+### Antes de ligar em produção (homologação iFood)
+
+- [ ] Os endpoints, códigos de evento, nomes de campos do payload e o cabeçalho de assinatura do webhook (`x-ifood-signature`) do adaptador foram escritos sem acesso à documentação oficial. Confirmar cada um no sandbox do iFood (módulos Order e Events) e ajustar o adaptador.
+- [ ] As rotas não têm `maxDuration` explícito; conferir o tempo de execução do webhook e da conferência no ambiente de testes e definir um limite adequado.
+- [ ] `createMarketplaceDb` nunca foi exercitado contra um PostgREST real. Fazer um teste de fumaça em staging: vincular e desvincular a loja, receber um webhook e rodar a conferência (reconcile).
+- [ ] Rodar o roteiro oficial de homologação do iFood com a loja de teste.
+

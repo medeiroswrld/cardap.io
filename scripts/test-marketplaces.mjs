@@ -1228,3 +1228,17 @@ test("board: platform payment label", () => {
   assert.equal(board.onlinePaymentLabel("ifood"), "Pago online no iFood");
   assert.equal(board.onlinePaymentLabel("99food"), "Pago online no 99Food");
 });
+
+test("025 cron migration reads the secret from the vault and has no literal token", () => {
+  const sql = fs.readFileSync("supabase/migrations/025_marketplaces_cron.sql", "utf8");
+  const code = sql.split("\n").filter((l) => !l.trim().startsWith("--")).join("\n");
+  assert.match(code, /vault\.decrypted_secrets\s+where\s+name\s*=\s*'cron_secret'/);
+  assert.match(code, /'Bearer '\s*\|\|\s*\(select decrypted_secret/);
+  assert.doesNotMatch(code, /Bearer\s+[A-Za-z0-9_\-.]{8,}/);
+  assert.doesNotMatch(code, /vault\.create_secret/);
+  assert.match(code, /cron\.unschedule/);
+  assert.match(code, /'\* \* \* \* \*'/);
+  assert.match(code, /https:\/\/fomeplay\.com\.br\/api\/cron\/marketplaces-reconcile/);
+  const db = fs.readFileSync("scripts/lib/test-db.mjs", "utf8");
+  assert.doesNotMatch(db, /025_marketplaces_cron/);
+});

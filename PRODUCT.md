@@ -56,7 +56,9 @@ Sem integração com PDV, cobrança automática da assinatura, campanhas automá
 
 Entregadores (desde 17/12/2026): cadastro de motoboys, despacho de saídas, app Android e link web do motoboy, mapa ao vivo, acompanhamento da entrega para o cliente e Acerto (Profissional); detalhes em `docs/superpowers/specs/2026-12-17-p-entregadores-design.md`. Próximos passos, fora do escopo atual: app iPhone, geocodificação do endereço do cliente (pino de destino e previsão por distância) e roteirização automática das paradas.
 
-Pedidos para retirada e entrega (pagamento na entrega/retirada, taxa por bairro, aceite pelo restaurante) fazem parte do produto desde 24/10/2026; pagamento online, agendamento e integração com marketplaces continuam fora.
+Integração com marketplaces (Profissional): pedidos do iFood entram no quadro de pedidos, com aceite, andamento e Financeiro por canal, sem passar pelo CRM nem por campanhas; 99Food em breve. Homologação do iFood pendente.
+
+Pedidos para retirada e entrega (pagamento na entrega/retirada, taxa por bairro, aceite pelo restaurante) fazem parte do produto desde 24/10/2026; pagamento online e agendamento continuam fora.
 
 ## Princípios
 Preço e ação de pedir sempre legíveis. Dados de restaurantes separados. Métricas observadas, sem alegar causalidade sobre vendas. Pedido só aparece como enviado após persistência confirmada. Marketing é opcional e separado da identificação para atendimento.
