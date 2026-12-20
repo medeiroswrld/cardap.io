@@ -163,7 +163,11 @@ begin
  insert into order_status_events(restaurant_id,order_id,status,actor_id,actor_courier_id,reason) values(p_restaurant,p_order,p_status,p_actor,p_courier,p_reason);
 
  -- Outbound platform action (cancel/refuse go through the platform first, outside this function).
- if platform then
+ if platform and p_status in ('cancelado','recusado') then
+  -- The order is closed: queued actions for it are moot (failed rows would keep retrying).
+  update marketplace_outbox set done_at=now() where order_id=p_order and restaurant_id=p_restaurant and done_at is null;
+  update orders set sync_error=null where id=p_order;
+ elsif platform then
   v_action:=case
    when p_status='recebido' then 'confirm'
    when p_status='em_preparo' then 'start_preparation'
@@ -415,6 +419,8 @@ end $$;
 
 -- Links of a restaurant for the settings card and the board. pending_orders: stored 'placed'
 -- events (payload.externalOrderId) with no order yet, placed or received over a minute ago.
+-- failed_orders: 'placed' events of the last 24 hours the platform refused to hand over (the
+-- event carries the error), still without an order.
 create or replace function public.marketplace_status(p_restaurant uuid) returns jsonb
 language plpgsql stable security definer set search_path=public as $$
 begin
@@ -425,6 +431,11 @@ begin
      where l.status<>'desvinculado' and e.channel=l.channel and e.kind='placed' and e.processed_at is null
       and (e.restaurant_id=l.restaurant_id or (e.restaurant_id is null and e.external_store_id=l.external_store_id))
       and least(e.received_at,coalesce(marketplace_ts(e.payload->>'at'),e.received_at))<=now()-interval '1 minute'
+      and not exists(select 1 from orders o where o.channel=e.channel and o.external_id=e.payload->>'externalOrderId'))::int,
+   'failed_orders',(select count(*) from marketplace_events e
+     where l.status<>'desvinculado' and e.channel=l.channel and e.kind='placed' and e.processed_at is not null and e.error is not null
+      and (e.restaurant_id=l.restaurant_id or (e.restaurant_id is null and e.external_store_id=l.external_store_id))
+      and e.received_at>now()-interval '24 hours'
       and not exists(select 1 from orders o where o.channel=e.channel and o.external_id=e.payload->>'externalOrderId'))::int)
   order by l.channel) from marketplace_links l where l.restaurant_id=p_restaurant),'[]'::jsonb);
 end $$;
@@ -493,15 +504,29 @@ begin
 end $$;
 
 -- Due outbound actions; each claim pushes the next attempt out (1, 2, 4 ... 60 minutes).
--- The exponent is capped so a long-failing row never overflows power().
-create or replace function public.marketplace_claim_outbox(p_limit integer) returns setof public.marketplace_outbox
+-- The exponent is capped so a long-failing row never overflows power(). p_order limits the
+-- claim to one order (the board sends right after its own transition or a retry).
+create or replace function public.marketplace_claim_outbox(p_limit integer,p_order uuid default null) returns setof public.marketplace_outbox
 language sql security definer set search_path=public as $$
  update marketplace_outbox m set attempts=m.attempts+1,
   next_attempt_at=now()+least(power(2,least(m.attempts,6)),60)*interval '1 minute'
  where m.id in (select id from marketplace_outbox where done_at is null and next_attempt_at<=now()
+   and (p_order is null or order_id=p_order)
    order by next_attempt_at,created_at limit greatest(coalesce(p_limit,20),0) for update skip locked)
  returning m.*
 $$;
+
+-- Board "Tentar de novo": the order's open rows (failed or given up) are due now with a fresh
+-- attempt count. last_error and the order's sync_error stay until a send succeeds.
+create or replace function public.marketplace_retry_outbox(p_restaurant uuid,p_order uuid) returns integer
+language plpgsql security definer set search_path=public as $$
+declare n integer;
+begin
+ update marketplace_outbox set next_attempt_at=now(),attempts=0
+ where restaurant_id=p_restaurant and order_id=p_order and done_at is null;
+ get diagnostics n=row_count;
+ return n;
+end $$;
 
 -- p_error null = sent. The order shows the error until every failed action of it is sent.
 -- After 20 failed attempts (3 when the platform rejected the call, p_rejected) the row stops
@@ -532,7 +557,7 @@ end $$;
 
 do $$ declare f text; begin
  foreach f in array array['marketplace_due_auto_accept(integer)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
-   'marketplace_claim_outbox(integer)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()'] loop
+   'marketplace_claim_outbox(integer,uuid)','marketplace_retry_outbox(uuid,uuid)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);
  end loop;

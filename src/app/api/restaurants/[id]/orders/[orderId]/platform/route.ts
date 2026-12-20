@@ -1,0 +1,120 @@
+import { z } from "zod";
+import { withRequestLogging } from "@/lib/observability/logger";
+import { requireMember, serviceClient } from "@/lib/supabase/server";
+import { apiError, checkOrigin, noStore } from "@/lib/server-security";
+import { getAdapter } from "@/lib/marketplaces/adapter";
+import { drainOutbox } from "@/lib/marketplaces/process";
+import { marketplaceDeps } from "@/lib/marketplaces/server";
+import type { Channel } from "@/lib/marketplaces/types";
+
+// Board actions on platform orders (iFood, 99Food). Receiving and operating orders never checks
+// the plan or billing: losing a real customer's order is worse.
+type Context = { params: Promise<{ id: string; orderId: string }> };
+type Db = Awaited<ReturnType<typeof requireMember>>["supabase"];
+type PlatformOrderRow = {
+  id: string;
+  status: string;
+  channel: Channel;
+  external_id: string;
+  cancel_request: { reason?: string | null } | null;
+};
+const OPEN = ["aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"];
+
+async function platformOrder(supabase: Db, id: string, orderId: string): Promise<PlatformOrderRow> {
+  const { data, error } = await supabase
+    .from("orders")
+    .select("id,status,channel,external_id,cancel_request")
+    .eq("restaurant_id", id)
+    .eq("id", orderId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data || data.channel === "propria" || !data.external_id) throw new Error("NOT_FOUND");
+  return data as PlatformOrderRow;
+}
+
+const ids = async (params: Context["params"]) => {
+  const { id, orderId } = await params;
+  return { id: z.uuid().parse(id), orderId: z.uuid().parse(orderId) };
+};
+
+// Cancellation reasons accepted by the platform for this order.
+async function handleGET(_request: Request, { params }: Context) {
+  try {
+    const { id, orderId } = await ids(params);
+    const { supabase } = await requireMember(id);
+    const order = await platformOrder(supabase, id, orderId);
+    const reasons = await getAdapter(order.channel).cancellationReasons(order.external_id);
+    return Response.json({ reasons }, { headers: noStore });
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
+const action = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("cancel"),
+    code: z.string().trim().min(1).max(64),
+    reason: z.string().trim().min(3).max(300),
+  }),
+  z.object({ action: z.literal("answer_cancel"), accept: z.boolean() }),
+  z.object({ action: z.literal("retry_sync") }),
+]);
+
+async function handlePOST(request: Request, { params }: Context) {
+  try {
+    checkOrigin(request);
+    const { id, orderId } = await ids(params);
+    const { supabase } = await requireMember(id);
+    const body = action.parse(await request.json());
+    const order = await platformOrder(supabase, id, orderId);
+
+    if (body.action === "cancel") {
+      if (!OPEN.includes(order.status)) throw new Error("STALE_ORDER");
+      // The platform decides first; only a cancellation it accepted is applied here.
+      await getAdapter(order.channel).requestCancel(order.external_id, body.code, body.reason);
+      const { data, error } = await supabase.rpc("advance_order", {
+        p_restaurant: id,
+        p_order: orderId,
+        p_expected: order.status,
+        p_status: order.status === "aguardando_aceite" ? "recusado" : "cancelado",
+        p_reason: body.reason,
+        p_estimate: null,
+      });
+      if (error) throw error;
+      return Response.json(data, { headers: noStore });
+    }
+
+    if (body.action === "answer_cancel") {
+      if (!OPEN.includes(order.status) || !order.cancel_request) throw new Error("STALE_ORDER");
+      await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept);
+      // The platform confirmed the answer: reflect it now instead of waiting for its event.
+      const { data, error } = await serviceClient().rpc("apply_platform_event", {
+        p_channel: order.channel,
+        p_external_id: order.external_id,
+        p_kind: body.accept ? "cancelled" : "cancel_request_closed",
+        p_reason: body.accept ? order.cancel_request.reason || "Cancelamento pedido pelo cliente" : null,
+        p_payload: {},
+      });
+      if (error) throw error;
+      return Response.json(data, { headers: noStore });
+    }
+
+    // retry_sync: given-up or failed outbound actions of this order are sent again now.
+    const deps = marketplaceDeps();
+    const retried = await deps.db.retryOutbox(id, orderId);
+    const result = await drainOutbox(deps, 20, orderId);
+    const { data, error } = await supabase
+      .from("orders")
+      .select("sync_error")
+      .eq("restaurant_id", id)
+      .eq("id", orderId)
+      .single();
+    if (error) throw error;
+    return Response.json({ retried, ...result, sync_error: data.sync_error }, { headers: noStore });
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
+export const GET = withRequestLogging("/api/restaurants/[id]/orders/[orderId]/platform", handleGET);
+export const POST = withRequestLogging("/api/restaurants/[id]/orders/[orderId]/platform", handlePOST);

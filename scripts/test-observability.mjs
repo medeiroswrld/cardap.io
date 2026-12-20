@@ -351,7 +351,7 @@ test("every exported API method uses the wrapper with an allowlisted static rout
       }
     }
   }
-  assert.equal(count, 59);
+  assert.equal(count, 66);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
@@ -504,4 +504,26 @@ test("courier routes are allowlisted and courier codes map to statuses", () => {
   };
   for (const [code, status] of Object.entries(expected))
     assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);
+});
+
+test("marketplace routes are allowlisted and marketplace codes map to statuses", () => {
+  for (const [method, route] of [
+    ["POST", "/api/marketplaces/[channel]/webhook"],
+    ["POST", "/api/cron/marketplaces-reconcile"],
+    ["PUT", "/api/restaurants/[id]/marketplaces"],
+    ["POST", "/api/restaurants/[id]/orders/[orderId]/platform"],
+  ])
+    assert.equal(core.safeAction(method, route), `${method} ${route}`);
+  const expected = {
+    STORE_NOT_LINKED: 404,
+    STORE_IN_USE: 409,
+    STORE_NOT_AUTHORIZED: 400,
+    MARKETPLACE_REJECTED: 409,
+    MARKETPLACE_UNAVAILABLE: 503,
+  };
+  for (const [code, status] of Object.entries(expected))
+    assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);
+  // Adapter errors carry the code as message and as .code.
+  const adapterError = Object.assign(new Error("MARKETPLACE_REJECTED"), { code: "MARKETPLACE_REJECTED", platformMessage: "x" });
+  assert.equal(core.errorCode(adapterError), "MARKETPLACE_REJECTED");
 });

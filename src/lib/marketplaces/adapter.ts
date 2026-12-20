@@ -35,7 +35,6 @@ export interface MarketplaceAdapter {
   parseWebhook(body: unknown): PlatformEvent[];
 }
 
-// Error codes are string literals until Task 7 adds them to observability errorCodes.
 export function marketplaceError(code: "MARKETPLACE_REJECTED" | "MARKETPLACE_UNAVAILABLE", platformMessage?: string) {
   const e = new Error(code) as Error & { code: string; platformMessage?: string };
   e.code = code;

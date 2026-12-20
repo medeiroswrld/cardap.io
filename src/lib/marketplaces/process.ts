@@ -41,7 +41,12 @@ export interface MarketplaceDb {
   ): Promise<{ applied: boolean }>;
   dueAutoAccept(limit: number): Promise<string[]>;
   autoAccept(orderId: string): Promise<boolean>;
-  claimOutbox(limit: number): Promise<OutboxJob[]>;
+  /** Due rows, oldest first; `orderId` limits the claim to that order's rows. */
+  claimOutbox(limit: number, orderId?: string): Promise<OutboxJob[]>;
+  /** Makes an order's failed or given-up rows due now with a fresh attempt count; returns how many. */
+  retryOutbox(restaurantId: string, orderId: string): Promise<number>;
+  /** Shows an error on the store's link (settings card and board) until the next clean reconcile. */
+  noteLinkError(channel: Channel, storeId: string, error: string): Promise<void>;
   /** `rejected`: the platform refused the call (4xx), so SQL gives up after 3 attempts instead of 20. */
   outboxDone(id: string, error: string | null, rejected?: boolean): Promise<void>;
   linksOf(restaurantId: string): Promise<StoreLink[]>;
@@ -51,7 +56,12 @@ export interface MarketplaceDb {
   finishReconcile(restaurantId: string, error: string | null): Promise<void>;
 }
 
-export type EventDeps = { db: MarketplaceDb; adapter: MarketplaceAdapter };
+export type EventDeps = {
+  db: MarketplaceDb;
+  adapter: MarketplaceAdapter;
+  /** Receives errors worth showing on the link (reconcile passes them to marketplace_finish_reconcile). */
+  report?: (error: string) => void;
+};
 export type JobDeps = {
   db: MarketplaceDb;
   adapterFor: (channel: Channel) => MarketplaceAdapter;
@@ -83,7 +93,7 @@ function errorText(e: unknown): string {
 }
 
 /** New orders first, then by event time, so a status event stored before its order applies after it. */
-function processingOrder(events: PlatformEvent[]): PlatformEvent[] {
+export function processingOrder(events: PlatformEvent[]): PlatformEvent[] {
   return [...events].sort(
     (x, y) => Number(y.kind === "placed") - Number(x.kind === "placed") || String(x.at).localeCompare(String(y.at)),
   );
@@ -105,9 +115,18 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
     try {
       order = await adapter.fetchOrder(event.externalOrderId);
     } catch (e) {
-      // A rejected fetch (malformed order, unknown id) will not get better: record it.
+      // A rejected fetch (malformed order) will not get better: record it on the event and,
+      // so a lost order never goes unnoticed, on the store's link.
       if (isRejected(e)) {
-        await db.markEvent(channel, event.id, errorText(e));
+        const text = errorText(e);
+        await db.markEvent(channel, event.id, text);
+        const note = `Pedido ${event.externalOrderId} não pôde ser importado: ${text}`.slice(0, 500);
+        deps.report?.(note);
+        try {
+          await db.noteLinkError(channel, event.storeId, note);
+        } catch {
+          // The event already carries the error; the link note is best effort.
+        }
         return "ignored";
       }
       return "pending";
@@ -155,9 +174,13 @@ export async function storeWebhookEvents(
 }
 
 /** Sends due outbound actions; failures stay queued with backoff and mark the order's sync_error. */
-export async function drainOutbox(deps: JobDeps, limit = 20): Promise<{ sent: number; failed: number }> {
+export async function drainOutbox(
+  deps: JobDeps,
+  limit = 20,
+  orderId?: string,
+): Promise<{ sent: number; failed: number }> {
   if (pastDeadline(deps)) return { sent: 0, failed: 0 };
-  const jobs = await deps.db.claimOutbox(limit);
+  const jobs = orderId ? await deps.db.claimOutbox(limit, orderId) : await deps.db.claimOutbox(limit);
   let sent = 0;
   let failed = 0;
   for (const job of jobs) {
@@ -239,7 +262,7 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
       for (const event of batch) {
         let result: ProcessResult | "error";
         try {
-          result = await processEvent(event, { db: deps.db, adapter });
+          result = await processEvent(event, { db: deps.db, adapter, report: (text) => errors.push(text) });
         } catch (e) {
           errors.push(errorText(e));
           result = "error";
@@ -412,10 +435,10 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
     async autoAccept(orderId) {
       return Boolean(await rpc<boolean>("platform_auto_accept", { p_order: orderId }));
     },
-    async claimOutbox(limit) {
+    async claimOutbox(limit, orderId) {
       const rows = (await rpc<
         { id: string; order_id: string; channel: Channel; action: OutboxAction; payload: unknown }[]
-      >("marketplace_claim_outbox", { p_limit: limit })) ?? [];
+      >("marketplace_claim_outbox", { p_limit: limit, p_order: orderId ?? null })) ?? [];
       if (rows.length === 0) return [];
       const orders = check(
         await client.from("orders").select("id,external_id").in("id", [...new Set(rows.map((r) => r.order_id))]),
@@ -428,6 +451,20 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         payload: r.payload,
         externalId: externalOf.get(r.order_id) ?? null,
       }));
+    },
+    async retryOutbox(restaurantId, orderId) {
+      return Number(await rpc<number>("marketplace_retry_outbox", { p_restaurant: restaurantId, p_order: orderId })) || 0;
+    },
+    async noteLinkError(channel, storeId, error) {
+      if (!storeId) return;
+      check(
+        await client
+          .from("marketplace_links")
+          .update({ last_error: error.slice(0, 500), status: "erro" })
+          .eq("channel", channel)
+          .eq("external_store_id", storeId)
+          .neq("status", "desvinculado"),
+      );
     },
     async outboxDone(id, error, rejected = false) {
       await rpc("marketplace_outbox_done", { p_id: id, p_error: error, p_rejected: rejected });

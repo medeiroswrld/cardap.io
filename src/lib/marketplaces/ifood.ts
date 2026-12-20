@@ -66,7 +66,11 @@ function platformMessage(body: unknown): string | undefined {
 }
 
 export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapter {
-  async function call(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; auth?: boolean } = {}) {
+  async function call(
+    method: string,
+    path: string,
+    opts: { body?: unknown; headers?: Record<string, string>; notFoundUnavailable?: boolean } = {},
+  ) {
     const base = env.IFOOD_API_URL;
     const clientId = env.IFOOD_CLIENT_ID;
     const clientSecret = env.IFOOD_CLIENT_SECRET;
@@ -116,6 +120,8 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       if (r.ok) return { status: r.status, body: parsed };
       if (isToken) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status === 401) return { status: 401, body: parsed };
+      // iFood may answer 404 for an order for a short while right after it is placed: retry later.
+      if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
         throw marketplaceError("MARKETPLACE_REJECTED", platformMessage(parsed));
       }
@@ -240,7 +246,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
   return {
     channel: "ifood",
     async fetchOrder(externalId) {
-      const r = await call("GET", `/order/v1.0/orders/${encodeURIComponent(externalId)}`);
+      const r = await call("GET", `/order/v1.0/orders/${encodeURIComponent(externalId)}`, { notFoundUnavailable: true });
       return mapOrder(r.body);
     },
     async pollEvents(storeIds) {

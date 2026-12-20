@@ -8,6 +8,8 @@ import { withOrderAddress } from "@/lib/embed";
 import { bestEffort, courierForCustomer } from "@/lib/courier";
 import { restaurantPlan } from "@/lib/billing-server";
 import { orderTxid, pixPayload, pixReceiptLink } from "@/lib/pix";
+import { drainOutbox } from "@/lib/marketplaces/process";
+import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 type Context = { params: Promise<{ id: string; orderId: string }> };
 async function handleGET(_request: Request, { params }: Context) {
   try {
@@ -33,6 +35,7 @@ async function handleGET(_request: Request, { params }: Context) {
       )
       .eq("restaurant_id", id)
       .eq("guest_session_id", session.id)
+      .eq("channel", "propria") // platform orders have no Fome Play tracking page
       .eq("id", orderId)
       .single();
     if (error && error.code !== "PGRST116") throw error;
@@ -159,6 +162,20 @@ async function handlePATCH(request: Request, { params }: Context) {
         estimate: z.number().int().min(1).max(180).optional(),
       })
       .parse(await request.json());
+    const channelOf = async () => {
+      const { data: row, error: rowError } = await supabase
+        .from("orders")
+        .select("channel")
+        .eq("restaurant_id", id)
+        .eq("id", orderId)
+        .maybeSingle();
+      if (rowError) throw rowError;
+      return row?.channel as string | undefined;
+    };
+    // A platform order is cancelled or refused only after the platform accepts it, through
+    // /orders/[orderId]/platform; never directly from the board.
+    if ((body.status === "cancelado" || body.status === "recusado") && ![undefined, "propria"].includes(await channelOf()))
+      throw new Error("STALE_ORDER");
     const { data, error } = await supabase.rpc("advance_order", {
       p_restaurant: id,
       p_order: orderId,
@@ -180,6 +197,12 @@ async function handlePATCH(request: Request, { params }: Context) {
         { status: errorStatus(errorCode(error)), headers: noStore },
       );
     }
+    // The transition queued the platform call (platform orders only) in its transaction: send it
+    // after the response; failures stay queued and show on the card as sync_error.
+    afterResponse(async () => {
+      const channel = await channelOf();
+      if (channel && channel !== "propria") await drainOutbox(marketplaceDeps(), 20, orderId);
+    });
     return Response.json(data, { headers: noStore });
   } catch (error) {
     return apiError(error);

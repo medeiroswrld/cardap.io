@@ -8,6 +8,8 @@ import { apiError, noStore } from "@/lib/server-security";
 import { withCourierRun } from "@/lib/embed";
 import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
+import { reconcileRestaurant } from "@/lib/marketplaces/process";
+import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 async function handleGET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -212,6 +214,9 @@ async function handleGET(
       feedback = reviews.data;
       pix = pixRow.error ? null : pixRow.data;
     }
+    // An open board doubles as the reconcile trigger for its own restaurant, after the response.
+    // The claim in SQL makes it a no-op without an active link or within 5 minutes of the last run.
+    afterResponse(() => reconcileRestaurant(id, marketplaceDeps()));
     return Response.json(
       {
         restaurant: restaurant.data,

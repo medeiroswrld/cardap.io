@@ -869,3 +869,193 @@ test("ifood: every request carries a timeout signal", async () => {
   assert.equal(seen.length, 2);
   for (const s of seen) assert.ok(s instanceof AbortSignal);
 });
+
+// --- Task 7: fetchOrder 404, rejected placed on the link, per-order drain, route handlers ---
+
+test("ifood: fetchOrder 404 is MARKETPLACE_UNAVAILABLE (order not visible yet); other 404s stay rejected", async () => {
+  const f = makeFake({
+    "GET /order/v1.0/orders/new": res(404, { message: "Order not found" }),
+    "GET /order/v1.0/orders/bad": res(400, { message: "Bad id" }),
+    "POST /order/v1.0/orders/new/confirm": res(404, { message: "Order not found" }),
+  });
+  assert.equal((await codeOf(f.adapter.fetchOrder("new"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal((await codeOf(f.adapter.fetchOrder("bad"))).code, "MARKETPLACE_REJECTED");
+  assert.equal((await codeOf(f.adapter.send("confirm", "new"))).code, "MARKETPLACE_REJECTED");
+});
+
+function withLinkNotes(db) {
+  db.linkNotes = [];
+  db.noteLinkError = async (channel, storeId, error) => {
+    db.linkNotes.push({ channel, storeId, error });
+  };
+  return db;
+}
+
+test("process: a rejected placed event is recorded on the link, by webhook and by reconcile", async () => {
+  const db = withLinkNotes(fakeDb());
+  const adapter = fakeAdapter({ failFetch: "rejected" });
+  const [e] = await proc.storeWebhookEvents("ifood", [ev("e1", "placed", "A")], { db });
+  assert.equal(await proc.processEvent(e, { db, adapter }), "ignored");
+  assert.equal(db.linkNotes.length, 1);
+  assert.equal(db.linkNotes[0].channel, "ifood");
+  assert.equal(db.linkNotes[0].storeId, "m-1");
+  assert.match(db.linkNotes[0].error, /Pedido inválido/);
+  // Reconcile: the same text reaches finishReconcile, so the link is not reset to "no error".
+  const db2 = withLinkNotes(fakeDb());
+  const adapter2 = fakeAdapter({ failFetch: "rejected", poll: [ev("e2", "placed", "B")] });
+  await proc.reconcileRestaurant("r1", { db: db2, adapterFor: () => adapter2 });
+  assert.equal(db2.linkNotes.length, 1);
+  assert.match(db2.finished[0].error ?? "", /Pedido inválido/);
+  assert.deepEqual(adapter2.calls.ack.flat(), ["e2"]); // processed (errored), so acked
+});
+
+test("process: drainOutbox can be limited to one order", async () => {
+  const db = fakeDb();
+  const seen = [];
+  const claim = db.claimOutbox;
+  db.claimOutbox = async (limit, orderId) => {
+    seen.push(orderId);
+    const rows = await claim(limit);
+    return orderId ? rows.filter((r) => r.id === "ob-" + orderId) : rows;
+  };
+  for (const id of ["A", "B"]) {
+    db.orders.set("ifood:" + id, { id: "o" + id, status: "recebido", channel: "ifood", externalId: id, syncError: null });
+    db.outbox.push({ id: "ob-o" + id, orderId: "o" + id, channel: "ifood", action: "confirm", payload: {}, externalId: id, done: false, error: null, due: true });
+  }
+  const adapter = fakeAdapter();
+  assert.deepEqual(await proc.drainOutbox({ db, adapterFor: () => adapter }, 20, "oA"), { sent: 1, failed: 0 });
+  assert.deepEqual(seen, ["oA"]);
+  assert.deepEqual(adapter.calls.send.map((s) => s.externalId), ["A"]);
+});
+
+const http = load("src/lib/marketplaces/http.ts");
+const WEBHOOK_SECRET = "whsec-test";
+function webhookAdapter() {
+  const a = fakeAdapter();
+  a.parseWebhook = (body) => (Array.isArray(body) ? body : [body]).map((x) => ev(x.id, x.kind, x.orderId));
+  return a;
+}
+function webhookDeps(over = {}) {
+  const db = fakeDb();
+  const inserts = [];
+  const insert = db.insertEvents;
+  db.insertEvents = async (channel, list) => {
+    inserts.push(list.map((e) => e.id));
+    return insert(channel, list);
+  };
+  const adapter = webhookAdapter();
+  return {
+    db, adapter, inserts,
+    deps: { db, adapterFor: () => adapter, secretFor: () => WEBHOOK_SECRET, ...over },
+  };
+}
+const signed = (body, secret = WEBHOOK_SECRET) => new Headers({ "x-ifood-signature": hmac(body, secret) });
+
+test("webhook: invalid or missing signature is 401 and stores nothing", async () => {
+  const body = JSON.stringify([{ id: "w1", kind: "placed", orderId: "A" }]);
+  for (const headers of [new Headers(), signed(body, "wrong"), signed(body + " ")]) {
+    const { deps, inserts, adapter } = webhookDeps();
+    const r = await http.handleWebhook("ifood", body, headers, deps);
+    assert.equal(r.status, 401);
+    assert.equal(r.after, undefined);
+    assert.deepEqual(inserts, []);
+    assert.deepEqual(adapter.calls.fetch, []);
+  }
+  // No secret configured: also 401, never "valid".
+  const { deps, inserts } = webhookDeps({ secretFor: () => undefined });
+  assert.equal((await http.handleWebhook("ifood", body, signed(body), deps)).status, 401);
+  assert.deepEqual(inserts, []);
+});
+
+test("webhook: unknown channel is 404; malformed JSON with a valid signature is 400", async () => {
+  const { deps, inserts } = webhookDeps();
+  assert.equal((await http.handleWebhook("rappi", "[]", signed("[]"), deps)).status, 404);
+  assert.equal((await http.handleWebhook("propria", "[]", signed("[]"), deps)).status, 404);
+  assert.equal((await http.handleWebhook("ifood", "{nope", signed("{nope"), deps)).status, 400);
+  assert.deepEqual(inserts, []);
+});
+
+test("webhook: duplicate delivery answers 200 both times and processes once", async () => {
+  const { deps, db, adapter } = webhookDeps();
+  const body = JSON.stringify([{ id: "w1", kind: "placed", orderId: "A" }]);
+  const first = await http.handleWebhook("ifood", body, signed(body), deps);
+  assert.equal(first.status, 200);
+  await first.after?.();
+  const second = await http.handleWebhook("ifood", body, signed(body), deps);
+  assert.equal(second.status, 200);
+  await second.after?.();
+  assert.deepEqual(adapter.calls.fetch, ["A"]);
+  assert.equal(db.orders.size, 1);
+  assert.equal(db.events.get("ifood:w1").processed, true);
+});
+
+test("webhook: answers 200 once stored even when processing fails; the event stays for reconcile", async () => {
+  const { deps, db, adapter } = webhookDeps();
+  adapter.state.failFetch = true;
+  db.createPlatformOrder = async () => {
+    throw new Error("db down");
+  };
+  const body = JSON.stringify([{ id: "w2", kind: "placed", orderId: "B" }, { id: "w3", kind: "cancelled", orderId: "Z" }]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  assert.equal(r.status, 200);
+  await r.after(); // never throws
+  assert.equal(db.events.get("ifood:w2").processed, false);
+  assert.equal(db.events.get("ifood:w3").processed, false);
+});
+
+test("webhook: a store failure throws so the route answers 500 and the platform retries", async () => {
+  const { deps, db } = webhookDeps();
+  db.insertEvents = async () => {
+    throw new Error("db down");
+  };
+  const body = JSON.stringify([{ id: "w4", kind: "placed", orderId: "C" }]);
+  await assert.rejects(() => http.handleWebhook("ifood", body, signed(body), deps));
+});
+
+test("webhook: processing stops starting events after the 20 s budget", async () => {
+  let t = Date.parse("2026-12-18T12:00:00.000Z");
+  const { deps, db, adapter } = webhookDeps({ now: () => new Date(t) });
+  const fetch = adapter.fetchOrder;
+  adapter.fetchOrder = async (id) => {
+    t += 15_000;
+    return fetch(id);
+  };
+  const body = JSON.stringify(["A", "B", "C"].map((o, i) => ({ id: "b" + i, kind: "placed", orderId: o })));
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  await r.after();
+  assert.deepEqual(adapter.calls.fetch, ["A", "B"]); // started at 0 s and 15 s; 30 s is past 20 s
+  assert.equal(db.events.get("ifood:b2").processed, false);
+});
+
+test("reconcile route: wrong or missing secret is 401 and runs nothing", async () => {
+  let runs = 0;
+  const deps = (secret) => ({
+    secret,
+    run: async () => {
+      runs++;
+      return { autoAccepted: 1, outbox: { sent: 2, failed: 1 }, reconciled: 3, errors: ["x"] };
+    },
+    purge: async () => 7,
+  });
+  for (const [header, secret] of [[null, "cron-s"], ["Bearer nope", "cron-s"], ["cron-s", "cron-s"], ["Bearer ", undefined], ["Bearer undefined", undefined]]) {
+    assert.equal((await http.handleReconcile(header, deps(secret))).status, 401, String(header));
+  }
+  assert.equal(runs, 0);
+  const ok = await http.handleReconcile("Bearer cron-s", deps("cron-s"));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, { autoAccepted: 1, sent: 2, failed: 1, reconciled: 3, purged: 7, errors: 1 });
+  assert.equal(runs, 1);
+});
+
+test("marketplace error messages and plan feature", () => {
+  const { apiErrorMessages } = load("src/lib/client-api.ts");
+  assert.equal(apiErrorMessages.STORE_NOT_LINKED, "Esta loja não está vinculada ao Fome Play.");
+  assert.equal(apiErrorMessages.STORE_IN_USE, "Esta loja já está vinculada a outro restaurante.");
+  assert.equal(apiErrorMessages.MARKETPLACE_REJECTED, "A plataforma recusou a operação. Atualize o pedido e tente de novo.");
+  assert.equal(apiErrorMessages.MARKETPLACE_UNAVAILABLE, "A plataforma não respondeu. Tente de novo em instantes.");
+  assert.equal(
+    apiErrorMessages.STORE_NOT_AUTHORIZED,
+    "O Fome Play ainda não tem acesso a esta loja. Autorize o Fome Play no portal do parceiro e tente de novo.",
+  );
+  assert.equal(load("src/lib/plans.ts").FEATURES.marketplace_orders, "profissional");
+});

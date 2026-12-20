@@ -767,5 +767,115 @@ await ok("rejected outbox sends give up after 3 attempts, unavailable after 20",
   await db.query("select marketplace_outbox_done($1,null)", [row2.id]);
 });
 
+// --- Task 7: board-side close, retry_sync, per-order claim, failed imports ---
+const openRows = async (id) =>
+  (await db.query("select id,attempts,next_attempt_at<=now() due,next_attempt_at='infinity'::timestamptz dead,last_error from marketplace_outbox where order_id=$1 and done_at is null order by created_at", [id])).rows;
+async function failRow(rowId, error = "Falha", rejected = false) {
+  await root();
+  await db.query("update marketplace_outbox set next_attempt_at=now() where id=$1", [rowId]);
+  await db.query("select * from marketplace_claim_outbox(1000,(select order_id from marketplace_outbox where id=$1))", [rowId]);
+  await db.query("select marketplace_outbox_done($1,$2,$3)", [rowId, error, rejected]);
+}
+
+await ok("board cancel or refuse of a platform order closes its outbox and clears sync_error", async () => {
+  const r = await createPlatform(platformOrder());
+  const other = await createPlatform(platformOrder());
+  const [row] = await openRows(r.id);
+  await failRow(row.id, "Plataforma fora do ar");
+  const [otherRow] = await openRows(other.id);
+  await failRow(otherRow.id, "Outro erro");
+  assert.equal((await orderRow(r.id)).sync_error, "Plataforma fora do ar");
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','cancelado','Cliente desistiu')", [a, r.id]);
+  await root();
+  assert.deepEqual(await openRows(r.id), []);
+  assert.equal((await orderRow(r.id)).sync_error, null);
+  // Other orders keep their queue.
+  assert.equal((await openRows(other.id)).length, 1);
+  assert.equal((await orderRow(other.id)).sync_error, "Outro erro");
+
+  // Refusing a waiting order closes given-up rows too.
+  const w = await createPlatform(platformOrder());
+  await setStatus(w.id, "aguardando_aceite", ",sync_error='Recusado pela plataforma'");
+  await db.query("update marketplace_outbox set next_attempt_at='infinity',last_error='Recusado pela plataforma' where order_id=$1", [w.id]);
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'aguardando_aceite','recusado','Sem entregador')", [a, w.id]);
+  await root();
+  assert.deepEqual(await openRows(w.id), []);
+  assert.equal((await orderRow(w.id)).sync_error, null);
+  assert.equal((await orderRow(w.id)).status, "recusado");
+
+  // Own orders: cancel unchanged, sync_error untouched.
+  const own = await insertOrder({ guestId: await guest() });
+  await setStatus(own, "recebido", ",sync_error=null");
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','cancelado','Cliente desistiu')", [a, own]);
+  await root();
+  const ownRow = await orderRow(own);
+  assert.equal(ownRow.status, "cancelado");
+  assert.equal(ownRow.cancellation_reason, "Cliente desistiu");
+  assert.equal(ownRow.sync_error, null);
+  await db.query("select marketplace_outbox_done($1,null)", [otherRow.id]);
+});
+
+await ok("retry helper makes one order's failed and given-up rows due with fresh attempts", async () => {
+  const r = await createPlatform(platformOrder());
+  const other = await createPlatform(platformOrder());
+  const [row] = await openRows(r.id);
+  for (let i = 0; i < 3; i++) await failRow(row.id, "Recusado", true);
+  assert.equal((await openRows(r.id))[0].dead, true);
+  const [otherRow] = await openRows(other.id);
+  await failRow(otherRow.id, "Outro");
+  // A row already sent stays sent.
+  await db.query("insert into marketplace_outbox(restaurant_id,order_id,channel,action,done_at) values($1,$2,'ifood','start_preparation',now())", [a, r.id]);
+  await root();
+  assert.equal((await db.query("select marketplace_retry_outbox($1,$2) n", [b, r.id])).rows[0].n, 0); // other restaurant
+  assert.equal((await db.query("select marketplace_retry_outbox($1,$2) n", [a, r.id])).rows[0].n, 1);
+  const [after] = await openRows(r.id);
+  assert.equal(after.attempts, 0);
+  assert.equal(after.due, true);
+  assert.equal(after.dead, false);
+  assert.equal(after.last_error, "Recusado"); // still shown until it is really sent
+  assert.equal((await db.query("select count(*)::int n from marketplace_outbox where order_id=$1 and done_at is not null", [r.id])).rows[0].n, 1);
+  const untouched = (await openRows(other.id))[0];
+  assert.equal(untouched.attempts, 1);
+  assert.equal(untouched.due, false);
+  // The claim can be limited to that order.
+  await db.query("update marketplace_outbox set next_attempt_at=now() where id=$1", [otherRow.id]);
+  const claimed = (await db.query("select * from marketplace_claim_outbox(1000,$1)", [r.id])).rows;
+  assert.deepEqual(claimed.map((x) => x.id), [row.id]);
+  assert.equal((await openRows(other.id))[0].due, true);
+  await login(ownerA);
+  await rejects(() => db.query("select marketplace_retry_outbox($1,$2)", [a, r.id]), "permission denied");
+  await root();
+  await db.query("select marketplace_outbox_done($1,null)", [row.id]);
+  await db.query("select marketplace_outbox_done($1,null)", [otherRow.id]);
+});
+
+await ok("marketplace_status counts placed events that could not be imported", async () => {
+  await root();
+  const failed = async () =>
+    (await db.query("select marketplace_status($1) r", [a])).rows[0].r.find((s) => s.channel === "ifood").failed_orders;
+  // marketplace_status checks membership, so read it as the owner.
+  const asOwner = async () => {
+    await login(ownerA);
+    const n = await failed();
+    await root();
+    return n;
+  };
+  const before = await asOwner();
+  await db.query(
+    `insert into marketplace_events(channel,external_event_id,external_store_id,restaurant_id,kind,payload,processed_at,error)
+     values('ifood','fail-1','st-1',$1,'placed','{"externalOrderId":"gone-1"}',now(),'Pedido inválido'),
+           ('ifood','fail-old','st-1',$1,'placed','{"externalOrderId":"gone-2"}',now(),'Pedido inválido')`,
+    [a],
+  );
+  await db.query("update marketplace_events set received_at=now()-interval '2 days' where external_event_id='fail-old'");
+  assert.equal(await asOwner(), before + 1);
+  // Imported later (e.g. by hand or a retry): no longer counted.
+  await createPlatform(platformOrder({ externalId: "gone-1" }));
+  assert.equal(await asOwner(), before);
+});
+
 await root();
 console.log(`${count} marketplace DB tests passed`);
