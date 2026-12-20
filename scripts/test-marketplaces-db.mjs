@@ -1019,7 +1019,7 @@ await ok("a refused restaurant cancel clears the pending marker and flags the re
   assert.equal((await orderRow(r.id)).cancel_request, null);
 });
 
-await ok("a pending refusal is never auto-accepted; stale pending cancels resolve on reconcile", async () => {
+await ok("a pending refusal is never auto-accepted and a stale request stays pending", async () => {
   await db.query("update restaurants set auto_accept_orders=false where id=$1", [a]);
   const waiting = platformOrder({ createdAt: minutesAgo(7) });
   const w = await createPlatform(waiting);
@@ -1035,26 +1035,91 @@ await ok("a pending refusal is never auto-accepted; stale pending cancels resolv
   assert.ok(!(await db.query("select * from marketplace_due_auto_accept(1000,$1) id", [b])).rows.some((x) => x.id === w.id));
   await platformEvent(waiting.externalId, "merchant_cancel_requested", "Sem estoque");
 
-  const fresh = platformOrder();
-  const f = await createPlatform(fresh);
-  await platformEvent(fresh.externalId, "merchant_cancel_requested", "Loja fechando");
-  const resolve = async (rest) => (await db.query("select marketplace_resolve_stale_cancels($1) n", [rest])).rows[0].n;
-  assert.equal(await resolve(a), 0); // too recent
-  await db.query(
-    "update orders set cancel_request=jsonb_set(cancel_request,'{requested_at}',to_jsonb(now()-interval '16 minutes')) where id = any($1)",
-    [[w.id, f.id]],
-  );
-  assert.equal(await resolve(b), 0); // other restaurant
-  assert.equal(await resolve(a), 2);
-  for (const [id, reason] of [[w.id, "Sem estoque"], [f.id, "Loja fechando"]]) {
-    const o = await orderRow(id);
-    assert.equal(o.status, "cancelado");
-    assert.equal(o.cancellation_reason, reason);
-  }
-  assert.equal(await resolve(a), 0);
-  await login(ownerA);
-  await rejects(() => db.query("select marketplace_resolve_stale_cancels($1)", [a]), "permission denied");
+  // A stale request stays pending: nothing in SQL cancels without the platform.
+  await db.query("update orders set cancel_request=jsonb_set(cancel_request,'{requested_at}',to_jsonb(now()-interval '40 minutes')) where id=$1", [w.id]);
+  const src = (await db.query("select string_agg(prosrc,' ') s from pg_proc where proname like 'marketplace%' or proname='apply_platform_event'")).rows[0].s;
+  assert.ok(!src.includes("resolve_stale"), "no local auto-cancel");
+  assert.equal((await db.query("select count(*)::int n from pg_proc where proname='marketplace_resolve_stale_cancels'")).rows[0].n, 0);
+  const o = await orderRow(w.id);
+  assert.equal(o.status, "aguardando_aceite");
+  assert.equal(o.cancel_request.kind, "merchant");
+});
+
+await ok("stale request: 'Foi cancelado' cancels with the staff actor; 'Seguir com o pedido' clears it with an audit row", async () => {
   await root();
+  const gone = platformOrder();
+  const g = await createPlatform(gone);
+  await db.query("select apply_platform_event('ifood',$1,'merchant_cancel_requested','Loja fechando','{}',$2)", [gone.externalId, ownerA]);
+  await db.query("update orders set cancel_request=jsonb_set(cancel_request,'{requested_at}',to_jsonb(now()-interval '20 minutes')) where id=$1", [g.id]);
+  // "Foi cancelado" = the route's service-role call with the staff member as actor.
+  await db.query("select apply_platform_event('ifood',$1,'cancelled','Loja fechando','{}',$2)", [gone.externalId, ownerA]);
+  assert.equal((await orderRow(g.id)).status, "cancelado");
+  assert.deepEqual(await cancelEvent(g.id), [{ status: "cancelado", actor_kind: "equipe", actor_id: ownerA, reason: "Loja fechando" }]);
+
+  const keep = platformOrder();
+  const k = await createPlatform(keep);
+  await platformEvent(keep.externalId, "merchant_cancel_requested", "Sem entregador");
+  // Other restaurant's owner: refused; own orders and orders without a request: refused.
+  await login(ownerB);
+  await rejects(() => db.query("select marketplace_keep_order($1,$2)", [b, k.id]), "NOT_FOUND");
+  await rejects(() => db.query("select marketplace_keep_order($1,$2)", [a, k.id]), "FORBIDDEN");
+  await root();
+  const own = await insertOrder({ guestId: await guest() });
+  const plain = await createPlatform(platformOrder());
+  await login(ownerA);
+  await rejects(() => db.query("select marketplace_keep_order($1,$2)", [a, own]), "NOT_FOUND");
+  await rejects(() => db.query("select marketplace_keep_order($1,$2)", [a, plain.id]), "STALE_ORDER");
+  const res = (await db.query("select marketplace_keep_order($1,$2) r", [a, k.id])).rows[0].r;
+  assert.deepEqual(res, { id: k.id, status: "recebido", cleared: "merchant" });
+  await root();
+  const after = await orderRow(k.id);
+  assert.equal(after.status, "recebido");
+  assert.equal(after.cancel_request, null);
+  const audit = (await db.query("select status,actor_kind,actor_id,reason from order_status_events where order_id=$1 and reason like 'Cancelamento sem resposta%'", [k.id])).rows;
+  assert.deepEqual(audit, [{ status: "recebido", actor_kind: "equipe", actor_id: ownerA, reason: "Cancelamento sem resposta da plataforma: pedido segue" }]);
+  // The refusal notice is dismissed the same way, without an audit row.
+  await platformEvent(keep.externalId, "merchant_cancel_requested", "De novo");
+  await platformEvent(keep.externalId, "cancel_request_closed", "Não");
+  await login(ownerA);
+  assert.equal((await db.query("select marketplace_keep_order($1,$2) r", [a, k.id])).rows[0].r.cleared, "merchant_refused");
+  await anon();
+  await rejects(() => db.query("select marketplace_keep_order($1,$2)", [a, k.id]), "permission denied");
+  await root();
+  assert.equal((await orderRow(k.id)).cancel_request, null);
+  assert.equal((await db.query("select count(*)::int n from order_status_events where order_id=$1 and reason like 'Cancelamento sem resposta%'", [k.id])).rows[0].n, 1);
+});
+
+await ok("a refusal that arrives before our request is recorded, and the request then ends refused", async () => {
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  // CARF by webhook first (no request recorded yet).
+  assert.equal((await platformEvent(order.externalId, "cancel_request_closed", "Pedido em rota")).applied, false); // hidden
+  let o = await orderRow(r.id);
+  assert.equal(o.cancel_request.kind, "merchant_refused");
+  assert.equal(o.cancel_request.early, true);
+  // Then the board route records the request: it ends refused, not pending.
+  const res = await platformEvent(order.externalId, "merchant_cancel_requested", "Falta de item");
+  assert.deepEqual(res, { id: r.id, applied: false, status: "recebido", refused: true });
+  o = await orderRow(r.id);
+  assert.equal(o.cancel_request.kind, "merchant_refused");
+  assert.equal(o.cancel_request.early, false);
+  assert.equal(o.cancel_request.reason, "Falta de item");
+  assert.equal(o.cancel_request.platform_reason, "Pedido em rota");
+  // A retry after that refusal goes pending as usual.
+  await platformEvent(order.externalId, "merchant_cancel_requested", "Falta de item");
+  assert.equal((await orderRow(r.id)).cancel_request.kind, "merchant");
+  // An early refusal older than 5 minutes does not swallow a new request.
+  const other = platformOrder();
+  const r2 = await createPlatform(other);
+  await platformEvent(other.externalId, "cancel_request_closed");
+  await db.query("update orders set cancel_request=jsonb_set(cancel_request,'{at}',to_jsonb(now()-interval '6 minutes')) where id=$1", [r2.id]);
+  await platformEvent(other.externalId, "merchant_cancel_requested", "Outro motivo");
+  assert.equal((await orderRow(r2.id)).cancel_request.kind, "merchant");
+});
+
+await ok("outbox has an index for the per-order claim check", async () => {
+  const idx = (await db.query("select indexdef from pg_indexes where indexname='marketplace_outbox_order'")).rows[0].indexdef;
+  assert.match(idx, /\(order_id, created_at\)/);
 });
 
 await ok("outbox rows of one order go out in order; given-up rows do not hold them back", async () => {

@@ -111,6 +111,8 @@ create table public.marketplace_outbox (
  foreign key (restaurant_id, order_id) references public.orders(restaurant_id, id) on delete cascade
 );
 create index marketplace_outbox_due on public.marketplace_outbox(next_attempt_at) where done_at is null;
+-- The claim's per-order ordering check (older open row of the same order).
+create index marketplace_outbox_order on public.marketplace_outbox(order_id,created_at) where done_at is null;
 
 do $$ declare t text; begin
  foreach t in array array['marketplace_links','marketplace_events','marketplace_outbox'] loop
@@ -306,10 +308,18 @@ end $$;
 --                                                         'merchant_cancel_requested', set by the board
 --                                                         route after the platform answered 2xx): the
 --                                                         order stays open, "Cancelamento solicitado";
---   {kind:'merchant_refused', reason, platform_reason, at} the platform refused that request.
+--   {kind:'merchant_refused', reason, platform_reason, at, early}
+--                                                         the platform refused that request.
 -- The platform's 'cancelled' then applies cancelado (keeping the staff reason and actor of a
 -- merchant request); 'cancel_request_closed' (iFood CARF) while a merchant request is pending
--- means the platform refused it.
+-- means the platform refused it. Nothing here ever cancels without the platform saying so: a
+-- request with no answer stays pending; after 15 minutes the board shows it as stale and staff
+-- decide (marketplace_keep_order, or "Foi cancelado" = 'cancelled' with their p_actor).
+-- Race: the platform's refusal (webhook) can commit before the board route records our request.
+-- So a CARF that finds no request at all is recorded (hidden) as merchant_refused with early=true, and a
+-- merchant_cancel_requested landing on an early refusal under 5 minutes old ends refused (the
+-- flag is consumed), not pending. A refusal seen with the request pending is not early, so a
+-- staff retry after it goes pending as usual.
 -- ASSUMPTION (confirm at iFood homologation, docs/piloto.md): CARF (CANCELLATION_REQUEST_FAILED)
 -- answers the restaurant's own requestCancellation, and CAR (CANCELLATION_REQUESTED) may be the
 -- echo of that same request, so CAR is ignored while a merchant request is pending.
@@ -345,6 +355,14 @@ begin
  v_req_kind:=existing.cancel_request->>'kind';
 
  if p_kind='merchant_cancel_requested' then
+  if v_req_kind='merchant_refused' and (existing.cancel_request->>'early')::boolean is true
+   and marketplace_ts(existing.cancel_request->>'at')>now()-interval '5 minutes' then
+   -- The platform's refusal of this very request arrived first (see the race note above).
+   update orders set cancel_request=existing.cancel_request
+     ||jsonb_build_object('early',false,'reason',coalesce(nullif(trim(coalesce(p_reason,'')),''),existing.cancel_request->>'reason'))
+   where id=existing.id;
+   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status,'refused',true);
+  end if;
   update orders set cancel_request=jsonb_build_object('kind','merchant',
     'reason',coalesce(nullif(trim(coalesce(p_reason,'')),''),'Cancelado pela loja'),'requested_at',now(),'actor_id',p_actor)
   where id=existing.id;
@@ -361,11 +379,20 @@ begin
   if v_req_kind='merchant' then
    -- The platform refused the restaurant's cancellation: the order goes on; the board alerts.
    update orders set cancel_request=jsonb_build_object('kind','merchant_refused','reason',existing.cancel_request->>'reason',
-     'platform_reason',nullif(trim(coalesce(p_reason,'')),''),'at',now())
+     'platform_reason',nullif(trim(coalesce(p_reason,'')),''),'at',now(),'early',false)
    where id=existing.id;
    return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
   end if;
-  if existing.cancel_request is null or v_req_kind is not null then
+  if existing.cancel_request is null then
+   -- No request at all: possibly our own, not yet recorded (race note above). Kept as an early
+   -- refusal, which the board does not show (it may also be a late echo of a closed customer
+   -- request); it only becomes visible if our request lands on it.
+   update orders set cancel_request=jsonb_build_object('kind','merchant_refused','reason',null,
+     'platform_reason',nullif(trim(coalesce(p_reason,'')),''),'at',now(),'early',true)
+   where id=existing.id;
+   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
+  end if;
+  if v_req_kind is not null then
    return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
   end if;
   update orders set cancel_request=null where id=existing.id;
@@ -422,22 +449,28 @@ begin
  return jsonb_build_object('id',existing.id,'applied',true,'status',v_target);
 end $$;
 
--- Reconcile fallback for a lost platform answer: a restaurant cancellation the platform took
--- (2xx) with neither its 'cancelled' nor its refusal seen after p_minutes is applied as cancelled,
--- as it was before the request became pending. The polled events normally settle it far sooner.
-create or replace function public.marketplace_resolve_stale_cancels(p_restaurant uuid,p_minutes integer default 15) returns integer
+-- Board, staff of the order's restaurant: "Seguir com o pedido" on a restaurant cancellation the
+-- platform never answered (or "Entendi" on a refusal notice). Clears the request and leaves the
+-- order as it is; clearing a pending request is recorded in order_status_events (same status,
+-- staff actor, reason), the audit trail. Platform orders only.
+create or replace function public.marketplace_keep_order(p_restaurant uuid,p_order uuid) returns jsonb
 language plpgsql security definer set search_path=public as $$
-declare r record; n integer:=0;
+declare existing orders; v_kind text;
 begin
- for r in select channel,external_id from orders
-  where restaurant_id=p_restaurant and channel<>'propria' and cancel_request->>'kind'='merchant'
-   and status in ('aguardando_aceite','recebido','em_preparo','pronto','saiu_para_entrega')
-   and marketplace_ts(cancel_request->>'requested_at')<=now()-make_interval(mins=>greatest(coalesce(p_minutes,15),1))
-  order by id limit 50 loop
-  if (public.apply_platform_event(r.channel,r.external_id,'cancelled',null,'{}'::jsonb,null)->>'applied')::boolean then n:=n+1; end if;
- end loop;
- return n;
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ select * into existing from orders where id=p_order and restaurant_id=p_restaurant for update;
+ if not found or existing.channel='propria' then raise exception 'NOT_FOUND'; end if;
+ v_kind:=existing.cancel_request->>'kind';
+ if v_kind is null or v_kind not in ('merchant','merchant_refused') then raise exception 'STALE_ORDER'; end if;
+ update orders set cancel_request=null where id=p_order;
+ if v_kind='merchant' then
+  insert into order_status_events(restaurant_id,order_id,status,actor_id,actor_kind,reason)
+  values(p_restaurant,p_order,existing.status,auth.uid(),'equipe','Cancelamento sem resposta da plataforma: pedido segue');
+ end if;
+ return jsonb_build_object('id',p_order,'status',existing.status,'cleared',v_kind);
 end $$;
+revoke all on function public.marketplace_keep_order(uuid,uuid) from public, anon;
+grant execute on function public.marketplace_keep_order(uuid,uuid) to authenticated;
 
 do $$ declare f text; begin
  foreach f in array array['create_platform_order(text,text,jsonb)','apply_platform_event(text,text,text,text,jsonb,uuid)'] loop
@@ -659,8 +692,7 @@ end $$;
 
 do $$ declare f text; begin
  foreach f in array array['marketplace_due_auto_accept(integer,uuid)','platform_auto_accept(uuid)','marketplace_claim_reconcile(uuid)','marketplace_finish_reconcile(uuid,text)',
-   'marketplace_claim_outbox(integer,uuid,uuid)','marketplace_retry_outbox(uuid,uuid)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()',
-   'marketplace_resolve_stale_cancels(uuid,integer)'] loop
+   'marketplace_claim_outbox(integer,uuid,uuid)','marketplace_retry_outbox(uuid,uuid)','marketplace_outbox_done(uuid,text,boolean)','purge_marketplace_events()'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
   execute format('grant execute on function public.%s to service_role', f);
  end loop;

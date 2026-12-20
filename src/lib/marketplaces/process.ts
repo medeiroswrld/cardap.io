@@ -50,8 +50,6 @@ export interface MarketplaceDb {
   autoAccept(orderId: string): Promise<boolean>;
   /** Due rows, oldest first; `orderId` limits the claim to that order's rows, `restaurantId` to that restaurant's. */
   claimOutbox(limit: number, orderId?: string, restaurantId?: string): Promise<OutboxJob[]>;
-  /** Applies restaurant cancellations the platform took but never answered (lost event); returns how many. */
-  resolveStaleCancels(restaurantId: string): Promise<number>;
   /** Makes an order's failed or given-up rows due now with a fresh attempt count; returns how many. */
   retryOutbox(restaurantId: string, orderId: string): Promise<number>;
   /** Shows an error on the store's link (settings card and board) until the next clean reconcile. */
@@ -346,12 +344,8 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
       errors.push(errorText(e));
     }
   }
-  // A restaurant cancellation the platform took but never answered (both events lost).
-  try {
-    await deps.db.resolveStaleCancels(restaurantId);
-  } catch (e) {
-    errors.push(errorText(e));
-  }
+  // A restaurant cancellation the platform never answered is never closed here without the
+  // platform's own event: the board shows it as stale after 15 minutes and staff decide.
   out.error = errors.length > 0 ? [...new Set(errors)].join("; ") : null;
   try {
     await deps.db.finishReconcile(restaurantId, out.error);
@@ -596,9 +590,6 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         payload: r.payload,
         externalId: externalOf.get(r.order_id) ?? null,
       }));
-    },
-    async resolveStaleCancels(restaurantId) {
-      return Number(await rpc<number>("marketplace_resolve_stale_cancels", { p_restaurant: restaurantId })) || 0;
     },
     async retryOutbox(restaurantId, orderId) {
       return Number(await rpc<number>("marketplace_retry_outbox", { p_restaurant: restaurantId, p_order: orderId })) || 0;

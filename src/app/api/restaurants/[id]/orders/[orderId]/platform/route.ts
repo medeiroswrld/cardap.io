@@ -89,6 +89,10 @@ const action = z.discriminatedUnion("action", [
   }),
   z.object({ action: z.literal("answer_cancel"), accept: z.boolean() }),
   z.object({ action: z.literal("retry_sync") }),
+  // A restaurant cancellation the platform never answered: staff checked the portal.
+  z.object({ action: z.literal("confirm_cancelled") }),
+  // "Seguir com o pedido" (pending request) or "Entendi" (refusal notice): clears the request.
+  z.object({ action: z.literal("keep_order") }),
 ]);
 
 async function handlePOST(request: Request, { params }: Context) {
@@ -116,6 +120,20 @@ async function handlePOST(request: Request, { params }: Context) {
       const data = body.accept
         ? await applyPlatform(order, "cancelled", order.cancel_request.reason || "Cancelamento pedido pelo cliente", user.id)
         : await applyPlatform(order, "cancel_request_closed", null, user.id);
+      return Response.json(data, { headers: noStore });
+    }
+
+    if (body.action === "confirm_cancelled") {
+      // Staff saw it cancelled on the platform's portal: applied with them as the actor.
+      if (!OPEN.includes(order.status) || order.cancel_request?.kind !== "merchant") throw new Error("STALE_ORDER");
+      const data = await applyPlatform(order, "cancelled", order.cancel_request.reason ?? null, user.id);
+      return Response.json(data, { headers: noStore });
+    }
+
+    if (body.action === "keep_order") {
+      // Member-scoped RPC (is_member, restaurant and platform checks, audit row in SQL).
+      const { data, error } = await supabase.rpc("marketplace_keep_order", { p_restaurant: id, p_order: orderId });
+      if (error) throw error;
       return Response.json(data, { headers: noStore });
     }
 
