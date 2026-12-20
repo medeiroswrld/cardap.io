@@ -132,6 +132,8 @@ export type RealOrder = {
     expires_at?: string | null;
     requested_at?: string | null;
     platform_reason?: string | null;
+    // A refusal seen before our request was recorded (hidden on the board).
+    early?: boolean | null;
   } | null;
   // Only the platform order type is kept ({ orderType }).
   external_payload?: unknown;

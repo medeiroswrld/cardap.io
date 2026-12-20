@@ -2,7 +2,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pendingCount, shouldPlayAlert } from "@/lib/order-alerts";
 import type { RealOrder } from "@/lib/connected-types";
-import { autoAcceptedIds, deadlineWarningIds, watchPlatformOrders, type PlatformNotice, type PlatformWatch } from "@/lib/order-board";
+import {
+  autoAcceptedIds,
+  deadlineWarningIds,
+  staleCancelNotices,
+  watchPlatformOrders,
+  type PlatformNotice,
+  type PlatformWatch,
+} from "@/lib/order-board";
 
 export const MUTE_KEY = "gestao:alertas:mudo";
 
@@ -61,6 +68,12 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
   // Platform orders cancelled by the platform or the customer, and refused restaurant cancellations.
   const watch = useRef<PlatformWatch | null>(null);
   const [platformNotices, setPlatformNotices] = useState<PlatformNotice[]>([]);
+  const staleSeen = useRef(new Set<string>());
+  const addNotices = useCallback(
+    (notices: PlatformNotice[]) =>
+      setPlatformNotices((prev) => [...prev.filter((n) => !notices.some((x) => x.id === n.id)), ...notices]),
+    [],
+  );
   const [enabled, setEnabled] = useState(false);
   const [muted, setMuted] = useState(() => {
     try {
@@ -112,11 +125,9 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
     const { next, notices } = watchPlatformOrders(watch.current, orders);
     watch.current = next;
     if (!notices.length) return;
-    queueMicrotask(() =>
-      setPlatformNotices((prev) => [...prev.filter((n) => !notices.some((x) => x.id === n.id)), ...notices]),
-    );
+    queueMicrotask(() => addNotices(notices));
     play(notices.map((n) => n.id), notices[0].text);
-  }, [orders, play]);
+  }, [orders, play, addNotices]);
 
   // One timer for the whole session; data refreshes do not reset the cadence.
   useEffect(() => {
@@ -135,11 +146,17 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
         // One chime for both when they land in the same tick; neither is dropped.
         if (freshAuto.length || late.length)
           play([...freshAuto, ...late], freshAuto.length ? "Aceito automaticamente" : "Prazo da plataforma acabando");
+        // A restaurant cancellation the platform has not answered in 15 minutes: once per order.
+        const stale = staleCancelNotices(orders, now, staleSeen.current);
+        if (stale.length) {
+          addNotices(stale);
+          play(stale.map((n) => n.id), stale[0].text);
+        }
       }
       play([]);
     }, TICK_MS);
     return () => clearInterval(timer);
-  }, [play]);
+  }, [play, addNotices]);
 
   const dismissAutoAccepted = useCallback(() => setAutoAccepted([]), []);
   const dismissPlatformNotice = useCallback(

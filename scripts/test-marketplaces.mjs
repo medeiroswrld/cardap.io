@@ -504,11 +504,7 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
         .slice(0, limit)
         .map((r) => ({ channel: r.channel, event: r.event }));
     },
-    staleCancels: [],
-    async resolveStaleCancels(restaurantId) {
-      this.staleCancels.push(restaurantId);
-      return 0;
-    },
+
     async createPlatformOrder(channel, storeIn, order) {
       // Like SQL: the event's store, else the order's own.
       const store = storeIn || order.storeId;
@@ -1376,19 +1372,6 @@ test("process: reconcile checks the deadline before each event", async () => {
   assert.deepEqual(adapter.calls.ack.flat().sort(), ["d1", "d2"]);
 });
 
-test("process: reconcile resolves stale restaurant cancellations", async () => {
-  const db = fakeDb();
-  await proc.reconcileRestaurant("r1", { db, adapterFor: () => fakeAdapter() });
-  assert.deepEqual(db.staleCancels, ["r1"]);
-  // A failure there ends up on the link, never thrown.
-  const broken = fakeDb();
-  broken.resolveStaleCancels = async () => {
-    throw new Error("db down");
-  };
-  const r = await proc.reconcileRestaurant("r1", { db: broken, adapterFor: () => fakeAdapter() });
-  assert.equal(r.error, "db down");
-});
-
 test("process: reconcileAll retries young pending placed events every run, whatever the claim", async () => {
   const db = fakeDb();
   db.autoAcceptOnCreate = true;
@@ -1578,4 +1561,30 @@ test("board: cancel request kinds, manual delivery and countdown announcements",
   assert.equal(warn, board.countdownAnnouncement(o, placed + 6 * 60_000)); // same text every second
   assert.match(warn, /acabando/);
   assert.match(board.countdownAnnouncement(o, placed + 9 * 60_000), /esgotado/);
+});
+
+test("board: a restaurant cancellation unanswered for 15 minutes is stale and alerts once", () => {
+  const t0 = Date.parse("2026-12-18T12:00:00.000Z");
+  const pending = W({ cancel_request: { kind: "merchant", reason: "Falta", requested_at: new Date(t0).toISOString() } });
+  assert.equal(board.isStaleCancel(pending, t0 + 14 * 60_000), false);
+  assert.equal(board.isStaleCancel(pending, t0 + 15 * 60_000), true);
+  assert.equal(board.isStaleCancel({ ...pending, status: "cancelado" }, t0 + 20 * 60_000), false);
+  assert.equal(board.isStaleCancel(W({ cancel_request: { reason: "cliente" } }), t0 + 20 * 60_000), false);
+  assert.equal(board.isStaleCancel({ ...pending, channel: "propria" }, t0 + 20 * 60_000), false);
+  assert.equal(board.isStaleCancel(W({ cancel_request: { kind: "merchant" } }), t0 + 20 * 60_000), false); // no time
+  assert.equal(board.staleCancelText(pending), "Sem resposta do iFood há 15 min — confira no portal");
+  const seen = new Set();
+  assert.deepEqual(board.staleCancelNotices([pending], t0 + 60_000, seen), []);
+  assert.deepEqual(board.staleCancelNotices([pending, W({ id: "own", channel: "propria" })], t0 + 16 * 60_000, seen), [
+    { id: "stale:w", text: "Pedido #12: Sem resposta do iFood há 15 min — confira no portal." },
+  ]);
+  assert.deepEqual(board.staleCancelNotices([pending], t0 + 17 * 60_000, seen), []); // once
+});
+
+test("board: an early refusal (seen before our request) stays hidden", () => {
+  const early = W({ cancel_request: { kind: "merchant_refused", early: true } });
+  assert.equal(board.cancelRequestKind(early), null);
+  const first = board.watchPlatformOrders(null, [W({})]);
+  assert.deepEqual(board.watchPlatformOrders(first.next, [early]).notices, []);
+  assert.equal(board.cancelRequestKind(W({ cancel_request: { kind: "merchant_refused", early: false } })), "merchant_refused");
 });

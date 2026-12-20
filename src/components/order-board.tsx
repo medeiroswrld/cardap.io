@@ -25,6 +25,7 @@ import {
   channelNames,
   columnTitle,
   countdownAnnouncement,
+  isStaleCancel,
   minutesWaiting,
   modalKind,
   onlinePaymentLabel,
@@ -34,6 +35,7 @@ import {
   platformNotices,
   planBanner,
   scheduledLabel,
+  staleCancelText,
   waitingPickupLabel,
   type BoardCourier,
   type MarketplaceLink,
@@ -111,8 +113,11 @@ export function OrderBoard({
   const [confirmReturn, setConfirmReturn] = useState<string | null>(null);
   const [platformDetail, setPlatformDetail] = useState("");
   const [platformCancel, setPlatformCancel] = useState<{ order: RealOrder; refuse: boolean } | null>(null);
-  // Ticks every second only while a platform order waits for acceptance (countdown).
-  const counting = orders.some((o) => platformChannel(o) && o.status === "aguardando_aceite");
+  // Ticks every second only while a platform order waits for acceptance (countdown) or for the
+  // platform's answer to our cancellation (stale after 15 minutes).
+  const counting = orders.some(
+    (o) => platformChannel(o) && (o.status === "aguardando_aceite" || cancelRequestKind(o) === "merchant"),
+  );
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!counting) return;
@@ -382,10 +387,35 @@ export function OrderBoard({
                         </p>
                       )}
                       {pickup && <p className="live-tag live-tag-ok">{pickup}</p>}
-                      {channel && cancelKind === "merchant" && !history && (
+                      {channel && cancelKind === "merchant" && !history && !isStaleCancel(order, now) && (
                         <p className="live-tag live-tag-warn">
                           Cancelamento solicitado ao {channelNames[channel]}
                         </p>
+                      )}
+                      {channel && cancelKind === "merchant" && !history && isStaleCancel(order, now) && (
+                        <div className="notice delivery-issue" role="alert">
+                          <p>
+                            <strong>{staleCancelText(order)}</strong>
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              aria-label={`Pedido #${order.number} foi cancelado no ${channelNames[channel]}`}
+                              onClick={() => platformPost(order, "stale-cancelled", { action: "confirm_cancelled" })}
+                            >
+                              Foi cancelado
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              aria-label={`Seguir com o pedido #${order.number}`}
+                              onClick={() => platformPost(order, "stale-keep", { action: "keep_order" })}
+                            >
+                              Seguir com o pedido
+                            </Button>
+                          </div>
+                        </div>
                       )}
                       {channel && cancelKind === "merchant_refused" && !history && (
                         <div className="notice delivery-issue">
@@ -393,6 +423,16 @@ export function OrderBoard({
                             <strong>O {channelNames[channel]} recusou o cancelamento.</strong>
                             {order.cancel_request?.platform_reason && ` ${order.cancel_request.platform_reason}`}
                           </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              aria-label={`Dispensar a recusa do cancelamento do pedido #${order.number}`}
+                              onClick={() => platformPost(order, "refused-ok", { action: "keep_order" })}
+                            >
+                              Entendi
+                            </Button>
+                          </div>
                         </div>
                       )}
                       {channel && cancelKind === "customer" && order.cancel_request && !history && (

@@ -221,8 +221,39 @@ export type CancelRequestKind = "customer" | "merchant" | "merchant_refused";
 export function cancelRequestKind(order: CancelOrder): CancelRequestKind | null {
   if (!platformChannel(order) || !order.cancel_request) return null;
   const kind = order.cancel_request.kind;
+  // An early refusal (the platform's answer seen before any request of ours) stays hidden.
+  if (kind === "merchant_refused" && (order.cancel_request as { early?: unknown }).early === true) return null;
   if (kind === "merchant" || kind === "merchant_refused") return kind;
   return kind ? null : "customer";
+}
+
+// A restaurant cancellation with no platform answer after 15 minutes. Nothing closes it on its
+// own (SQL never cancels without the platform): staff check the portal and decide on the card.
+export const STALE_CANCEL_MS = 15 * 60_000;
+type StaleOrder = CancelOrder & {
+  id: string;
+  number: number | string;
+  status: string;
+  cancel_request?: (CancelOrder["cancel_request"] & { requested_at?: string | null }) | null;
+};
+export function isStaleCancel(order: StaleOrder, now: number) {
+  if (cancelRequestKind(order) !== "merchant" || !OPEN_STATUSES.has(order.status)) return false;
+  const at = Date.parse(order.cancel_request?.requested_at ?? "");
+  return Number.isFinite(at) && now - at >= STALE_CANCEL_MS;
+}
+export function staleCancelText(order: StaleOrder) {
+  const channel = platformChannel(order);
+  return `Sem resposta do ${channel ? channelNames[channel] : "app"} há 15 min — confira no portal`;
+}
+// One board alert per order: `seen` holds the ids already alerted (the caller keeps it).
+export function staleCancelNotices(orders: StaleOrder[], now: number, seen: Set<string>): PlatformNotice[] {
+  const out: PlatformNotice[] = [];
+  for (const o of orders) {
+    if (seen.has(o.id) || !isStaleCancel(o, now)) continue;
+    seen.add(o.id);
+    out.push({ id: `stale:${o.id}`, text: `Pedido #${o.number}: ${staleCancelText(o)}.` });
+  }
+  return out;
 }
 
 // Delivered by the platform's courier, but the platform never concluded it: a manual way out.
