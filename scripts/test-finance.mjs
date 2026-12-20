@@ -87,9 +87,24 @@ test("platform channel labels and estimated commission", () => {
   assert.deepEqual(f.platformFeeLine({ platform_fee_cents: 8350 }), { label: "Comissão estimada", cents: 8350 });
   assert.equal(f.platformFeeLine({ platform_fee_cents: 8350 }).cents, 8350);
 });
-test("cash summary keeps platform methods out of the own-order list", () => {
+test("cash summary lists platform sales after own methods, with the commission Líquido subtracts", () => {
   const day = { day: "2026-11-18", methods: [{ method: "ifood", orders: 2, total_cents: 25000 }], other_income_cents: 0, net_cents: 25000 };
-  assert.equal(norm(f.cashSummaryText(day, "")), "Caixa 18/11 — Líquido R$ 250,00");
+  assert.equal(norm(f.cashSummaryText(day, "")), "Caixa 18/11 — iFood (pedidos) R$ 250,00 · Líquido R$ 250,00");
+  const mixed = {
+    day: "2026-11-18",
+    methods: [
+      { method: "ifood", orders: 2, total_cents: 25000, fee_cents: 5000 },
+      { method: "pix", orders: 1, total_cents: 1000 },
+      { method: "99food", orders: 1, total_cents: 2000, fee_cents: 0 },
+    ],
+    platform_fee_cents: 5000,
+    other_income_cents: 0,
+    net_cents: 23000,
+  };
+  assert.equal(
+    norm(f.cashSummaryText(mixed, "")),
+    "Caixa 18/11 — Pix R$ 10,00 · iFood (pedidos) R$ 250,00 · 99Food R$ 20,00 · Comissão estimada −R$ 50,00 · Líquido R$ 230,00",
+  );
 });
 test("platform commission input accepts 0-60 or empty", () => {
   assert.deepEqual(f.parseCommission("20"), { value: 20 });

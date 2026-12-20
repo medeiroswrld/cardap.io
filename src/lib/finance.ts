@@ -95,6 +95,7 @@ export function platformFeeLine(sales: { platform_fee_cents?: number }): { label
 }
 
 const METHOD_ORDER = ["dinheiro", "cartao", "pix", "mesa", "outro"];
+const PLATFORM_ORDER = ["ifood", "99food"];
 
 function dayMonth(day: string) {
   const [, m, d] = day.split("-");
@@ -109,7 +110,14 @@ export function cashSummaryText(day: CashDay, restaurant: string): string {
     const label = key === "mesa" ? "Mesa" : METHOD_LABELS[key];
     parts.push(`${label} ${money(found.total_cents)}`);
   }
+  // Platform sales (iFood, 99Food) and their estimated commission: Líquido already subtracts it.
+  for (const key of PLATFORM_ORDER) {
+    const found = day.methods.find((m) => m.method === key);
+    if (found) parts.push(`${METHOD_LABELS[key]} ${money(found.total_cents)}`);
+  }
   if (day.other_income_cents > 0) parts.push(`Outras ${money(day.other_income_cents)}`);
+  const commission = platformFeeLine(day);
+  if (commission) parts.push(`${commission.label} −${money(commission.cents)}`);
   parts.push(`Líquido ${money(day.net_cents)}`);
   const head = `Caixa ${dayMonth(day.day)}`;
   return `${restaurant ? `${restaurant} · ` : ""}${head} — ${parts.join(" · ")}`;

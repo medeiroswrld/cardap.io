@@ -523,6 +523,9 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     billingState={billingState}
                     autoAccepted={alerts.autoAccepted}
                     onDismissAutoAccepted={alerts.dismissAutoAccepted}
+                    timeZone={data.restaurant.timezone}
+                    platformAlerts={alerts.platformNotices}
+                    onDismissPlatformAlert={alerts.dismissPlatformNotice}
                   />
                 </>
               )}

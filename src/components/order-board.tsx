@@ -18,10 +18,13 @@ import {
   boardColumns,
   boardNextAction,
   busyCourierIds,
+  cancelRequestKind,
   canDispatch,
+  canMarkDelivered,
   canUnassign,
   channelNames,
   columnTitle,
+  countdownAnnouncement,
   minutesWaiting,
   modalKind,
   onlinePaymentLabel,
@@ -34,6 +37,7 @@ import {
   waitingPickupLabel,
   type BoardCourier,
   type MarketplaceLink,
+  type PlatformNotice,
 } from "@/lib/order-board";
 import type { Plan } from "@/lib/plans";
 import { whatsappConfirmationLink } from "@/lib/online-order";
@@ -47,6 +51,7 @@ import { useCourierAlerts } from "./couriers/use-courier-alerts";
 import { PlatformCancelDialog, platformError } from "./platform-cancel-dialog";
 
 const NO_LINKS: MarketplaceLink[] = [];
+const NO_NOTICES: PlatformNotice[] = [];
 
 type Change = (
   order: RealOrder,
@@ -69,6 +74,9 @@ export function OrderBoard({
   billingState = "ativo",
   autoAccepted = [],
   onDismissAutoAccepted,
+  timeZone,
+  platformAlerts = NO_NOTICES,
+  onDismissPlatformAlert,
 }: {
   orders: RealOrder[];
   busy: boolean;
@@ -85,6 +93,11 @@ export function OrderBoard({
   billingState?: string;
   autoAccepted?: string[];
   onDismissAutoAccepted?: () => void;
+  // Restaurant timezone (scheduled times); the browser's when absent.
+  timeZone?: string;
+  // Platform cancellations and refused cancellations seen while the board is open.
+  platformAlerts?: PlatformNotice[];
+  onDismissPlatformAlert?: (id: string) => void;
 }) {
   const [selected, setSelected] = useState<RealOrder | null>(null);
   const [status, setStatus] = useState<OrderStatus>("em_preparo");
@@ -103,6 +116,8 @@ export function OrderBoard({
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!counting) return;
+    // Resuming after a pause: start from the real time, not the last tick.
+    queueMicrotask(() => setNow(Date.now()));
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [counting]);
@@ -209,6 +224,20 @@ export function OrderBoard({
           )}
         </div>
       )}
+      {platformAlerts.length > 0 && (
+        <div role="alert" className="platform-notices">
+          {platformAlerts.map((n) => (
+            <div key={n.id} className="notice delivery-issue">
+              <p>{n.text}</p>
+              {onDismissPlatformAlert && (
+                <Button variant="ghost" onClick={() => onDismissPlatformAlert(n.id)} aria-label={`Dispensar aviso: ${n.text}`}>
+                  Entendi
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       {notice && (
         <div role="alert" className="notice">
           <p>{notice}</p>
@@ -230,7 +259,8 @@ export function OrderBoard({
                   const online = order.fulfillment !== "mesa";
                   const channel = platformChannel(order);
                   const badge = platformBadge(order);
-                  const scheduled = scheduledLabel(order);
+                  const scheduled = scheduledLabel(order, timeZone);
+                  const cancelKind = cancelRequestKind(order);
                   const typeLabel = originalTypeLabel(order);
                   const countdown = acceptCountdown(order, now);
                   const pickup = waitingPickupLabel(order);
@@ -268,12 +298,19 @@ export function OrderBoard({
                       </div>
                       {scheduled && <p className="status-pill">{scheduled}</p>}
                       {countdown && (
-                        <p
-                          className={`live-tag ${countdown.state === "ok" ? "" : "live-tag-danger"}`}
-                          role={countdown.state === "ok" ? undefined : "alert"}
-                        >
-                          {countdown.label}
-                        </p>
+                        <>
+                          <p
+                            className={`live-tag ${countdown.state === "ok" ? "" : "live-tag-danger"}`}
+                            role="timer"
+                            aria-live="off"
+                          >
+                            {countdown.label}
+                          </p>
+                          {/* Changes only with the state (ok, warning, expired), so it is announced once each. */}
+                          <span className="sr-only" role="status">
+                            {countdownAnnouncement(order, now)}
+                          </span>
+                        </>
                       )}
                       {channel && order.auto_accepted && order.status === "recebido" && (
                         <p className="live-tag live-tag-warn">Aceito automaticamente</p>
@@ -345,7 +382,20 @@ export function OrderBoard({
                         </p>
                       )}
                       {pickup && <p className="live-tag live-tag-ok">{pickup}</p>}
-                      {channel && order.cancel_request && !history && (
+                      {channel && cancelKind === "merchant" && !history && (
+                        <p className="live-tag live-tag-warn">
+                          Cancelamento solicitado ao {channelNames[channel]}
+                        </p>
+                      )}
+                      {channel && cancelKind === "merchant_refused" && !history && (
+                        <div className="notice delivery-issue">
+                          <p>
+                            <strong>O {channelNames[channel]} recusou o cancelamento.</strong>
+                            {order.cancel_request?.platform_reason && ` ${order.cancel_request.platform_reason}`}
+                          </p>
+                        </div>
+                      )}
+                      {channel && cancelKind === "customer" && order.cancel_request && !history && (
                         <div className="notice delivery-issue" role="alert">
                           <p>
                             <strong>Cliente pediu para cancelar</strong>
@@ -355,6 +405,7 @@ export function OrderBoard({
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
+                              aria-label={`Aceitar o cancelamento do pedido #${order.number}`}
                               onClick={() => platformPost(order, "answer-yes", { action: "answer_cancel", accept: true })}
                             >
                               Aceitar
@@ -362,6 +413,7 @@ export function OrderBoard({
                             <Button
                               variant="ghost"
                               disabled={busy || !!acting}
+                              aria-label={`Recusar o cancelamento do pedido #${order.number}`}
                               onClick={() => platformPost(order, "answer-no", { action: "answer_cancel", accept: false })}
                             >
                               Recusar
@@ -378,6 +430,7 @@ export function OrderBoard({
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
+                              aria-label={`Tentar sincronizar de novo o pedido #${order.number}`}
                               onClick={() => platformPost(order, "sync", { action: "retry_sync" })}
                             >
                               Tentar de novo
@@ -406,6 +459,7 @@ export function OrderBoard({
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
+                              aria-label={`Tentar de novo a entrega do pedido #${order.number}`}
                               onClick={() =>
                                 void act(`retry:${order.id}`, async () => {
                                   await requestJson(
@@ -500,7 +554,7 @@ export function OrderBoard({
                               Desfazer
                             </Button>
                           )}
-                          {next && (
+                          {next && !(cancelKind === "merchant" && order.status === "aguardando_aceite") && (
                             <Button
                               variant={dispatchable ? "outline" : "default"}
                               disabled={busy}
@@ -509,13 +563,24 @@ export function OrderBoard({
                               {next.label}
                             </Button>
                           )}
-                          {order.status === "aguardando_aceite" && (
+                          {order.status === "aguardando_aceite" && cancelKind !== "merchant" && (
                             <Button
                               variant="outline"
                               disabled={busy}
+                              aria-label={`Recusar o pedido #${order.number}`}
                               onClick={() => open(order, "recusado")}
                             >
                               Recusar
+                            </Button>
+                          )}
+                          {canMarkDelivered(order) && (
+                            <Button
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={`Marcar o pedido #${order.number} como entregue`}
+                              onClick={() => open(order, "entregue")}
+                            >
+                              Marcar como entregue
                             </Button>
                           )}
                           {online &&
@@ -541,7 +606,7 @@ export function OrderBoard({
                                 </a>
                               </Button>
                             )}
-                          {canCancel(order.status) && !issue && (
+                          {canCancel(order.status) && !issue && cancelKind !== "merchant" && (
                             <Button
                               variant="ghost"
                               disabled={busy}

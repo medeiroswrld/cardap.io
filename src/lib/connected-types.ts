@@ -124,8 +124,16 @@ export type RealOrder = {
   external_created_at?: string | null;
   auto_accepted?: boolean;
   sync_error?: string | null;
-  cancel_request?: { reason?: string | null; expires_at?: string | null } | null;
-  // Raw platform order (orderType etc.).
+  // No kind: the customer asked the platform to cancel. kind 'merchant': the restaurant's request
+  // waits for the platform; 'merchant_refused': the platform refused it (platform_reason).
+  cancel_request?: {
+    kind?: "merchant" | "merchant_refused" | null;
+    reason?: string | null;
+    expires_at?: string | null;
+    requested_at?: string | null;
+    platform_reason?: string | null;
+  } | null;
+  // Only the platform order type is kept ({ orderType }).
   external_payload?: unknown;
   // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
   run_id?: string | null;

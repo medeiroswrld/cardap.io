@@ -52,3 +52,12 @@ test("table orders may leave name and WhatsApp blank; pickup still needs both", 
   assert.ok(!orderPayload.safeParse(pickup).success);
   assert.ok(orderPayload.safeParse({ ...pickup, name: "Ana", phone: "15999999999" }).success);
 });
+
+test("courier contact: platform localizer shown apart, links use only the number", () => {
+  const { contactPhone } = loader()("src/lib/phone.ts");
+  assert.deepEqual(contactPhone("0800 705 0505 ID: 12345678"), { tel: "08007050505", whatsapp: null, localizer: "12345678" });
+  assert.deepEqual(contactPhone("(11) 98888-7777 ID: 42"), { tel: "+5511988887777", whatsapp: "5511988887777", localizer: "42" });
+  // Own orders: unchanged links.
+  assert.deepEqual(contactPhone("11988887777"), { tel: "+5511988887777", whatsapp: "5511988887777", localizer: null });
+  assert.deepEqual(contactPhone(""), { tel: null, whatsapp: null, localizer: null });
+});
