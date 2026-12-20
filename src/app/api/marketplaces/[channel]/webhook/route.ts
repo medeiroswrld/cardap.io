@@ -1,6 +1,6 @@
 import { withRequestLogging } from "@/lib/observability/logger";
 import { apiError, noStore } from "@/lib/server-security";
-import { handleWebhook } from "@/lib/marketplaces/http";
+import { bodyTooLarge, handleWebhook } from "@/lib/marketplaces/http";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 import type { Channel } from "@/lib/marketplaces/types";
 
@@ -13,6 +13,9 @@ const secretFor = (channel: Channel) =>
 async function handlePOST(request: Request, { params }: Context) {
   try {
     const { channel } = await params;
+    // Refuse a declared oversized body before reading it; handleWebhook checks the read size too.
+    if (bodyTooLarge(request.headers))
+      return Response.json({ error: "PAYLOAD_TOO_LARGE" }, { status: 413, headers: noStore });
     // The signature covers the exact bytes sent, so read the raw text before any parsing.
     const rawBody = await request.text();
     const result = await handleWebhook(channel, rawBody, request.headers, { ...marketplaceDeps(), secretFor });

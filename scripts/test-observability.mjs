@@ -520,6 +520,8 @@ test("marketplace routes are allowlisted and marketplace codes map to statuses",
     STORE_NOT_AUTHORIZED: 400,
     MARKETPLACE_REJECTED: 409,
     MARKETPLACE_UNAVAILABLE: 503,
+    PLATFORM_ORDER_ACTION: 409,
+    PAYLOAD_TOO_LARGE: 413,
   };
   for (const [code, status] of Object.entries(expected))
     assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);

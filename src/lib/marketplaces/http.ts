@@ -28,6 +28,24 @@ export type WebhookDeps = {
 // placeholder until its partner docs are available (Task 11).
 const SIGNATURE_HEADER: Record<Channel, string> = { ifood: "x-ifood-signature", "99food": "x-99food-signature" };
 const PROCESS_BUDGET_MS = 20_000;
+export const MAX_WEBHOOK_BYTES = 256 * 1024;
+
+/** True when the declared Content-Length is over the webhook limit (checked before reading the body). */
+export function bodyTooLarge(headers: { get(name: string): string | null }): boolean {
+  const declared = Number(headers.get("content-length"));
+  return Number.isFinite(declared) && declared > MAX_WEBHOOK_BYTES;
+}
+
+/**
+ * The platform's own refusal text, for the board to show next to the generic message. Only the
+ * text the adapter kept (already scrubbed of credentials), trimmed to one line of at most 300 chars.
+ */
+export function platformMessageOf(error: unknown): string | undefined {
+  const e = error as { code?: unknown; platformMessage?: unknown } | null;
+  if (!e || e.code !== "MARKETPLACE_REJECTED" || typeof e.platformMessage !== "string") return undefined;
+  const text = e.platformMessage.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300).trim();
+  return text || undefined;
+}
 
 export function isChannel(value: string): value is Channel {
   return value === "ifood" || value === "99food";
@@ -46,6 +64,10 @@ export async function handleWebhook(
   deps: WebhookDeps,
 ): Promise<HandlerResult> {
   if (!isChannel(channel)) return { status: 404, body: { error: "NOT_FOUND" } };
+  // The header may be missing or wrong (chunked bodies), so the read body is checked as well.
+  if (bodyTooLarge(headers) || Buffer.byteLength(rawBody, "utf8") > MAX_WEBHOOK_BYTES) {
+    return { status: 413, body: { error: "PAYLOAD_TOO_LARGE" } };
+  }
   const secret = deps.secretFor(channel) ?? "";
   if (!verifySignature(rawBody, headers.get(SIGNATURE_HEADER[channel]), secret, channel)) {
     return { status: 401, body: { error: "UNAUTHORIZED" } };

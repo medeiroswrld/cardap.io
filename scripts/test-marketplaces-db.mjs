@@ -785,9 +785,9 @@ await ok("board cancel or refuse of a platform order closes its outbox and clear
   const [otherRow] = await openRows(other.id);
   await failRow(otherRow.id, "Outro erro");
   assert.equal((await orderRow(r.id)).sync_error, "Plataforma fora do ar");
-  await login(ownerA);
-  await db.query("select advance_order($1,$2,'recebido','cancelado','Cliente desistiu')", [a, r.id]);
+  // apply_order_transition itself (service role) still closes the queue; end users are refused below.
   await root();
+  await db.query("select apply_order_transition($1,$2,'recebido','cancelado','Cliente desistiu',null,null,null)", [a, r.id]);
   assert.deepEqual(await openRows(r.id), []);
   assert.equal((await orderRow(r.id)).sync_error, null);
   // Other orders keep their queue.
@@ -798,9 +798,7 @@ await ok("board cancel or refuse of a platform order closes its outbox and clear
   const w = await createPlatform(platformOrder());
   await setStatus(w.id, "aguardando_aceite", ",sync_error='Recusado pela plataforma'");
   await db.query("update marketplace_outbox set next_attempt_at='infinity',last_error='Recusado pela plataforma' where order_id=$1", [w.id]);
-  await login(ownerA);
-  await db.query("select advance_order($1,$2,'aguardando_aceite','recusado','Sem entregador')", [a, w.id]);
-  await root();
+  await db.query("select apply_order_transition($1,$2,'aguardando_aceite','recusado','Sem entregador',null,null,null)", [a, w.id]);
   assert.deepEqual(await openRows(w.id), []);
   assert.equal((await orderRow(w.id)).sync_error, null);
   assert.equal((await orderRow(w.id)).status, "recusado");
@@ -875,6 +873,60 @@ await ok("marketplace_status counts placed events that could not be imported", a
   // Imported later (e.g. by hand or a retry): no longer counted.
   await createPlatform(platformOrder({ externalId: "gone-1" }));
   assert.equal(await asOwner(), before);
+});
+
+await ok("members cannot cancel or refuse platform orders; the platform path can; own orders unchanged", async () => {
+  const r = await createPlatform(platformOrder());
+  const w = await createPlatform(platformOrder());
+  await setStatus(w.id, "aguardando_aceite");
+  await login(ownerA);
+  await rejects(() => db.query("select advance_order($1,$2,'recebido','cancelado','Cliente desistiu')", [a, r.id]), "PLATFORM_ORDER_ACTION");
+  await rejects(() => db.query("select advance_order($1,$2,'aguardando_aceite','recusado','Sem entregador')", [a, w.id]), "PLATFORM_ORDER_ACTION");
+  // Other transitions of platform orders still work for members.
+  await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, r.id]);
+  await root();
+  assert.equal((await orderRow(r.id)).status, "em_preparo");
+  assert.equal((await orderRow(w.id)).status, "aguardando_aceite");
+  // Service path (after the platform accepted): cancels from any open state and closes the queue.
+  const res = await platformEvent((await orderRow(r.id)).external_id, "cancelled", "Falta de item");
+  assert.equal(res.applied, true);
+  const row = await orderRow(r.id);
+  assert.equal(row.status, "cancelado");
+  assert.equal(row.cancellation_reason, "Falta de item");
+  assert.deepEqual(await openRows(r.id), []);
+  assert.equal((await platformEvent((await orderRow(w.id)).external_id, "cancelled", "Sem entregador")).applied, true);
+  assert.equal((await orderRow(w.id)).status, "cancelado");
+  // Repeating it (e.g. the platform's own event arriving later) is a no-op.
+  assert.equal((await platformEvent(row.external_id, "cancelled", "x")).applied, false);
+  // Own orders: members still cancel and refuse.
+  const own = await insertOrder({ guestId: await guest() });
+  const ownWait = await insertOrder({ guestId: await guest() });
+  await setStatus(ownWait, "aguardando_aceite");
+  await login(ownerA);
+  await db.query("select advance_order($1,$2,'recebido','cancelado','Cliente desistiu')", [a, own]);
+  await db.query("select advance_order($1,$2,'aguardando_aceite','recusado','Sem estoque')", [a, ownWait]);
+  await root();
+  assert.equal((await orderRow(own)).status, "cancelado");
+  assert.equal((await orderRow(ownWait)).status, "recusado");
+});
+
+await ok("claim_reconcile returns false without locking when nothing is due", async () => {
+  await root();
+  const c = "19000000-0000-4000-8000-0000000000b9";
+  await db.query("insert into restaurants(id,name,slug,accepting_orders,timezone) values($1,'Casa O','mkt-z',true,'America/Sao_Paulo')", [c]);
+  const claim = async () => (await db.query("select marketplace_claim_reconcile($1) r", [c])).rows[0].r;
+  assert.equal(await claim(), false); // no links
+  await db.query("insert into marketplace_links(restaurant_id,channel,external_store_id,last_reconciled_at) values($1,'ifood','st-c',now()-interval '1 minute')", [c]);
+  // Reconciled a minute ago: not due. (PGlite has one connection, so lock waits cannot be observed;
+  // the source check at the end asserts the pre-check runs before any FOR UPDATE.)
+  assert.equal(await claim(), false);
+  await db.query("update marketplace_links set last_reconciled_at=now()-interval '6 minutes' where restaurant_id=$1", [c]);
+  assert.equal(await claim(), true);
+  assert.equal(await claim(), false); // lease taken
+  await db.query("update marketplace_links set status='desvinculado' where restaurant_id=$1", [c]);
+  assert.equal(await claim(), false);
+  const src = (await db.query("select prosrc from pg_proc where proname='marketplace_claim_reconcile'")).rows[0].prosrc;
+  assert.ok(src.indexOf("not exists") >= 0 && src.indexOf("not exists") < src.indexOf("for update"), "pre-check before any lock");
 });
 
 await root();

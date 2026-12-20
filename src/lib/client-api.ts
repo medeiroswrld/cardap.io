@@ -63,6 +63,7 @@ export const apiErrorMessages: Record<string, string> = {
     "O Fome Play ainda não tem acesso a esta loja. Autorize o Fome Play no portal do parceiro e tente de novo.",
   MARKETPLACE_REJECTED: "A plataforma recusou a operação. Atualize o pedido e tente de novo.",
   MARKETPLACE_UNAVAILABLE: "A plataforma não respondeu. Tente de novo em instantes.",
+  PLATFORM_ORDER_ACTION: "Pedidos de plataforma são cancelados pelo botão da plataforma.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };

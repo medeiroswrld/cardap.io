@@ -1059,3 +1059,61 @@ test("marketplace error messages and plan feature", () => {
   );
   assert.equal(load("src/lib/plans.ts").FEATURES.marketplace_orders, "profissional");
 });
+
+// --- Task 7 fix round 1 ---
+test("webhook: body over 256 KB is 413 by header or by actual size, and stores nothing", async () => {
+  const big = JSON.stringify([{ id: "big", kind: "placed", orderId: "A", pad: "x".repeat(256 * 1024) }]);
+  const small = JSON.stringify([{ id: "s", kind: "placed", orderId: "A" }]);
+  // Declared too large (even if the body read is small).
+  {
+    const { deps, inserts } = webhookDeps();
+    const headers = signed(small);
+    headers.set("content-length", String(256 * 1024 + 1));
+    const r = await http.handleWebhook("ifood", small, headers, deps);
+    assert.equal(r.status, 413);
+    assert.deepEqual(inserts, []);
+    assert.equal(http.bodyTooLarge(headers), true);
+  }
+  // No or lying content-length (chunked): the read body itself is checked.
+  for (const declared of [null, "10"]) {
+    const { deps, inserts } = webhookDeps();
+    const headers = signed(big);
+    if (declared) headers.set("content-length", declared);
+    const r = await http.handleWebhook("ifood", big, headers, deps);
+    assert.equal(r.status, 413);
+    assert.deepEqual(inserts, []);
+  }
+  assert.equal(http.bodyTooLarge(new Headers()), false);
+  assert.equal(http.bodyTooLarge(new Headers({ "content-length": String(256 * 1024) })), false);
+});
+
+test("platformMessageOf: only rejected errors, trimmed, bounded, no control characters", () => {
+  const rejected = (m) => Object.assign(new Error("MARKETPLACE_REJECTED"), { code: "MARKETPLACE_REJECTED", platformMessage: m });
+  assert.equal(http.platformMessageOf(rejected("  Pedido já cancelado\n")), "Pedido já cancelado");
+  assert.equal(http.platformMessageOf(rejected("a".repeat(1000))).length, 300);
+  assert.equal(http.platformMessageOf(rejected("x\u0000y")), "x y");
+  assert.equal(http.platformMessageOf(rejected("")), undefined);
+  assert.equal(http.platformMessageOf(Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE", platformMessage: "x" })), undefined);
+  assert.equal(http.platformMessageOf(new Error("boom")), undefined);
+});
+
+test("ifood: a 4xx platform message echoing the client secret or token is scrubbed", async () => {
+  const secret = "very-secret-" + Math.random();
+  const accessToken = "tok-abc-" + Math.random();
+  const adapter = ifoodMod.createIfoodAdapter({
+    fetch: async (url) =>
+      url.endsWith("/oauth/token")
+        ? res(200, { accessToken, expiresIn: 3600 })
+        : res(400, { message: `bad request ${secret} Bearer ${accessToken} cid-x` }),
+    env: { IFOOD_CLIENT_ID: "cid-x", IFOOD_CLIENT_SECRET: secret, IFOOD_API_URL: "https://api.test" },
+    now: () => 1,
+  });
+  const e = await codeOf(adapter.requestCancel("o1", "501", "Falta"));
+  assert.equal(e.code, "MARKETPLACE_REJECTED");
+  assert.ok(e.platformMessage.startsWith("bad request"));
+  for (const leak of [secret, accessToken, "cid-x"]) assert.ok(!e.platformMessage.includes(leak), e.platformMessage);
+});
+
+test("PLATFORM_ORDER_ACTION has its message", () => {
+  assert.equal(load("src/lib/client-api.ts").apiErrorMessages.PLATFORM_ORDER_ACTION, "Pedidos de plataforma são cancelados pelo botão da plataforma.");
+});

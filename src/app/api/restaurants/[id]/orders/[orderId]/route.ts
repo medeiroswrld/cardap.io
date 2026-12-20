@@ -172,10 +172,6 @@ async function handlePATCH(request: Request, { params }: Context) {
       if (rowError) throw rowError;
       return row?.channel as string | undefined;
     };
-    // A platform order is cancelled or refused only after the platform accepts it, through
-    // /orders/[orderId]/platform; never directly from the board.
-    if ((body.status === "cancelado" || body.status === "recusado") && ![undefined, "propria"].includes(await channelOf()))
-      throw new Error("STALE_ORDER");
     const { data, error } = await supabase.rpc("advance_order", {
       p_restaurant: id,
       p_order: orderId,
@@ -185,7 +181,9 @@ async function handlePATCH(request: Request, { params }: Context) {
       p_estimate: body.estimate || null,
     });
     if (error) {
-      if (errorStatus(errorCode(error)) >= 500) throw error;
+      // advance_order refuses to cancel or refuse a platform order: that goes through
+      // /orders/[orderId]/platform, after the platform accepts.
+      if (error.message === "PLATFORM_ORDER_ACTION" || errorStatus(errorCode(error)) >= 500) throw error;
       logFailure(error, "supabase.orders");
       return Response.json(
         {

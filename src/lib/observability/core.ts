@@ -113,6 +113,8 @@ export const errorCodes = [
   "STORE_NOT_AUTHORIZED",
   "MARKETPLACE_REJECTED",
   "MARKETPLACE_UNAVAILABLE",
+  "PLATFORM_ORDER_ACTION",
+  "PAYLOAD_TOO_LARGE",
   "23505",
   "42501",
   "PGRST116",
@@ -273,9 +275,11 @@ export function errorStatus(code: ErrorCode) {
       "ALREADY_SETTLED",
       "STORE_IN_USE",
       "MARKETPLACE_REJECTED",
+      "PLATFORM_ORDER_ACTION",
     ].includes(code)
   )
     return 409;
+  if (code === "PAYLOAD_TOO_LARGE") return 413;
   if (code === "ASAAS_REJECTED") return 502;
   if (code === "MARKETPLACE_UNAVAILABLE") return 503;
   if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED", "COURIER_TOKEN_INVALID"].includes(code))

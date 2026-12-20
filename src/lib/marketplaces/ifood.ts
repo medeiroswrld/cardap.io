@@ -103,6 +103,15 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       return p;
     }
 
+    // The platform text is shown on the board: never let it carry our credentials or token.
+    function scrub(text: string | undefined, headers: Record<string, string>): string | undefined {
+      if (!text) return undefined;
+      const bearer = (headers.Authorization ?? "").replace(/^Bearer /, "");
+      let out = text;
+      for (const value of [clientSecret!, clientId!, bearer]) if (value) out = out.split(value).join("[...]");
+      return out;
+    }
+
     async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false) {
       let r;
       try {
@@ -123,7 +132,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       // iFood may answer 404 for an order for a short while right after it is placed: retry later.
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
-        throw marketplaceError("MARKETPLACE_REJECTED", platformMessage(parsed));
+        throw marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(parsed), headers));
       }
       throw marketplaceError("MARKETPLACE_UNAVAILABLE");
     }

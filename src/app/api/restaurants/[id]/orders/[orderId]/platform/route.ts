@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withRequestLogging } from "@/lib/observability/logger";
 import { requireMember, serviceClient } from "@/lib/supabase/server";
 import { apiError, checkOrigin, noStore } from "@/lib/server-security";
+import { platformMessageOf } from "@/lib/marketplaces/http";
 import { getAdapter } from "@/lib/marketplaces/adapter";
 import { drainOutbox } from "@/lib/marketplaces/process";
 import { marketplaceDeps } from "@/lib/marketplaces/server";
@@ -19,6 +20,28 @@ type PlatformOrderRow = {
   cancel_request: { reason?: string | null } | null;
 };
 const OPEN = ["aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"];
+
+// Generic message as `error` (apiError); a platform refusal also carries the platform's own text.
+async function failure(error: unknown) {
+  const response = apiError(error);
+  const platformMessage = platformMessageOf(error);
+  if (!platformMessage) return response;
+  return Response.json({ ...(await response.json()), platformMessage }, { status: response.status, headers: noStore });
+}
+
+// Platform decisions (cancel accepted, customer request answered) applied by the server. Idempotent
+// and valid from any open state, so a later platform event for the same change is a no-op.
+async function applyPlatform(order: PlatformOrderRow, kind: "cancelled" | "cancel_request_closed", reason: string | null) {
+  const { data, error } = await serviceClient().rpc("apply_platform_event", {
+    p_channel: order.channel,
+    p_external_id: order.external_id,
+    p_kind: kind,
+    p_reason: reason,
+    p_payload: {},
+  });
+  if (error) throw error;
+  return data;
+}
 
 async function platformOrder(supabase: Db, id: string, orderId: string): Promise<PlatformOrderRow> {
   const { data, error } = await supabase
@@ -46,7 +69,7 @@ async function handleGET(_request: Request, { params }: Context) {
     const reasons = await getAdapter(order.channel).cancellationReasons(order.external_id);
     return Response.json({ reasons }, { headers: noStore });
   } catch (error) {
-    return apiError(error);
+    return failure(error);
   }
 }
 
@@ -70,32 +93,19 @@ async function handlePOST(request: Request, { params }: Context) {
 
     if (body.action === "cancel") {
       if (!OPEN.includes(order.status)) throw new Error("STALE_ORDER");
-      // The platform decides first; only a cancellation it accepted is applied here.
+      // The platform decides first; only a cancellation it accepted is applied here (members
+      // cannot cancel platform orders through advance_order).
       await getAdapter(order.channel).requestCancel(order.external_id, body.code, body.reason);
-      const { data, error } = await supabase.rpc("advance_order", {
-        p_restaurant: id,
-        p_order: orderId,
-        p_expected: order.status,
-        p_status: order.status === "aguardando_aceite" ? "recusado" : "cancelado",
-        p_reason: body.reason,
-        p_estimate: null,
-      });
-      if (error) throw error;
-      return Response.json(data, { headers: noStore });
+      return Response.json(await applyPlatform(order, "cancelled", body.reason), { headers: noStore });
     }
 
     if (body.action === "answer_cancel") {
       if (!OPEN.includes(order.status) || !order.cancel_request) throw new Error("STALE_ORDER");
       await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept);
       // The platform confirmed the answer: reflect it now instead of waiting for its event.
-      const { data, error } = await serviceClient().rpc("apply_platform_event", {
-        p_channel: order.channel,
-        p_external_id: order.external_id,
-        p_kind: body.accept ? "cancelled" : "cancel_request_closed",
-        p_reason: body.accept ? order.cancel_request.reason || "Cancelamento pedido pelo cliente" : null,
-        p_payload: {},
-      });
-      if (error) throw error;
+      const data = body.accept
+        ? await applyPlatform(order, "cancelled", order.cancel_request.reason || "Cancelamento pedido pelo cliente")
+        : await applyPlatform(order, "cancel_request_closed", null);
       return Response.json(data, { headers: noStore });
     }
 
@@ -112,7 +122,7 @@ async function handlePOST(request: Request, { params }: Context) {
     if (error) throw error;
     return Response.json({ retried, ...result, sync_error: data.sync_error }, { headers: noStore });
   } catch (error) {
-    return apiError(error);
+    return failure(error);
   }
 }
 

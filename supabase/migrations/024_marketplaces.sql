@@ -215,6 +215,21 @@ end $$;
 revoke all on function public.apply_order_transition(uuid,uuid,text,text,text,integer,uuid,uuid) from public,anon,authenticated;
 grant execute on function public.apply_order_transition(uuid,uuid,text,text,text,integer,uuid,uuid) to service_role;
 
+-- Staff transitions (body as in 023). A platform order is cancelled or refused only after the
+-- platform accepts it, by the server through apply_platform_event; never by a member directly.
+create or replace function public.advance_order(p_restaurant uuid,p_order uuid,p_expected text,p_status text,p_reason text default null,p_estimate integer default null) returns jsonb
+language plpgsql security definer set search_path=public as $$
+begin
+ if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
+ if p_status in ('cancelado','recusado')
+  and exists(select 1 from orders where id=p_order and restaurant_id=p_restaurant and channel<>'propria') then
+  raise exception 'PLATFORM_ORDER_ACTION';
+ end if;
+ return public.apply_order_transition(p_restaurant,p_order,p_expected,p_status,p_reason,p_estimate,auth.uid(),null);
+end $$;
+revoke all on function public.advance_order(uuid,uuid,text,text,text,integer) from public,anon;
+grant execute on function public.advance_order(uuid,uuid,text,text,text,integer) to authenticated;
+
 -- ---------------------------------------------------------------------------
 -- Platform orders (service_role only). p_order is the normalized PlatformOrder JSON
 -- (src/lib/marketplaces/types.ts); values are trusted to fit the column checks.
@@ -485,6 +500,11 @@ create or replace function public.marketplace_claim_reconcile(p_restaurant uuid)
 language plpgsql security definer set search_path=public as $$
 declare v_ok boolean;
 begin
+ -- Cheap pre-check without locks (every board poll calls this): nothing active and due, no claim.
+ if not exists(select 1 from marketplace_links where restaurant_id=p_restaurant and status<>'desvinculado'
+   and (last_reconciled_at is null or last_reconciled_at<=now()-interval '5 minutes')) then
+  return false;
+ end if;
  perform 1 from marketplace_links where restaurant_id=p_restaurant and status<>'desvinculado' order by id for update;
  if not found then return false; end if;
  select bool_and(reconciling_until is null or reconciling_until<=now())
