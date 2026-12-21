@@ -36,6 +36,7 @@ export const operations = [
   "cloudflare.upload",
   "cloudflare.status",
   "video.sync",
+  "marketplace.sync",
   "next.render",
   "next.proxy",
   "next.startup",
@@ -107,6 +108,13 @@ export const errorCodes = [
   "ALREADY_SETTLED",
   "LOCATION_THROTTLED",
   "TRACKING_NOT_IN_PLAN",
+  "STORE_NOT_LINKED",
+  "STORE_IN_USE",
+  "STORE_NOT_AUTHORIZED",
+  "MARKETPLACE_REJECTED",
+  "MARKETPLACE_UNAVAILABLE",
+  "PLATFORM_ORDER_ACTION",
+  "PAYLOAD_TOO_LARGE",
   "23505",
   "42501",
   "PGRST116",
@@ -146,6 +154,8 @@ const routes = new Set([
   "/api/courier/orders/[orderId]/finish",
   "/api/courier/locations",
   "/api/cron/purge-courier-locations",
+  "/api/cron/marketplaces-reconcile",
+  "/api/marketplaces/[channel]/webhook",
   ...[
     "catalog",
     "workspace",
@@ -183,6 +193,8 @@ const routes = new Set([
     "orders/[orderId]/delivery-issue",
     "courier-settings",
     "period",
+    "marketplaces",
+    "orders/[orderId]/platform",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);
 export function safeAction(method: string, route: string) {
@@ -261,10 +273,15 @@ export function errorStatus(code: ErrorCode) {
       "ORDER_NOT_DISPATCHABLE",
       "COURIER_BUSY",
       "ALREADY_SETTLED",
+      "STORE_IN_USE",
+      "MARKETPLACE_REJECTED",
+      "PLATFORM_ORDER_ACTION",
     ].includes(code)
   )
     return 409;
+  if (code === "PAYLOAD_TOO_LARGE") return 413;
   if (code === "ASAAS_REJECTED") return 502;
+  if (code === "MARKETPLACE_UNAVAILABLE") return 503;
   if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED", "COURIER_TOKEN_INVALID"].includes(code))
     return 401;
   if (
@@ -273,7 +290,7 @@ export function errorStatus(code: ErrorCode) {
     )
   )
     return 403;
-  if (["NOT_FOUND", "PRODUCT_NOT_FOUND", "PGRST116"].includes(code)) return 404;
+  if (["NOT_FOUND", "PRODUCT_NOT_FOUND", "STORE_NOT_LINKED", "PGRST116"].includes(code)) return 404;
   if (
     [
       "23505",
@@ -316,6 +333,7 @@ export function errorStatus(code: ErrorCode) {
       "VIDEO_UPLOAD_INCOMPLETE",
       "HUMAN_CHECK_FAILED",
       "PAIRING_CODE_INVALID",
+      "STORE_NOT_AUTHORIZED",
     ].includes(code)
   )
     return 400;

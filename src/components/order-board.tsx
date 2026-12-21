@@ -5,7 +5,6 @@ import type { RealOrder } from "@/lib/connected-types";
 import {
   canCancel,
   fulfillmentLabel,
-  nextAction,
   paymentNames,
   paysFirst,
   statusLabel,
@@ -13,17 +12,36 @@ import {
   type OrderStatus,
 } from "@/lib/order-flow";
 import {
+  acceptCountdown,
   alertLabels,
   alertsForOrder,
   boardColumns,
+  boardNextAction,
   busyCourierIds,
+  cancelRequestKind,
   canDispatch,
+  canMarkDelivered,
   canUnassign,
+  channelNames,
   columnTitle,
+  countdownAnnouncement,
+  isStaleCancel,
   minutesWaiting,
   modalKind,
+  onlinePaymentLabel,
+  originalTypeLabel,
+  platformBadge,
+  platformChannel,
+  platformNotices,
+  planBanner,
+  scheduledLabel,
+  staleCancelText,
+  waitingPickupLabel,
   type BoardCourier,
+  type MarketplaceLink,
+  type PlatformNotice,
 } from "@/lib/order-board";
+import type { Plan } from "@/lib/plans";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
 import { ApiRequestError, requestJson } from "@/lib/client-api";
@@ -32,6 +50,10 @@ import { Modal } from "./ui/dialog";
 import { OrderChoices } from "./order-choices";
 import { DispatchDialog } from "./couriers/dispatch-dialog";
 import { useCourierAlerts } from "./couriers/use-courier-alerts";
+import { PlatformCancelDialog, platformError } from "./platform-cancel-dialog";
+
+const NO_LINKS: MarketplaceLink[] = [];
+const NO_NOTICES: PlatformNotice[] = [];
 
 type Change = (
   order: RealOrder,
@@ -49,6 +71,14 @@ export function OrderBoard({
   restaurantId,
   trackingEnabled,
   onChanged,
+  marketplaceLinks = NO_LINKS,
+  plan = "profissional",
+  billingState = "ativo",
+  autoAccepted = [],
+  onDismissAutoAccepted,
+  timeZone,
+  platformAlerts = NO_NOTICES,
+  onDismissPlatformAlert,
 }: {
   orders: RealOrder[];
   busy: boolean;
@@ -59,6 +89,17 @@ export function OrderBoard({
   // Plan with courier_tracking: alerts poll /couriers/live (they play their own sound).
   trackingEnabled: boolean;
   onChanged: () => Promise<void>;
+  // iFood/99Food: link status (notices), plan and billing (fixed banner), auto-accepted order ids.
+  marketplaceLinks?: MarketplaceLink[];
+  plan?: Plan;
+  billingState?: string;
+  autoAccepted?: string[];
+  onDismissAutoAccepted?: () => void;
+  // Restaurant timezone (scheduled times); the browser's when absent.
+  timeZone?: string;
+  // Platform cancellations and refused cancellations seen while the board is open.
+  platformAlerts?: PlatformNotice[];
+  onDismissPlatformAlert?: (id: string) => void;
 }) {
   const [selected, setSelected] = useState<RealOrder | null>(null);
   const [status, setStatus] = useState<OrderStatus>("em_preparo");
@@ -70,6 +111,21 @@ export function OrderBoard({
   const [dispatching, setDispatching] = useState<RealOrder | null>(null);
   const [acting, setActing] = useState("");
   const [confirmReturn, setConfirmReturn] = useState<string | null>(null);
+  const [platformDetail, setPlatformDetail] = useState("");
+  const [platformCancel, setPlatformCancel] = useState<{ order: RealOrder; refuse: boolean } | null>(null);
+  // Ticks every second only while a platform order waits for acceptance (countdown) or for the
+  // platform's answer to our cancellation (stale after 15 minutes).
+  const counting = orders.some(
+    (o) => platformChannel(o) && (o.status === "aguardando_aceite" || cancelRequestKind(o) === "merchant"),
+  );
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!counting) return;
+    // Resuming after a pause: start from the real time, not the last tick.
+    queueMicrotask(() => setNow(Date.now()));
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [counting]);
   const { alerts } = useCourierAlerts(restaurantId, trackingEnabled);
   const loadCouriers = useCallback(async () => {
     try {
@@ -88,11 +144,14 @@ export function OrderBoard({
   async function act(key: string, run: () => Promise<void>) {
     setActing(key);
     setNotice("");
+    setPlatformDetail("");
     try {
       await run();
       await onChanged();
     } catch (err) {
-      setNotice((err as Error).message);
+      const failure = platformError(err);
+      setNotice(failure.message);
+      setPlatformDetail(failure.platformMessage ?? "");
       await onChanged();
     } finally {
       setActing("");
@@ -110,9 +169,22 @@ export function OrderBoard({
   const open = (order: RealOrder, to: OrderStatus) => {
     setError("");
     setNotice("");
+    setPlatformDetail("");
+    // Platform orders are cancelled or refused on the platform first, with its own reasons.
+    if (platformChannel(order) && (to === "cancelado" || to === "recusado")) {
+      setPlatformCancel({ order, refuse: to === "recusado" });
+      return;
+    }
     setSelected(order);
     setStatus(to);
   };
+  const platformPost = (order: RealOrder, key: string, body: unknown) =>
+    void act(`${key}:${order.id}`, async () => {
+      await requestJson(`/api/restaurants/${restaurantId}/orders/${order.id}/platform`, body);
+    });
+  const topNotices = history ? [] : platformNotices(marketplaceLinks);
+  const banner = planBanner(marketplaceLinks, plan, billingState);
+  const autoAcceptedOrders = orders.filter((o) => autoAccepted.includes(o.id));
   return (
     <>
       <div className="connected-toolbar">
@@ -125,10 +197,57 @@ export function OrderBoard({
           Tempo real com reconciliação a cada 15 segundos
         </span>
       </div>
-      {notice && (
-        <p role="alert" className="notice">
-          {notice}
+      {banner && (
+        <p role="status" className="notice">
+          {banner}
         </p>
+      )}
+      {topNotices.length > 0 && (
+        <div className="platform-notices" role="status">
+          {topNotices.map((text) => (
+            <p key={text} className="notice">
+              {text}
+            </p>
+          ))}
+        </div>
+      )}
+      {autoAcceptedOrders.length > 0 && (
+        <div role="alert" className="notice">
+          {autoAcceptedOrders.map((o) => {
+            const badge = platformBadge(o);
+            return (
+              <p key={o.id}>
+                <strong>Aceito automaticamente:</strong> pedido #{o.number}
+                {badge && ` do ${badge.name}${badge.displayId ? ` (${badge.displayId})` : ""}`}
+              </p>
+            );
+          })}
+          {onDismissAutoAccepted && (
+            <Button variant="ghost" onClick={onDismissAutoAccepted}>
+              Entendi
+            </Button>
+          )}
+        </div>
+      )}
+      {platformAlerts.length > 0 && (
+        <div role="alert" className="platform-notices">
+          {platformAlerts.map((n) => (
+            <div key={n.id} className="notice delivery-issue">
+              <p>{n.text}</p>
+              {onDismissPlatformAlert && (
+                <Button variant="ghost" onClick={() => onDismissPlatformAlert(n.id)} aria-label={`Dispensar aviso: ${n.text}`}>
+                  Entendi
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {notice && (
+        <div role="alert" className="notice">
+          <p>{notice}</p>
+          {platformDetail && <p className="platform-message">{platformDetail}</p>}
+        </div>
       )}
       <div className="kanban connected-kanban">
         {columns.map((column) => (
@@ -141,16 +260,32 @@ export function OrderBoard({
               {orders
                 .filter((o) => o.status === column)
                 .map((order) => {
-                  const next = nextAction(order.status, order.fulfillment);
+                  const next = boardNextAction(order);
                   const online = order.fulfillment !== "mesa";
+                  const channel = platformChannel(order);
+                  const badge = platformBadge(order);
+                  const scheduled = scheduledLabel(order, timeZone);
+                  const cancelKind = cancelRequestKind(order);
+                  const typeLabel = originalTypeLabel(order);
+                  const countdown = acceptCountdown(order, now);
+                  const pickup = waitingPickupLabel(order);
                   const address = order.order_addresses;
                   const dispatchable = canDispatch(order, couriers);
                   const issue = order.status === "saiu_para_entrega" ? order.delivery_issue : null;
                   const cardAlerts = alertsForOrder(alerts, order);
                   return (
-                    <article className="order-card" key={order.id}>
+                    <article
+                      className={`order-card${countdown && countdown.state !== "ok" ? " order-card-deadline" : ""}`}
+                      key={order.id}
+                    >
                       <div className="panel-heading">
                         <strong>#{order.number}</strong>
+                        {badge && (
+                          <span className="status-pill platform-badge">
+                            {badge.name}
+                            {badge.displayId && ` ${badge.displayId}`}
+                          </span>
+                        )}
                         <span className={`status-pill tone-${statusTone(order.status)}`}>
                           {statusLabel(order.status, order.fulfillment)}
                         </span>
@@ -164,7 +299,27 @@ export function OrderBoard({
                         {order.first_order && (
                           <span className="status-pill">Cliente novo</span>
                         )}
+                        {typeLabel && <span className="status-pill">{typeLabel}</span>}
                       </div>
+                      {scheduled && <p className="status-pill">{scheduled}</p>}
+                      {countdown && (
+                        <>
+                          <p
+                            className={`live-tag ${countdown.state === "ok" ? "" : "live-tag-danger"}`}
+                            role="timer"
+                            aria-live="off"
+                          >
+                            {countdown.label}
+                          </p>
+                          {/* Changes only with the state (ok, warning, expired), so it is announced once each. */}
+                          <span className="sr-only" role="status">
+                            {countdownAnnouncement(order, now)}
+                          </span>
+                        </>
+                      )}
+                      {channel && order.auto_accepted && order.status === "recebido" && (
+                        <p className="live-tag live-tag-warn">Aceito automaticamente</p>
+                      )}
                       <p>
                         {order.customer_name || "Sem nome"} ·{" "}
                         {new Date(order.created_at).toLocaleTimeString(
@@ -192,9 +347,11 @@ export function OrderBoard({
                       {online && order.payment_method && (
                         <p>
                           Pagamento:{" "}
-                          {order.payment_method === "pix" && paysFirst(order)
-                            ? "Pix (pago pelo cardápio)"
-                            : paymentNames[order.payment_method]}
+                          {order.payment_method === "online"
+                            ? onlinePaymentLabel(channel ?? "ifood")
+                            : order.payment_method === "pix" && paysFirst(order)
+                              ? "Pix (pago pelo cardápio)"
+                              : paymentNames[order.payment_method]}
                           {order.change_for_cents
                             ? ` · troco para ${money(order.change_for_cents)}`
                             : ""}
@@ -209,6 +366,7 @@ export function OrderBoard({
                               additions={item.add_ons}
                             />
                             {item.note && <small>{item.note}</small>}
+                            {item.details && <small>{item.details}</small>}
                           </li>
                         ))}
                       </ul>
@@ -227,6 +385,98 @@ export function OrderBoard({
                           <span className="live-tag">🛵 {order.courier_name}</span>
                           {order.run_status === "atribuida" && " aguardando sair"}
                         </p>
+                      )}
+                      {pickup && <p className="live-tag live-tag-ok">{pickup}</p>}
+                      {channel && cancelKind === "merchant" && !history && !isStaleCancel(order, now) && (
+                        <p className="live-tag live-tag-warn">
+                          Cancelamento solicitado ao {channelNames[channel]}
+                        </p>
+                      )}
+                      {channel && cancelKind === "merchant" && !history && isStaleCancel(order, now) && (
+                        <div className="notice delivery-issue" role="alert">
+                          <p>
+                            <strong>{staleCancelText(order)}</strong>
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              aria-label={`Pedido #${order.number} foi cancelado no ${channelNames[channel]}`}
+                              onClick={() => platformPost(order, "stale-cancelled", { action: "confirm_cancelled" })}
+                            >
+                              Foi cancelado
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              aria-label={`Seguir com o pedido #${order.number}`}
+                              onClick={() => platformPost(order, "stale-keep", { action: "keep_order" })}
+                            >
+                              Seguir com o pedido
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {channel && cancelKind === "merchant_refused" && !history && (
+                        <div className="notice delivery-issue">
+                          <p>
+                            <strong>O {channelNames[channel]} recusou o cancelamento.</strong>
+                            {order.cancel_request?.platform_reason && ` ${order.cancel_request.platform_reason}`}
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              aria-label={`Dispensar a recusa do cancelamento do pedido #${order.number}`}
+                              onClick={() => platformPost(order, "refused-ok", { action: "keep_order" })}
+                            >
+                              Entendi
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {channel && cancelKind === "customer" && order.cancel_request && !history && (
+                        <div className="notice delivery-issue" role="alert">
+                          <p>
+                            <strong>Cliente pediu para cancelar</strong>
+                            {order.cancel_request.reason && `: ${order.cancel_request.reason}`}
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              aria-label={`Aceitar o cancelamento do pedido #${order.number}`}
+                              onClick={() => platformPost(order, "answer-yes", { action: "answer_cancel", accept: true })}
+                            >
+                              Aceitar
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={busy || !!acting}
+                              aria-label={`Recusar o cancelamento do pedido #${order.number}`}
+                              onClick={() => platformPost(order, "answer-no", { action: "answer_cancel", accept: false })}
+                            >
+                              Recusar
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {channel && order.sync_error && !history && (
+                        <div className="notice delivery-issue" role="alert">
+                          <p>
+                            <strong>Não sincronizado com o {channelNames[channel]}</strong>
+                          </p>
+                          <div className="connected-order-actions">
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              aria-label={`Tentar sincronizar de novo o pedido #${order.number}`}
+                              onClick={() => platformPost(order, "sync", { action: "retry_sync" })}
+                            >
+                              Tentar de novo
+                            </Button>
+                          </div>
+                        </div>
                       )}
                       {cardAlerts.length > 0 && (
                         <p className="board-alerts">
@@ -249,6 +499,7 @@ export function OrderBoard({
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
+                              aria-label={`Tentar de novo a entrega do pedido #${order.number}`}
                               onClick={() =>
                                 void act(`retry:${order.id}`, async () => {
                                   await requestJson(
@@ -343,7 +594,7 @@ export function OrderBoard({
                               Desfazer
                             </Button>
                           )}
-                          {next && (
+                          {next && !(cancelKind === "merchant" && order.status === "aguardando_aceite") && (
                             <Button
                               variant={dispatchable ? "outline" : "default"}
                               disabled={busy}
@@ -352,16 +603,28 @@ export function OrderBoard({
                               {next.label}
                             </Button>
                           )}
-                          {order.status === "aguardando_aceite" && (
+                          {order.status === "aguardando_aceite" && cancelKind !== "merchant" && (
                             <Button
                               variant="outline"
                               disabled={busy}
+                              aria-label={`Recusar o pedido #${order.number}`}
                               onClick={() => open(order, "recusado")}
                             >
                               Recusar
                             </Button>
                           )}
+                          {canMarkDelivered(order) && (
+                            <Button
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={`Marcar o pedido #${order.number} como entregue`}
+                              onClick={() => open(order, "entregue")}
+                            >
+                              Marcar como entregue
+                            </Button>
+                          )}
                           {online &&
+                            !channel &&
                             (order.status === "aguardando_aceite" ||
                               order.status === "recebido") && (
                               <Button asChild variant="outline">
@@ -370,6 +633,8 @@ export function OrderBoard({
                                   rel="noopener noreferrer"
                                   href={whatsappConfirmationLink({
                                     ...order,
+                                    // Own orders only (platform cards hide this button).
+                                    payment_method: order.payment_method === "online" ? null : order.payment_method,
                                     customer_name: order.customer_name ?? "",
                                     customer_phone: order.customer_phone ?? "",
                                     items: order.order_items,
@@ -381,7 +646,7 @@ export function OrderBoard({
                                 </a>
                               </Button>
                             )}
-                          {canCancel(order.status) && !issue && (
+                          {canCancel(order.status) && !issue && cancelKind !== "merchant" && (
                             <Button
                               variant="ghost"
                               disabled={busy}
@@ -405,6 +670,13 @@ export function OrderBoard({
           </section>
         ))}
       </div>
+      <PlatformCancelDialog
+        restaurantId={restaurantId}
+        order={platformCancel?.order ?? null}
+        refuse={platformCancel?.refuse ?? false}
+        onClose={() => setPlatformCancel(null)}
+        onDone={onChanged}
+      />
       <DispatchDialog
         restaurantId={restaurantId}
         order={dispatching}
@@ -479,11 +751,13 @@ export function OrderBoard({
                 </p>
                 {kind === "accept" && (
                   <label className="form-label">
-                    Tempo estimado em minutos
+                    {platformChannel(selected)
+                      ? "Tempo estimado em minutos (opcional)"
+                      : "Tempo estimado em minutos"}
                     <input
                       type="number"
                       name="estimate"
-                      required
+                      required={!platformChannel(selected)}
                       min={1}
                       max={180}
                     />

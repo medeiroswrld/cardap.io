@@ -1,0 +1,11 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "o-sched-1", "displayId": "1004", "orderType": "DELIVERY", "orderTiming": "SCHEDULED", "createdAt": "2026-12-02T09:00:00Z",
+  "schedule": { "deliveryDateTimeStart": "2026-12-02T20:00:00Z", "deliveryDateTimeEnd": "2026-12-02T20:30:00Z" },
+  "merchant": { "id": "m-1" },
+  "customer": { "name": "Caio", "phone": { "number": "0800 705 0505", "localizer": "222" } },
+  "items": [{ "name": "Lasanha", "quantity": 1, "unitPrice": 40, "price": 40 }],
+  "total": { "subTotal": 40, "deliveryFee": 6, "benefits": 0, "orderAmount": 46 },
+  "payments": { "prepaid": 46, "pending": 0, "methods": [{ "value": 46, "type": "ONLINE", "method": "CREDIT" }] },
+  "delivery": { "deliveredBy": "MERCHANT", "deliveryAddress": { "streetName": "Av Brasil", "streetNumber": "10", "neighborhood": "Centro" } }
+}

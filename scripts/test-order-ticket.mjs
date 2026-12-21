@@ -83,3 +83,28 @@ test("ticket shows the coupon discount line and the items subtotal", () => {
   assert.match(html, /TOTAL<\/span><span>R\$\s52,00/);
   assert.ok(!ticket.ticketHtml(order, "Casa", 80).includes("Desconto"));
 });
+
+test("platform ticket prints the badge, display id, schedule, item details and online payment", () => {
+  const platform = {
+    ...order,
+    channel: "ifood",
+    external_display_id: "4821",
+    scheduled_for: "2026-12-20T23:30:00.000Z",
+    payment_method: "online",
+    change_for_cents: null,
+    order_items: [
+      { product_name: "Combo", quantity: 1, unit_price_cents: 3000, note: "", removed_ingredients: [], add_ons: [], details: "Coca 350ml; sem gelo <b>" },
+    ],
+  };
+  const html = ticket.ticketHtml(platform, "Casa", 80, "America/Sao_Paulo");
+  for (const text of ["PEDIDO #42", "IFOOD #4821", "AGENDADO PARA 20:30", "Coca 350ml; sem gelo &lt;b&gt;", "Pago online no iFood"])
+    assert.ok(html.includes(text), text);
+  assert.ok(!html.includes("<b>"));
+  assert.ok(ticket.ticketHtml({ ...platform, channel: "99food", external_display_id: null }, "Casa", 80).includes("99FOOD"));
+});
+
+test("own-order ticket is unchanged by platform fields", () => {
+  const before = ticket.ticketHtml(order, "Casa", 80, "America/Sao_Paulo");
+  assert.equal(ticket.ticketHtml({ ...order, channel: "propria", external_display_id: null, scheduled_for: null }, "Casa", 80, "America/Sao_Paulo"), before);
+  assert.ok(!before.includes("IFOOD"));
+});

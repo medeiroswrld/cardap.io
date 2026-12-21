@@ -293,5 +293,42 @@ await ok("an unpaid Pix order blocks erasure until it is cancelled", async () =>
   assert.equal(r.orders_affected, 1);
 });
 
+await ok("platform orders stay out of CRM and lapsed lists", async () => {
+  await root();
+  const gil = await contact(a, "Gil Plataforma", "11900000077", "authorized");
+  await login(ownerA);
+  const anaBefore = (await db.query("select crm_customer($1,$2) as r", [a, ana])).rows[0].r;
+  const listBefore = await customers();
+  await root();
+  for (const [phone, daysAgo] of [["11900000001", 0], ["11900000077", 100], ["11900000077", 2]]) {
+    const { rows } = await db.query(
+      `insert into orders(restaurant_id,customer_name,customer_phone,total_cents,idempotency_key,payload_hash,status,created_at,
+        fulfillment,delivery_fee_cents,payment_method,channel,external_id)
+       values($1,'X',$2,7700,gen_random_uuid(),'h','entregue',now()-make_interval(days=>$3),'entrega',0,'online','ifood',gen_random_uuid()::text)
+       returning id`,
+      [a, phone, daysAgo],
+    );
+    await db.query(
+      "insert into order_items(restaurant_id,order_id,product_id,product_name,unit_price_cents,quantity) values($1,$2,null,'Combo iFood',7700,1)",
+      [a, rows[0].id],
+    );
+    await db.query(
+      "insert into order_addresses(order_id,restaurant_id,zone_id,zone_name,street,number,complement,reference) values($1,$2,null,'—','Rua iFood','1','','')",
+      [rows[0].id, a],
+    );
+  }
+  await login(ownerA);
+  const anaAfter = (await db.query("select crm_customer($1,$2) as r", [a, ana])).rows[0].r;
+  assert.deepEqual(anaAfter, anaBefore);
+  const listAfter = await customers();
+  assert.deepEqual(listAfter, listBefore);
+  const g = byName(listAfter)["Gil Plataforma"];
+  assert.equal(g.orders_count, 0);
+  assert.equal(g.segment, "sem_pedidos");
+  const lapsed = (await db.query("select lapsed_customers($1,30,0) as r", [a])).rows[0].r;
+  assert.ok(!lapsed.rows.some((x) => x.id === gil));
+  await root();
+});
+
 await db.close();
 console.log(`${count} CRM database checks passed.`);

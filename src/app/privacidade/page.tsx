@@ -24,6 +24,20 @@ export default function Page() {
         atendimento (como preferências) para atender você melhor. Você pode pedir
         ao restaurante a exclusão desses dados a qualquer momento.
       </p>
+      <h2>Pedidos feitos em plataformas de delivery</h2>
+      <p>
+        Quando o restaurante recebe pedidos do iFood ou do 99Food pelo Fome Play,
+        os dados do cliente enviados pela plataforma (nome, telefone, endereço e
+        itens com observações) são usados somente para preparar e entregar aquele
+        pedido e ficam no histórico de pedidos do restaurante, como os pedidos
+        feitos pelo cardápio. O conteúdo completo enviado pela plataforma não é
+        guardado no pedido: dele fica só o tipo do pedido. Os avisos recebidos da
+        plataforma são apagados em até 7 dias. Esses clientes não entram nos
+        contatos do restaurante e não recebem campanhas ou mensagens de WhatsApp.
+        Quando o restaurante apaga os dados de um cliente, os pedidos de
+        plataforma com o mesmo telefone também perdem nome, telefone, endereço e
+        observações.
+      </p>
       <h2>Novidades são uma escolha</h2>
       <p>
         A autorização para ofertas é opcional e vem desmarcada. Você pode pedir

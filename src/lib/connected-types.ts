@@ -103,7 +103,8 @@ export type RealOrder = {
   status: OrderStatus;
   fulfillment: Fulfillment;
   delivery_fee_cents: number;
-  payment_method: PaymentMethod | null;
+  // "online" only on platform orders (paid on iFood/99Food).
+  payment_method: PaymentMethod | "online" | null;
   change_for_cents: number | null;
   coupon_code?: string | null;
   discount_cents?: number;
@@ -113,6 +114,29 @@ export type RealOrder = {
   created_at: string;
   estimate_minutes: number | null;
   cancellation_reason: string | null;
+  // Platform orders (migration 024). channel 'propria' is an order of the Fome Play menu.
+  channel?: "propria" | "ifood" | "99food";
+  external_id?: string | null;
+  external_display_id?: string | null;
+  // NULL counts as false (store delivery).
+  external_logistics?: boolean | null;
+  scheduled_for?: string | null;
+  external_created_at?: string | null;
+  auto_accepted?: boolean;
+  sync_error?: string | null;
+  // No kind: the customer asked the platform to cancel. kind 'merchant': the restaurant's request
+  // waits for the platform; 'merchant_refused': the platform refused it (platform_reason).
+  cancel_request?: {
+    kind?: "merchant" | "merchant_refused" | null;
+    reason?: string | null;
+    expires_at?: string | null;
+    requested_at?: string | null;
+    platform_reason?: string | null;
+    // A refusal seen before our request was recorded (hidden on the board).
+    early?: boolean | null;
+  } | null;
+  // Only the platform order type is kept ({ orderType }).
+  external_payload?: unknown;
   // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
   run_id?: string | null;
   out_at?: string | null;
@@ -136,13 +160,16 @@ export type RealOrder = {
   dining_tables: { number: number } | null;
   order_items: {
     id: string;
-    product_id: string;
+    // NULL on platform items (no Fome Play product).
+    product_id: string | null;
     product_name: string;
     quantity: number;
     unit_price_cents: number;
     note: string;
     removed_ingredients: string[];
     add_ons: import("./product-options").AddOn[];
+    external_code?: string | null;
+    details?: string | null;
   }[];
   order_status_events: { status: string; created_at: string }[];
 };
@@ -182,6 +209,8 @@ export type Workspace = {
   tables: TableRow[];
   zones: DeliveryZone[];
   orders: RealOrder[];
+  // iFood/99Food links of the restaurant (empty without a link).
+  marketplace_status?: import("./order-board").MarketplaceLink[];
   // Owner only; empty for operations staff.
   coupons: import("./coupons").CouponRow[];
   origins: import("./origins").OriginRow[];

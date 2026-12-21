@@ -74,3 +74,44 @@ test("clamp cash day", () => {
   assert.equal(f.clampCashDay("", "2026-11-18"), null);
   assert.equal(f.dayNumber("2026-11-19") - f.dayNumber("2026-11-18"), 1);
 });
+
+test("platform channel labels and estimated commission", () => {
+  assert.equal(f.METHOD_LABELS.ifood, "iFood (pedidos)");
+  assert.equal(f.METHOD_LABELS["99food"], "99Food");
+  assert.equal(f.methodFeeCents({ method: "ifood", orders: 1, total_cents: 1000, fee_cents: 270 }), 270);
+  assert.equal(f.methodFeeCents({ method: "99food", orders: 1, total_cents: 1000, fee_cents: 0 }), 0);
+  assert.equal(f.methodFeeCents({ method: "pix", orders: 1, total_cents: 1000 }), 0);
+  assert.equal(f.methodFeeCents({ method: "ifood", orders: 1, total_cents: 1000 }), 0);
+  assert.equal(f.platformFeeLine({ platform_fee_cents: 0 }), null);
+  assert.equal(f.platformFeeLine({}), null);
+  assert.deepEqual(f.platformFeeLine({ platform_fee_cents: 8350 }), { label: "Comissão estimada", cents: 8350 });
+  assert.equal(f.platformFeeLine({ platform_fee_cents: 8350 }).cents, 8350);
+});
+test("cash summary lists platform sales after own methods, with the commission Líquido subtracts", () => {
+  const day = { day: "2026-11-18", methods: [{ method: "ifood", orders: 2, total_cents: 25000 }], other_income_cents: 0, net_cents: 25000 };
+  assert.equal(norm(f.cashSummaryText(day, "")), "Caixa 18/11 — iFood (pedidos) R$ 250,00 · Líquido R$ 250,00");
+  const mixed = {
+    day: "2026-11-18",
+    methods: [
+      { method: "ifood", orders: 2, total_cents: 25000, fee_cents: 5000 },
+      { method: "pix", orders: 1, total_cents: 1000 },
+      { method: "99food", orders: 1, total_cents: 2000, fee_cents: 0 },
+    ],
+    platform_fee_cents: 5000,
+    other_income_cents: 0,
+    net_cents: 23000,
+  };
+  assert.equal(
+    norm(f.cashSummaryText(mixed, "")),
+    "Caixa 18/11 — Pix R$ 10,00 · iFood (pedidos) R$ 250,00 · 99Food R$ 20,00 · Comissão estimada −R$ 50,00 · Líquido R$ 230,00",
+  );
+});
+test("platform commission input accepts 0-60 or empty", () => {
+  assert.deepEqual(f.parseCommission("20"), { value: 20 });
+  assert.deepEqual(f.parseCommission(" 12,5 "), { value: 12.5 });
+  assert.deepEqual(f.parseCommission("0"), { value: 0 });
+  assert.deepEqual(f.parseCommission("60"), { value: 60 });
+  assert.deepEqual(f.parseCommission(""), { value: null });
+  assert.deepEqual(f.parseCommission("  "), { value: null });
+  for (const bad of ["60,01", "61", "-1", "abc", "1,234", "1,2,3"]) assert.equal(f.parseCommission(bad), null, bad);
+});

@@ -1,0 +1,9 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "events": [
+    { "id": "ev-1", "code": "PLC", "fullCode": "PLACED", "orderId": "o-own-1", "merchantId": "m-1", "createdAt": "2026-12-02T12:00:01Z" },
+    { "id": "ev-2", "code": "CFM", "fullCode": "CONFIRMED", "orderId": "o-own-1", "merchantId": "m-1", "createdAt": "2026-12-02T12:01:00Z" },
+    { "id": "ev-3", "code": "CAR", "fullCode": "CANCELLATION_REQUESTED", "orderId": "o-own-1", "merchantId": "m-1", "createdAt": "2026-12-02T12:05:00Z", "metadata": { "reason": "Cliente desistiu" } },
+    { "id": "ev-4", "code": "ZZZ", "fullCode": "SOMETHING_NEW", "orderId": "o-own-1", "merchantId": "m-1", "createdAt": "2026-12-02T12:06:00Z" }
+  ]
+}

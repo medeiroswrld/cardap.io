@@ -6537,3 +6537,11 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .delivery-issue p { margin: 0; }
 .dispatch-couriers, .dispatch-others { border: 0; padding: 0; margin: 0; }
 .dispatch-couriers .checkbox-label, .dispatch-others .checkbox-label { min-height: 44px; }
+/* Platform orders (iFood, 99Food) on the board. */
+.platform-badge { background: var(--danger-bg); color: var(--danger-text); }
+.connected-kanban .order-card.order-card-deadline { box-shadow: inset 0 0 0 2px var(--warning-text); }
+.platform-notices { display: grid; gap: 8px; }
+.platform-notices p { margin: 0; }
+.platform-cancel-reasons { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
+.platform-cancel-reasons .checkbox-label { min-height: 44px; }
+.platform-message { margin: 4px 0 0; font-size: 13px; }

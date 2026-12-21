@@ -4,6 +4,8 @@ export class ApiRequestError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
     public readonly code?: string,
+    // A platform's own refusal text (iFood/99Food board actions), shown under the generic message.
+    public readonly platformMessage?: string,
   ) {
     super(requestId ? `${message} Referência: ${requestId}` : message);
     this.name = "ApiRequestError";
@@ -57,6 +59,13 @@ export const apiErrorMessages: Record<string, string> = {
   ALREADY_SETTLED: "Este dia já foi acertado para este entregador.",
   LOCATION_THROTTLED: "Localização enviada muito rápido. Aguarde alguns segundos.",
   TRACKING_NOT_IN_PLAN: "O rastreamento está disponível no plano Profissional.",
+  STORE_NOT_LINKED: "Esta loja não está vinculada ao Fome Play.",
+  STORE_IN_USE: "Esta loja já está vinculada a outro restaurante.",
+  STORE_NOT_AUTHORIZED:
+    "O Fome Play ainda não tem acesso a esta loja. Autorize o Fome Play no portal do parceiro e tente de novo.",
+  MARKETPLACE_REJECTED: "A plataforma recusou a operação. Atualize o pedido e tente de novo.",
+  MARKETPLACE_UNAVAILABLE: "A plataforma não respondeu. Tente de novo em instantes.",
+  PLATFORM_ORDER_ACTION: "Pedidos de plataforma são cancelados pelo botão da plataforma.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };
@@ -97,6 +106,7 @@ export async function requestJson<T>(
       typeof data.error === "string" && Object.hasOwn(apiErrorMessages, data.error)
         ? data.error
         : undefined,
+      typeof data.platformMessage === "string" && data.platformMessage ? data.platformMessage : undefined,
     );
   }
   return data as T;

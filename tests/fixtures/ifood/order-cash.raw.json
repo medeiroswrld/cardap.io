@@ -1,0 +1,10 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "o-cash-1", "displayId": "1005", "orderType": "DELIVERY", "orderTiming": "IMMEDIATE", "createdAt": "2026-12-02T14:00:00Z",
+  "merchant": { "id": "m-1" },
+  "customer": { "name": "Davi", "phone": { "number": "0800 705 0505", "localizer": "333" } },
+  "items": [{ "name": "Hambúrguer", "quantity": 1, "unitPrice": 32.5, "price": 32.5 }],
+  "total": { "subTotal": 32.5, "deliveryFee": 5, "benefits": 0, "orderAmount": 37.5 },
+  "payments": { "prepaid": 0, "pending": 37.5, "methods": [{ "value": 37.5, "type": "OFFLINE", "method": "CASH", "cash": { "changeFor": 50 } }] },
+  "delivery": { "deliveredBy": "MERCHANT", "deliveryAddress": { "streetName": "Rua Um", "streetNumber": "5", "neighborhood": "Vila" } }
+}

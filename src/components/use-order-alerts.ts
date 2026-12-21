@@ -2,6 +2,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pendingCount, shouldPlayAlert } from "@/lib/order-alerts";
 import type { RealOrder } from "@/lib/connected-types";
+import {
+  autoAcceptedIds,
+  deadlineWarningIds,
+  staleCancelNotices,
+  watchPlatformOrders,
+  type PlatformNotice,
+  type PlatformWatch,
+} from "@/lib/order-board";
 
 export const MUTE_KEY = "gestao:alertas:mudo";
 
@@ -52,6 +60,20 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
   const audio = useRef<AudioContext | null>(null);
   const seen = useRef<Set<string> | null>(null);
   const lastPlayed = useRef<number | null>(null);
+  // Platform orders: each one alerts once more at its deadline warning, and once when auto-accepted.
+  const latest = useRef<RealOrder[] | undefined>(undefined);
+  const warned = useRef(new Set<string>());
+  const autoSeen = useRef<Set<string> | null>(null);
+  const [autoAccepted, setAutoAccepted] = useState<string[]>([]);
+  // Platform orders cancelled by the platform or the customer, and refused restaurant cancellations.
+  const watch = useRef<PlatformWatch | null>(null);
+  const [platformNotices, setPlatformNotices] = useState<PlatformNotice[]>([]);
+  const staleSeen = useRef(new Set<string>());
+  const addNotices = useCallback(
+    (notices: PlatformNotice[]) =>
+      setPlatformNotices((prev) => [...prev.filter((n) => !notices.some((x) => x.id === n.id)), ...notices]),
+    [],
+  );
   const [enabled, setEnabled] = useState(false);
   const [muted, setMuted] = useState(() => {
     try {
@@ -67,7 +89,7 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
     live.current = { pending, enabled, muted };
   }, [pending, enabled, muted]);
 
-  const play = useCallback((fresh: string[]) => {
+  const play = useCallback((fresh: string[], title?: string) => {
     const { pending, enabled, muted } = live.current;
     const now = Date.now();
     if (
@@ -80,11 +102,12 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
       try {
         chime(audio.current);
       } catch {}
-    if (document.hidden) notify(pending ? `${pending} pedido(s) aguardando aceite` : "Novo pedido");
+    if (document.hidden) notify(title ?? (pending ? `${pending} pedido(s) aguardando aceite` : "Novo pedido"));
   }, []);
 
   // New data: only ids not seen before count as new orders.
   useEffect(() => {
+    latest.current = orders;
     if (!orders) return;
     const ids = orders.map((o) => o.id);
     if (seen.current === null) {
@@ -96,11 +119,50 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
     if (fresh.length) play(fresh);
   }, [orders, play]);
 
+  // Same pattern for platform decisions: seeded on the first load, each one alerts once.
+  useEffect(() => {
+    if (!orders) return;
+    const { next, notices } = watchPlatformOrders(watch.current, orders);
+    watch.current = next;
+    if (!notices.length) return;
+    queueMicrotask(() => addNotices(notices));
+    play(notices.map((n) => n.id), notices[0].text);
+  }, [orders, play, addNotices]);
+
   // One timer for the whole session; data refreshes do not reset the cadence.
   useEffect(() => {
-    const timer = setInterval(() => play([]), TICK_MS);
+    const timer = setInterval(() => {
+      const orders = latest.current;
+      if (orders) {
+        const now = Date.now();
+        const late = deadlineWarningIds(orders, now).filter((id) => !warned.current.has(id));
+        late.forEach((id) => warned.current.add(id));
+        const auto = autoAcceptedIds(orders);
+        // Orders already auto-accepted at the first load are not news.
+        if (autoSeen.current === null) autoSeen.current = new Set(auto);
+        const freshAuto = auto.filter((id) => !autoSeen.current!.has(id));
+        freshAuto.forEach((id) => autoSeen.current!.add(id));
+        if (freshAuto.length) setAutoAccepted((prev) => [...prev, ...freshAuto]);
+        // One chime for both when they land in the same tick; neither is dropped.
+        if (freshAuto.length || late.length)
+          play([...freshAuto, ...late], freshAuto.length ? "Aceito automaticamente" : "Prazo da plataforma acabando");
+        // A restaurant cancellation the platform has not answered in 15 minutes: once per order.
+        const stale = staleCancelNotices(orders, now, staleSeen.current);
+        if (stale.length) {
+          addNotices(stale);
+          play(stale.map((n) => n.id), stale[0].text);
+        }
+      }
+      play([]);
+    }, TICK_MS);
     return () => clearInterval(timer);
-  }, [play]);
+  }, [play, addNotices]);
+
+  const dismissAutoAccepted = useCallback(() => setAutoAccepted([]), []);
+  const dismissPlatformNotice = useCallback(
+    (id: string) => setPlatformNotices((prev) => prev.filter((n) => n.id !== id)),
+    [],
+  );
 
   // Runs inside the click: permission is requested before any await, and a
   // failure in one part (audio or notifications) still enables the other.
@@ -133,5 +195,5 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
     };
   }, [pending]);
 
-  return { enabled, muted, enable, toggleMute };
+  return { enabled, muted, enable, toggleMute, autoAccepted, dismissAutoAccepted, platformNotices, dismissPlatformNotice };
 }

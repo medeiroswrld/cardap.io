@@ -112,3 +112,31 @@ Ordem:
 3. Publicar o site; testar despacho e o link `/e` num celular.
 4. Gerar o APK, concluir o teste manual acima no Android real e só então publicar o link em `/entregador`.
 5. Conta Google Play e declaração de uso de localização em segundo plano (pode correr em paralelo): justificar que a localização é coletada só durante a entrega em andamento, com notificação fixa visível, para que o restaurante e o cliente acompanhem a entrega; anexar o vídeo da tela de aviso e do pedido de permissão "o tempo todo". O texto de privacidade do restaurante já descreve a coleta.
+
+## Publicação da integração iFood / 99Food (subprojeto Q)
+
+Ordem:
+
+1. **Aplicar `supabase/migrations/024_marketplaces.sql` no Supabase de produção ANTES de publicar o código.** O quadro e o Financeiro passam a usar `channel` e as tabelas `marketplace_*`.
+2. Publicar o site (deploy). Configurar na Vercel `IFOOD_CLIENT_ID`, `IFOOD_CLIENT_SECRET`, `IFOOD_API_URL` e, quando a 99 liberar, `FOOD99_APP_ID`, `FOOD99_APP_SECRET`, `FOOD99_API_URL`. O `CRON_SECRET` já existe (Entregadores).
+3. **Criar o segredo no Vault do Supabase**, com o mesmo valor do `CRON_SECRET`: habilitar `pg_cron` e `pg_net` e rodar `select vault.create_secret('<valor-do-CRON_SECRET>', 'cron_secret');` no editor SQL (o valor não deve ficar salvo em arquivo).
+4. **Aplicar `supabase/migrations/025_marketplaces_cron.sql`** à mão (agenda a chamada a cada 1 minuto em `/api/cron/marketplaces-reconcile`; pode ser rodada de novo, pois remove o agendamento anterior). Ela não entra nos testes automáticos.
+5. **Conferir que o cron autentica**: dois ou três minutos depois da 025, rodar no editor SQL `select status_code, created from net._http_response order by created desc limit 5`. As linhas devem mostrar `200`. Se aparecer `401`, o segredo do Vault não é igual ao `CRON_SECRET` da Vercel: corrigir o segredo (sem salvá-lo em arquivo) e conferir de novo.
+6. Vincular uma loja de teste (Configurações, plano Profissional) e conferir o pedido no quadro.
+
+O quadro aberto também confirma e sincroniza os pedidos do próprio restaurante (aceite automático, envio das ações à plataforma e conferência), então a confirmação não depende só do cron do Supabase. O webhook também envia na hora a confirmação de um pedido novo aceito automaticamente.
+
+**Antes de liberar para um segundo restaurante: exigir prova de que a loja é do restaurante (CNPJ ou código do portal).** Hoje basta a loja estar autorizada para o app no iFood; no piloto só a loja do próprio restaurante é vinculada.
+
+O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro e o sandbox.
+
+### Antes de ligar em produção (homologação iFood)
+
+- [ ] Os endpoints, códigos de evento, nomes de campos do payload e o cabeçalho de assinatura do webhook (`x-ifood-signature`) do adaptador foram escritos sem acesso à documentação oficial. Confirmar cada um no sandbox do iFood (módulos Order e Events) e ajustar o adaptador.
+- [ ] O webhook e a conferência exportam `maxDuration = 60` (a conferência para de começar trabalho aos 45 s; o `pg_net` espera 55 s). Conferir no ambiente de testes que o plano da Vercel aceita 60 s e que o tempo real fica abaixo disso.
+- [ ] **Cancelamento pela loja**: depois do "OK" do iFood ao `requestCancellation`, o pedido fica aberto como "Cancelamento solicitado" até o evento `CAN` (cancelado). Suposições a confirmar no sandbox: (a) `CARF` (CANCELLATION_REQUEST_FAILED) é a recusa do iFood ao nosso pedido de cancelamento (o quadro avisa "O iFood recusou o cancelamento"); (b) `CAR` (CANCELLATION_REQUESTED) pode ser o eco do nosso próprio pedido, por isso é ignorado enquanto o nosso está pendente; (c) o pedido de cancelamento do cliente chega por outro código (conferir qual e mapeá-lo para `cancel_requested`). Nada é cancelado aqui sem resposta da plataforma: se nem `CAN` nem `CARF` chegarem em 15 minutos, o cartão e um aviso do quadro mostram "Sem resposta do iFood há 15 min — confira no portal", com "Foi cancelado" (cancela com a pessoa da equipe registrada) e "Seguir com o pedido" (limpa o pedido de cancelamento, com registro no histórico). Um `CARF` que chega antes de o nosso pedido ser gravado fica guardado (oculto) e o pedido de cancelamento que chegar em seguida, em até 5 minutos, termina como recusado.
+- [ ] **Pedidos estranhos não são descartados**: total zero ou negativo vira 1 centavo com "Total na plataforma: R$ …" no primeiro item; quantidade fracionada é arredondada para cima com "Qtd. original: …" no item. Conferir no sandbox um pedido por peso e um pedido com cupom de 100%.
+- [ ] Telefone do cliente iFood: guardado como "número ID: localizador"; o app do entregador liga só para o número (0800 sem +55, sem WhatsApp) e mostra o localizador à parte. Conferir o formato real no sandbox.
+- [ ] `createMarketplaceDb` nunca foi exercitado contra um PostgREST real. Fazer um teste de fumaça em staging: vincular e desvincular a loja, receber um webhook e rodar a conferência (reconcile).
+- [ ] Rodar o roteiro oficial de homologação do iFood com a loja de teste.
+

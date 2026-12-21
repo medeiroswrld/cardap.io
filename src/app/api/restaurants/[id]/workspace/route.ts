@@ -8,6 +8,15 @@ import { apiError, noStore } from "@/lib/server-security";
 import { withCourierRun } from "@/lib/embed";
 import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
+import { syncRestaurant } from "@/lib/marketplaces/process";
+import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
+// external_payload holds only { orderType } (024); kept narrow here too, for rows stored before that.
+function withPlatformType<T extends object>(order: T): T {
+  const raw = (order as { external_payload?: unknown }).external_payload as { orderType?: unknown } | null | undefined;
+  if (!raw) return order;
+  return { ...order, external_payload: typeof raw.orderType === "string" ? { orderType: raw.orderType } : null };
+}
+
 async function handleGET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -29,6 +38,7 @@ async function handleGET(
       options,
       optionLinks,
       zones,
+      marketplaceStatus,
     ] = await Promise.all([
       supabase.from("restaurants").select("*").eq("id", id).single(),
       supabase
@@ -74,6 +84,8 @@ async function handleGET(
         .select("*")
         .eq("restaurant_id", id)
         .order("position"),
+      // iFood/99Food links for the board notices ([] without a link).
+      supabase.rpc("marketplace_status", { p_restaurant: id }),
     ]);
     if (
       [
@@ -100,7 +112,8 @@ async function handleGET(
     await Promise.all(
       pendingOnline.map(async (order) => {
         // Phone is "" after CRM erasure: nothing to match, so not a first order.
-        if (order.customer_phone === "") {
+        // Platform orders never take part in customer matching.
+        if (order.customer_phone === "" || (order.channel && order.channel !== "propria")) {
           order.first_order = false;
           return;
         }
@@ -212,6 +225,17 @@ async function handleGET(
       feedback = reviews.data;
       pix = pixRow.error ? null : pixRow.data;
     }
+    // The link status is optional here: a failed read must not break the board.
+    if (marketplaceStatus.error)
+      logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
+    // An open board doubles as the sync trigger for its own restaurant, after the response, so
+    // confirming platform orders never depends on the Supabase cron alone: due auto-accepts, due
+    // outbound actions, then the reconcile. SQL claims keep it cheap and idempotent across boards
+    // (due rows are claimed once, with backoff; the reconcile runs at most every 5 minutes).
+    // Skipped without an active link (a failed status read still tries: the claims decide).
+    const links = (marketplaceStatus.data ?? []) as { status?: string }[];
+    if (marketplaceStatus.error || links.some((l) => l.status !== "desvinculado"))
+      afterResponse(() => syncRestaurant(id, marketplaceDeps()));
     return Response.json(
       {
         restaurant: restaurant.data,
@@ -225,7 +249,8 @@ async function handleGET(
         media: media.data,
         tables: tables.data,
         zones: zones.data,
-        orders: (orders.data || []).map(withCourierRun),
+        orders: (orders.data || []).map((order) => withPlatformType(withCourierRun(order))),
+        marketplace_status: marketplaceStatus.error ? [] : (marketplaceStatus.data ?? []),
         metrics,
         photoMetrics,
         feedback,

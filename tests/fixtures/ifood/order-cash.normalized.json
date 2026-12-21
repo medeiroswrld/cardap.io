@@ -1,0 +1,9 @@
+{
+  "externalId": "o-cash-1", "displayId": "1005", "storeId": "m-1", "createdAt": "2026-12-02T14:00:00.000Z", "scheduledFor": null,
+  "fulfillment": "entrega", "originalType": "DELIVERY", "externalLogistics": false,
+  "customer": { "name": "Davi", "phone": "0800 705 0505 ID: 333" },
+  "address": { "street": "Rua Um", "number": "5", "complement": "", "reference": "", "neighborhood": "Vila" },
+  "items": [{ "name": "Hambúrguer", "externalCode": null, "quantity": 1, "unitPriceCents": 3250, "details": "" }],
+  "deliveryFeeCents": 500, "discountCents": 0, "totalCents": 3750,
+  "payment": { "method": "dinheiro", "changeForCents": 5000 }
+}

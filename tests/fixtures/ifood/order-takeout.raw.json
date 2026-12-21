@@ -1,0 +1,10 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "o-take-1", "displayId": "1003", "orderType": "TAKEOUT", "orderTiming": "IMMEDIATE", "createdAt": "2026-12-02T13:00:00Z",
+  "merchant": { "id": "m-1" },
+  "customer": { "name": "Bia", "phone": { "number": "0800 705 0505", "localizer": "111" } },
+  "items": [{ "name": "Suco", "quantity": 1, "unitPrice": 8, "price": 8 }],
+  "total": { "subTotal": 8, "deliveryFee": 0, "benefits": 0, "orderAmount": 8 },
+  "payments": { "prepaid": 8, "pending": 0, "methods": [{ "value": 8, "type": "ONLINE", "method": "CREDIT" }] },
+  "takeout": { "mode": "DEFAULT", "takeoutDateTime": "2026-12-02T13:20:00Z" }
+}

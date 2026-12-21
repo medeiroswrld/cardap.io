@@ -1,0 +1,9 @@
+{
+  "externalId": "o-own-1", "displayId": "1001", "storeId": "m-1", "createdAt": "2026-12-02T12:00:00.000Z", "scheduledFor": null,
+  "fulfillment": "entrega", "originalType": "DELIVERY", "externalLogistics": false,
+  "customer": { "name": "Ana Souza", "phone": "0800 705 0505 ID: 99887766" },
+  "address": { "street": "Rua das Flores", "number": "120", "complement": "ap 4", "reference": "", "neighborhood": "Jardim" },
+  "items": [{ "name": "Pizza Calabresa", "externalCode": "PZ1", "quantity": 2, "unitPriceCents": 3000, "details": "1x Borda catupiry; sem cebola" }],
+  "deliveryFeeCents": 700, "discountCents": 1000, "totalCents": 5700,
+  "payment": { "method": "online", "changeForCents": null }
+}

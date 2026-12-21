@@ -80,6 +80,11 @@ test("origin labels", () => {
   assert.equal(o.originLabel("instagram", custom), "Instagram");
   assert.equal(o.originLabel("panfleto", custom), "Panfleto");
   assert.equal(o.originLabel("sumiu", custom), "Origem apagada");
+  // Platform rows are labelled from the channel; the own "ifood" origin keeps its meaning.
+  assert.equal(o.originLabel("ifood", custom, "ifood"), "iFood (pedidos)");
+  assert.equal(o.originLabel("99food", custom, "99food"), "99Food");
+  assert.equal(o.originLabel("ifood", custom, "propria"), "Embalagem do iFood");
+  assert.equal(o.originLabel("ifood", custom, undefined), "Embalagem do iFood");
 });
 test("origin link", () => {
   assert.equal(o.originLink("pizzaria", "panfleto"), "https://fomeplay.com.br/r/pizzaria?origem=panfleto");

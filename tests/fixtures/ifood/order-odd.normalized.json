@@ -1,0 +1,28 @@
+{
+  "externalId": "b7c1e0d4-odd0-4c55-9e1a-2f6d8a3b9c01",
+  "displayId": "7314",
+  "storeId": "e2a9c4f1-5b3d-4a7e-8c60-1d2f3e4a5b6c",
+  "createdAt": "2026-12-01T19:42:10.000Z",
+  "scheduledFor": null,
+  "fulfillment": "entrega",
+  "originalType": "DELIVERY",
+  "externalLogistics": false,
+  "customer": { "name": "Cliente iFood", "phone": "0800 705 0505 ID: 12345678" },
+  "address": {
+    "street": "Endereço: R",
+    "number": "s/n",
+    "complement": "",
+    "reference": "Portão azul",
+    "neighborhood": "Centro"
+  },
+  "items": [
+    { "name": "Coxinha", "externalCode": "CX-01", "quantity": 20, "unitPriceCents": 650, "details": "" },
+    { "name": "Coxinha", "externalCode": "CX-01", "quantity": 10, "unitPriceCents": 650, "details": "" },
+    { "name": "Refrigerante lata", "externalCode": null, "quantity": 1, "unitPriceCents": 1, "details": "(item grátis)" }
+  ],
+  "deliveryFeeCents": 599,
+  "discountCents": 0,
+  "totalCents": 20099,
+  "payment": { "method": "online", "changeForCents": null },
+  "raw": { "id": "b7c1e0d4-odd0-4c55-9e1a-2f6d8a3b9c01" }
+}

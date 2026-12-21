@@ -8,6 +8,8 @@ import { withOrderAddress } from "@/lib/embed";
 import { bestEffort, courierForCustomer } from "@/lib/courier";
 import { restaurantPlan } from "@/lib/billing-server";
 import { orderTxid, pixPayload, pixReceiptLink } from "@/lib/pix";
+import { drainOutbox } from "@/lib/marketplaces/process";
+import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 type Context = { params: Promise<{ id: string; orderId: string }> };
 async function handleGET(_request: Request, { params }: Context) {
   try {
@@ -32,6 +34,7 @@ async function handleGET(_request: Request, { params }: Context) {
         "id,number,table_id,status,fulfillment,delivery_fee_cents,payment_method,change_for_cents,coupon_code,discount_cents,total_cents,created_at,estimate_minutes,cancellation_reason,run_id,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at)",
       )
       .eq("restaurant_id", id)
+      // Platform orders have no guest session, so this also keeps them out of the tracking page.
       .eq("guest_session_id", session.id)
       .eq("id", orderId)
       .single();
@@ -168,7 +171,9 @@ async function handlePATCH(request: Request, { params }: Context) {
       p_estimate: body.estimate || null,
     });
     if (error) {
-      if (errorStatus(errorCode(error)) >= 500) throw error;
+      // advance_order refuses to cancel or refuse a platform order: that goes through
+      // /orders/[orderId]/platform, after the platform accepts.
+      if (error.message === "PLATFORM_ORDER_ACTION" || errorStatus(errorCode(error)) >= 500) throw error;
       logFailure(error, "supabase.orders");
       return Response.json(
         {
@@ -180,6 +185,10 @@ async function handlePATCH(request: Request, { params }: Context) {
         { status: errorStatus(errorCode(error)), headers: noStore },
       );
     }
+    // The transition queued the platform call (platform orders only) in its transaction: send it
+    // after the response; failures stay queued and show on the card as sync_error. For an own
+    // order the claim simply returns nothing.
+    afterResponse(() => drainOutbox(marketplaceDeps(), 20, orderId));
     return Response.json(data, { headers: noStore });
   } catch (error) {
     return apiError(error);

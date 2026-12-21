@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { normalizePhone } from "@/lib/phone";
+import { contactPhone } from "@/lib/phone";
 import { MAX_LOCATION_POINTS } from "@/lib/courier";
 import { paymentNames } from "@/lib/order-flow";
 import { money } from "@/lib/utils";
@@ -326,7 +326,7 @@ function OrderCard({
   const [mode, setMode] = useState<"idle" | "confirm" | "problem">("idle");
   const [reason, setReason] = useState("");
   const address = addressOf(order);
-  const phone = order.customer_phone ? normalizePhone(order.customer_phone) : "";
+  const phone = contactPhone(order.customer_phone ?? "");
   const big = "button !min-h-14 !text-base flex-1";
   const reasonOk = reason.trim().length >= 3 && reason.trim().length <= 200;
 
@@ -347,7 +347,9 @@ function OrderCard({
           ? `Cobrar ${money(order.total_cents)} em dinheiro${order.change_for_cents ? ` (troco para ${money(order.change_for_cents)})` : ""}`
           : order.pix_paid || order.payment_method === "pix"
             ? "Pix: já pago"
-            : `Pagamento: ${(order.payment_method && (paymentNames as Record<string, string>)[order.payment_method]) || "no local"}`}
+            : order.payment_method === "online"
+              ? "Pago online na plataforma: não cobrar"
+              : `Pagamento: ${(order.payment_method && (paymentNames as Record<string, string>)[order.payment_method]) || "no local"}`}
       </p>
       {order.delivery_issue && (
         <p className="rounded-lg p-3 text-base" style={{ background: "var(--soft)" }}>
@@ -374,19 +376,22 @@ function OrderCard({
           </a>
         </div>
       )}
-      {phone && (
+      {phone.localizer && <p className="text-base">Código para a ligação: {phone.localizer}</p>}
+      {phone.tel && (
         <div className="flex gap-2">
-          <a className={`${big} button-outline`} href={`tel:+55${phone}`}>
+          <a className={`${big} button-outline`} href={`tel:${phone.tel}`}>
             Ligar
           </a>
-          <a
-            className={`${big} button-outline`}
-            href={`https://wa.me/55${phone}`}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            WhatsApp
-          </a>
+          {phone.whatsapp && (
+            <a
+              className={`${big} button-outline`}
+              href={`https://wa.me/${phone.whatsapp}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              WhatsApp
+            </a>
+          )}
         </div>
       )}
       {out && mode === "idle" && (

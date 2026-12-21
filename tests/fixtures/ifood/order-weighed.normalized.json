@@ -1,0 +1,12 @@
+{
+  "externalId": "o-weigh-1", "displayId": "1006", "storeId": "m-1", "createdAt": "2026-12-02T15:00:00.000Z", "scheduledFor": null,
+  "fulfillment": "retirada", "originalType": "TAKEOUT", "externalLogistics": false,
+  "customer": { "name": "Caio", "phone": "0800 705 0505 ID: 222" },
+  "address": null,
+  "items": [
+    { "name": "Queijo minas (kg)", "externalCode": null, "quantity": 1, "unitPriceCents": 1750, "details": "Total na plataforma: R$ 0,00; Qtd. original: 0,350" },
+    { "name": "Pão", "externalCode": null, "quantity": 2, "unitPriceCents": 100, "details": "" }
+  ],
+  "deliveryFeeCents": 0, "discountCents": 1950, "totalCents": 1,
+  "payment": { "method": "online", "changeForCents": null }
+}

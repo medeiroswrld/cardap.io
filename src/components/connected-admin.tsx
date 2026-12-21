@@ -70,11 +70,13 @@ import { FinanceMonthPanel } from "./finance-month";
 import { FinanceBills } from "./finance-bills";
 import { PaymentFeesSettings } from "./payment-fees-settings";
 import { ModeToggle } from "./mode-toggle";
+import { MarketplaceSettings } from "./marketplace-settings";
 import { PlanLock, PlanLockInline, PAGE_BENEFITS } from "./plan-lock";
 import { BillingSettings } from "./billing-settings";
 import { BillingGate, OverdueBanner, StaffBillingNotice } from "./billing-gate";
 import { allows, pageFeature, stateBlocks } from "@/lib/plans";
 import { AdminOverview } from "./admin-overview";
+import { hasActiveLink } from "@/lib/order-board";
 import {
   pageAllowed,
   sectionOf,
@@ -227,12 +229,23 @@ export function ConnectedAdmin({ id }: { id: string }) {
   // Billing not in good standing (pendente, bloqueado, cancelado): the owner only gets Plano e pagamento, staff a notice.
   const billingState = data?.billing_state ?? "ativo";
   const blocked = !!data && stateBlocks(billingState);
-  const staffBlocked = blocked && !owner;
-  const page: PageKey = blocked && owner ? "plano" : openPage;
+  // A linked iFood/99Food store keeps receiving platform orders while billing is blocked, so the
+  // order board stays open (with a fixed notice); everything else stays behind the billing gate.
+  const linked = hasActiveLink(data?.marketplace_status ?? []);
+  const staffBlocked = blocked && !owner && !linked;
+  const page: PageKey = blocked
+    ? owner
+      ? linked && openPage === "pedidos" ? "pedidos" : "plano"
+      : linked ? "pedidos" : openPage
+    : openPage;
+  const boardSection = { key: "pedidos" as const, label: "Pedidos", pages: ["pedidos" as const] };
   const sections = blocked
     ? owner
-      ? [{ key: "configuracoes" as const, label: "Plano e pagamento", pages: ["plano" as const] }]
-      : []
+      ? [
+          ...(linked ? [boardSection] : []),
+          { key: "configuracoes" as const, label: "Plano e pagamento", pages: ["plano" as const] },
+        ]
+      : linked ? [boardSection] : []
     : visibleSections(owner);
   const section = sections.find((s) => s.key === sectionOf(page));
   // Pages of the Profissional plan show a lock on Essencial (the server enforces it too).
@@ -281,7 +294,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
         </span>
         <nav aria-label="Gestão">
           {sections.map((s) => {
-            const Icon = blocked ? CreditCard : SECTION_ICONS[s.key];
+            const Icon = blocked && s.key === "configuracoes" ? CreditCard : SECTION_ICONS[s.key];
             const active = sectionOf(page) === s.key;
             const sectionLocked = s.pages.length > 0 && s.pages.every(isLocked);
             const remembered = lastTab[s.key];
@@ -404,7 +417,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
               </button>
             </div>
           )}
-          {staffBlocked && <StaffBillingNotice state={billingState} />}
+          {blocked && !owner && <StaffBillingNotice state={billingState} />}
           {data && !staffBlocked && (
             <>
               {owner && lockedPage && (
@@ -505,6 +518,14 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     restaurantId={id}
                     trackingEnabled={allows(plan, "courier_tracking")}
                     onChanged={refresh}
+                    marketplaceLinks={data.marketplace_status}
+                    plan={plan}
+                    billingState={billingState}
+                    autoAccepted={alerts.autoAccepted}
+                    onDismissAutoAccepted={alerts.dismissAutoAccepted}
+                    timeZone={data.restaurant.timezone}
+                    platformAlerts={alerts.platformNotices}
+                    onDismissPlatformAlert={alerts.dismissPlatformNotice}
                   />
                 </>
               )}
@@ -529,6 +550,15 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     <PlanLockInline
                       title="Taxas de cartão e Pix"
                       benefit="Informe as taxas para ver quanto sobra de cada venda no financeiro."
+                      onUpgrade={upgrade}
+                    />
+                  )}
+                  {allows(plan, "marketplace_orders") ? (
+                    <MarketplaceSettings restaurantId={id} busy={busy} />
+                  ) : (
+                    <PlanLockInline
+                      title="Pedidos do iFood e da 99Food"
+                      benefit="Receba os pedidos do iFood e da 99Food no mesmo quadro de pedidos do seu cardápio."
                       onUpgrade={upgrade}
                     />
                   )}

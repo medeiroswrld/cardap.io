@@ -409,3 +409,17 @@ Subprojeto P, Entregadores e acompanhamento ao vivo:
 - **App Android:** `entregador-app/` (Expo). Build EAS e teste em aparelho real pendentes (`entregador-app/README.md`, checklist em `docs/piloto.md`).
 - **Env novas:** `CRON_SECRET`, `NEXT_PUBLIC_MAP_TILES_URL`, `NEXT_PUBLIC_MAP_TILES_ATTRIBUTION`.
 - **Testes:** `scripts/test-couriers-db.mjs` dentro de `test:database`; `tests/courier-web.spec.ts`; `tests/couriers.spec.ts` só roda com sessão de admin autenticada.
+
+## Complemento de 18/12/2026 (branch `melhorias/q-ifood-99food`)
+
+Subprojeto Q, integração com iFood (99Food "em breve"):
+
+- **Plano:** vincular a loja exige o Profissional (`marketplace_orders`); receber e operar pedidos de plataforma nunca consulta plano nem cobrança.
+- **Pedidos do iFood** entram no quadro de pedidos com `channel = 'ifood'` (`'propria'` continua o padrão), com selo, prazo de aceite e aceite automático aos 6 min. Ficam fora do CRM, de cupons, do acompanhamento do cliente e do WhatsApp. O Financeiro mostra o canal como linha própria; comissão em `ifood_fee_percent` (iFood) e `food99_fee_percent` (99Food).
+- **Código:** `src/lib/marketplaces/` (assinatura, normalização, status, adaptador, processamento, http), rotas de webhook e vínculo, cron `src/app/api/cron/marketplaces-reconcile` (POST, Bearer `CRON_SECRET`, chamado a cada 1 min pelo Supabase Cron). Migrações `024_marketplaces.sql` (nos testes) e `025_marketplaces_cron.sql` (aplicada à mão, fora de `MIGRATIONS`).
+- **Privacidade:** eventos em `marketplace_events` apagados em 7 dias (`purge_marketplace_events`, também no cron diário de limpeza, best effort); `orders.external_payload` guarda só `{orderType}`; `crm_erase_customer` também limpa `external_payload` e `order_items.details` dos pedidos de plataforma com o mesmo telefone.
+- **Cancelamento pela loja:** fica pendente (`cancel_request.kind = 'merchant'`, "Cancelamento solicitado") até o `CAN`; `CARF` vira `merchant_refused` e o quadro avisa; nada cancela sem a plataforma: após 15 min sem resposta o quadro mostra o aviso e a equipe escolhe "Foi cancelado" (`cancelled` com `p_actor`) ou "Seguir com o pedido" (`marketplace_keep_order`, com registro em `order_status_events`); `CARF` antes do pedido gravado vira recusa oculta (`early`).
+- **Env novas:** `IFOOD_CLIENT_ID`, `IFOOD_CLIENT_SECRET`, `IFOOD_API_URL`, `FOOD99_APP_ID`, `FOOD99_APP_SECRET`, `FOOD99_API_URL`.
+- **Pendente:** homologação no sandbox do iFood e adaptador do 99Food (checklist em `docs/piloto.md`).
+- **Testes:** `scripts/test-marketplaces.mjs` e a parte de banco em `test:database`.
+

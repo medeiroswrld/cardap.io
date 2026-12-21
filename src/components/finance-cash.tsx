@@ -10,6 +10,8 @@ import {
   clampCashDay,
   defaultCashDay,
   METHOD_LABELS,
+  methodFeeCents,
+  platformFeeLine,
   type CashDay,
 } from "@/lib/finance";
 import { todayIn } from "./coupons-admin";
@@ -162,6 +164,7 @@ export function FinanceCash({
                   <small>
                     {m.orders} {m.orders === 1 ? "pedido" : "pedidos"}
                   </small>
+                  {methodFeeCents(m) > 0 && <small>Comissão estimada −{money(methodFeeCents(m))}</small>}
                 </article>
               ))}
             </div>
@@ -191,6 +194,12 @@ export function FinanceCash({
                 <dt>Taxa da maquininha (estimada)</dt>
                 <dd>−{money(report.machine_fee_cents)}</dd>
               </div>
+              {platformFeeLine(report) && (
+                <div>
+                  <dt>{platformFeeLine(report)!.label}</dt>
+                  <dd>−{money(platformFeeLine(report)!.cents)}</dd>
+                </div>
+              )}
               <div>
                 <dt>Outras receitas</dt>
                 <dd>{money(report.other_income_cents)}</dd>

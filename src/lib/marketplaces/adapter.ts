@@ -1,0 +1,79 @@
+import { createIfoodAdapter } from "./ifood";
+import type { Channel, OutboxAction, PlatformOrder } from "./types";
+
+export type PlatformEventKind =
+  | "placed"
+  | "confirmed"
+  | "preparing"
+  | "ready"
+  | "dispatched"
+  | "concluded"
+  | "cancelled"
+  | "cancel_requested"
+  | "cancel_request_closed"
+  | "other";
+
+export type PlatformEvent = {
+  id: string;
+  storeId: string;
+  externalOrderId: string;
+  kind: PlatformEventKind;
+  reason: string | null;
+  at: string;
+};
+
+export interface MarketplaceAdapter {
+  channel: Channel;
+  fetchOrder(externalId: string): Promise<PlatformOrder>;
+  pollEvents(storeIds: string[]): Promise<PlatformEvent[]>;
+  ackEvents(ids: string[]): Promise<void>;
+  send(action: OutboxAction, externalId: string, payload?: unknown): Promise<void>;
+  cancellationReasons(externalId: string): Promise<{ code: string; label: string }[]>;
+  requestCancel(externalId: string, code: string, reason: string): Promise<void>;
+  answerCancelRequest(externalId: string, accept: boolean): Promise<void>;
+  checkStoreAccess(storeId: string): Promise<boolean>;
+  parseWebhook(body: unknown): PlatformEvent[];
+}
+
+export function marketplaceError(code: "MARKETPLACE_REJECTED" | "MARKETPLACE_UNAVAILABLE", platformMessage?: string) {
+  const e = new Error(code) as Error & { code: string; platformMessage?: string };
+  e.code = code;
+  if (platformMessage) e.platformMessage = platformMessage;
+  return e;
+}
+
+function unavailableAdapter(channel: Channel): MarketplaceAdapter {
+  const fail = (): never => {
+    throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+  };
+  const failAsync = async (): Promise<never> => fail();
+  return {
+    channel,
+    fetchOrder: failAsync,
+    pollEvents: failAsync,
+    ackEvents: failAsync,
+    send: failAsync,
+    cancellationReasons: failAsync,
+    requestCancel: failAsync,
+    answerCancelRequest: failAsync,
+    checkStoreAccess: failAsync,
+    parseWebhook: fail,
+  };
+}
+
+let ifood: MarketplaceAdapter | null = null;
+let food99: MarketplaceAdapter | null = null;
+
+export function getAdapter(channel: Channel): MarketplaceAdapter {
+  if (channel === "ifood") {
+    ifood ??= createIfoodAdapter({
+      fetch: (url, init) => fetch(url, init),
+      env: process.env as Record<string, string | undefined>,
+      now: () => Date.now(),
+    });
+    return ifood;
+  }
+  // 99Food arrives in Task 11.
+  food99 ??= unavailableAdapter("99food");
+  return food99;
+}

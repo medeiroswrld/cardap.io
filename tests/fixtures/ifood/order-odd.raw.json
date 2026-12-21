@@ -1,0 +1,14 @@
+{
+  "_derived": "developer.ifood.com.br returned 403 to automated fetch; shape reconstructed from known iFood Order API v1.0 field names, to be corrected at sandbox homologation",
+  "id": "b7c1e0d4-odd0-4c55-9e1a-2f6d8a3b9c01", "displayId": "7314", "orderType": "DELIVERY", "orderTiming": "IMMEDIATE",
+  "createdAt": "2026-12-01T19:42:10.000Z",
+  "merchant": { "id": "e2a9c4f1-5b3d-4a7e-8c60-1d2f3e4a5b6c", "name": "Loja" },
+  "customer": { "id": "c1", "name": "Cliente iFood", "phone": { "number": "0800 705 0505", "localizer": "12345678" } },
+  "items": [
+    { "name": "Coxinha", "externalCode": "CX-01", "quantity": 30, "unitPrice": 6.5, "price": 195 },
+    { "name": "Refrigerante lata", "quantity": 1, "unitPrice": 0, "price": 0 }
+  ],
+  "total": { "subTotal": 195, "deliveryFee": 5.99, "benefits": 0, "orderAmount": 200.99 },
+  "payments": { "prepaid": 200.99, "pending": 0, "methods": [{ "value": 200.99, "type": "ONLINE", "method": "CREDIT" }] },
+  "delivery": { "deliveredBy": "MERCHANT", "deliveryAddress": { "streetName": " R ", "streetNumber": "", "complement": "", "reference": "Portão azul", "neighborhood": "Centro" } }
+}

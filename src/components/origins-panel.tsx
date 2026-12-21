@@ -223,8 +223,8 @@ export function OriginsPanel({
               </thead>
               <tbody>
                 {report.map((r) => (
-                  <tr key={r.origin}>
-                    <td>{originLabel(r.origin, origins)}</td>
+                  <tr key={`${r.channel ?? "propria"}:${r.origin}`}>
+                    <td>{originLabel(r.origin, origins, r.channel)}</td>
                     <td>{r.orders}</td>
                     <td>{money(r.total_cents)}</td>
                   </tr>

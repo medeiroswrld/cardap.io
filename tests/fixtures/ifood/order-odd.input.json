@@ -1,0 +1,7 @@
+{
+  "address": { "street": " R ", "number": "", "complement": "", "reference": "Portão azul", "neighborhood": "Centro" },
+  "items": [
+    { "name": "Coxinha", "externalCode": "CX-01", "quantity": 30, "unitPriceCents": 650, "details": "" },
+    { "name": "Refrigerante lata", "externalCode": null, "quantity": 1, "unitPriceCents": 0, "details": "" }
+  ]
+}
