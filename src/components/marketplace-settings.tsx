@@ -14,7 +14,7 @@ type Link = {
   pending_orders: number;
   failed_orders: number;
 };
-type Status = { links: Link[]; food99Available: boolean; food99FeePercent: number | null };
+type Status = { links: Link[]; ifoodAvailable: boolean; food99Available: boolean; food99FeePercent: number | null };
 
 const NAMES: Record<Channel, string> = { ifood: "iFood", "99food": "99Food" };
 const show = (n: number | null) => (n === null ? "" : String(n).replace(".", ","));
@@ -185,7 +185,14 @@ export function MarketplaceSettings({ restaurantId, busy }: { restaurantId: stri
       )}
       {status && (
         <>
-          <ChannelBlock channel="ifood" link={link("ifood")} endpoint={endpoint} onStatus={apply} busy={busy} />
+          {status.ifoodAvailable || link("ifood") ? (
+            <ChannelBlock channel="ifood" link={link("ifood")} endpoint={endpoint} onStatus={apply} busy={busy} />
+          ) : (
+            <div className="form-stack">
+              <h3>iFood</h3>
+              <p className="field-help">Em breve</p>
+            </div>
+          )}
           {status.food99Available ? (
             <>
               <ChannelBlock channel="99food" link={link("99food")} endpoint={endpoint} onStatus={apply} busy={busy} />

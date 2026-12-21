@@ -34,8 +34,8 @@ async function handleGET(_request: Request, { params }: Context) {
         "id,number,table_id,status,fulfillment,delivery_fee_cents,payment_method,change_for_cents,coupon_code,discount_cents,total_cents,created_at,estimate_minutes,cancellation_reason,run_id,dining_tables(number),order_addresses(zone_name,street,number,complement,reference),order_items(*),order_status_events(status,created_at)",
       )
       .eq("restaurant_id", id)
+      // Platform orders have no guest session, so this also keeps them out of the tracking page.
       .eq("guest_session_id", session.id)
-      .eq("channel", "propria") // platform orders have no Fome Play tracking page
       .eq("id", orderId)
       .single();
     if (error && error.code !== "PGRST116") throw error;

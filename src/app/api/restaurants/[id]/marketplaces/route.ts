@@ -10,9 +10,15 @@ type Db = Awaited<ReturnType<typeof requireMember>>["supabase"];
 const channel = z.enum(["ifood", "99food"]);
 
 async function status(supabase: Db, id: string) {
+  const ifoodAvailable = Boolean(process.env.IFOOD_CLIENT_ID);
+  const food99Available = Boolean(process.env.FOOD99_APP_ID);
+  // No platform configured: nothing can be linked, so the card says "Em breve" without the database
+  // (this also lets the app run before migration 024 is applied).
+  if (!ifoodAvailable && !food99Available)
+    return { links: [], ifoodAvailable, food99Available, food99FeePercent: null };
   const { data, error } = await supabase.rpc("marketplace_status", { p_restaurant: id });
   if (error) throw error;
-  // Only whether 99Food is configured and the owner's own fee setting; never the credentials.
+  // Only whether each platform is configured and the owner's own fee setting; never the credentials.
   const { data: restaurant, error: feeError } = await supabase
     .from("restaurants")
     .select("food99_fee_percent")
@@ -22,7 +28,8 @@ async function status(supabase: Db, id: string) {
   const fee = restaurant?.food99_fee_percent;
   return {
     links: data ?? [],
-    food99Available: Boolean(process.env.FOOD99_APP_ID),
+    ifoodAvailable,
+    food99Available,
     food99FeePercent: fee === null || fee === undefined ? null : Number(fee),
   };
 }
