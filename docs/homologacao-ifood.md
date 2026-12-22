@@ -106,7 +106,7 @@ Com o app **Fome Play** (centralizado), cada loja nova depende de nós: pedimos 
 
 - Ficam em `marketplace_credentials`, cifrados com AES-256-GCM. A chave é derivada do `IFOOD_CONNECT_CLIENT_SECRET` e cada valor fica preso ao seu restaurante. Sem essa chave, uma cópia do banco não abre nenhum token. Só o servidor lê a tabela (service role), e a tela recebe apenas o estado: "conectado" ou "conecte de novo".
 - As chaves dos apps continuam só na Vercel. O spec diz "nunca no banco" sobre essas chaves, e isso não mudou. O token de cada restaurante precisa ficar no banco porque é dele: o iFood entrega o token uma vez e o Fome Play o renova sozinho.
-- O token é renovado só depois que expira ou quando o iFood o recusa (o iFood pede para não renovar antes). Um servidor por vez renova, com uma trava de 20 segundos em `marketplace_claim_credentials`. A conferência a cada 5 minutos mantém o token das lojas vinculadas sempre válido.
+- O token é renovado só depois que expira ou quando o iFood o recusa (o iFood pede para não renovar antes). Um servidor por vez renova, com uma trava de 20 segundos em `marketplace_claim_credentials`. A consulta a cada 30 segundos (abaixo) mantém o token das lojas conectadas sempre válido.
 - Se o dono revogar o app, ou se o iFood recusar a renovação com 400 ou 401, a loja fica "Com erro" com "A autorização do iFood expirou ou foi revogada. Conecte o iFood de novo em Configurações.". Os pedidos desse restaurante esperam e as outras lojas seguem normalmente. Depois de **Conectar o iFood de novo**, o que estava esperando é processado.
 - Outras recusas na renovação, como um 403 de firewall ou um 404, não derrubam a conexão: a chamada é repetida mais tarde.
 - Se o dono conectar de novo durante uma renovação recusada, vale a conexão nova.
@@ -115,14 +115,24 @@ Com o app **Fome Play** (centralizado), cada loja nova depende de nós: pedimos 
 - **Desvincular** apaga a autorização do restaurante.
 - Trocar o `IFOOD_CONNECT_CLIENT_SECRET` faz todos os restaurantes conectados conectarem de novo. Use o mesmo valor em todo ambiente que usa este banco.
 - Os restaurantes que não conectaram continuam com o token do app Fome Play, como hoje.
-- O webhook aceita eventos assinados por qualquer um dos dois apps.
+
+**Como os pedidos chegam** (`028_ifood_connect_polling.sql`, `029_marketplaces_poll_cron.sql`, rota `/api/cron/marketplaces-poll`):
+
+- O iFood só dá webhook para app centralizado. O portal avisa: "O cadastro e configuração de webhook está disponível somente para aplicativos do tipo Centralizado." Por isso, no Conectar iFood, o Fome Play busca os eventos de cada restaurante conectado a cada 30 segundos (polling), com o token do próprio restaurante.
+- Essa consulta também deixa a loja aberta no iFood: a loja fica online enquanto o polling continua a cada 30 segundos e fica offline quando ele para.
+- Cada consulta grava os eventos novos, cria os pedidos, envia a confirmação dos pedidos com aceite automático e faz o ack dos eventos processados. Um restaurante é consultado no máximo uma vez a cada 20 segundos, mesmo com chamadas sobrepostas.
+- Se o iFood responder que a loja não está mais na autorização (403 com `unauthorizedMerchants`), o Fome Play para de consultar essa loja na hora e a loja fica "Com erro" pedindo para conectar de novo. Consultar várias vezes uma loja sem autorização é infração no iFood e pode bloquear o app. Outro 403, como o de um firewall, não derruba a conexão.
+- O Supabase Cron chama a rota a cada 30 segundos, e só enquanto há restaurante conectado. Se o job parar, a conferência de 5 minutos assume os pedidos, mas a loja aparece fechada no iFood nesse meio-tempo.
+- Os restaurantes que usam o app Fome Play seguem pelo webhook, como hoje. O webhook aceita só a assinatura do app Fome Play.
 
 **Para ligar, nesta ordem:**
 
-1. No portal de desenvolvedores, criar um app **distribuído**. Um app centralizado aprovado não vira distribuído, então é um app novo, com homologação própria nos mesmos módulos (Order e Events) e o mesmo webhook. Sem renovação de token, o app centralizado não serve para isto.
-2. Aplicar `027_marketplace_connect.sql` no Supabase, antes das chaves. Se as chaves entrarem antes, os pedidos seguem com o token do app, mas o botão **Conectar iFood** dá erro.
-3. Na Vercel, criar `IFOOD_CONNECT_CLIENT_ID` e `IFOOD_CONNECT_CLIENT_SECRET` com as chaves do app distribuído e fazer o Redeploy. Você cola os valores; eu não vejo nem digito chaves. Com as duas preenchidas, o botão aparece em Configurações. Sem elas, nada muda.
-4. Conectar uma loja de teste, conferir um pedido no quadro, desvincular e conectar de novo.
+1. App distribuído: criado em 22/12 no portal de desenvolvedores, **Fome Play Conectar** (categoria PDV, módulos Order, Events e Merchant, não listado). Um app centralizado aprovado não vira distribuído, então ele tem homologação própria. Fica "Em desenvolvimento" até a homologação, e só depois o iFood mostra as credenciais dele: "Esse módulo requer a homologação do aplicativo para somente depois disponibilizar as credenciais."
+2. Aplicar no Supabase, antes das chaves e nesta ordem: `027_marketplace_connect.sql`, `028_ifood_connect_polling.sql` e `029_marketplaces_poll_cron.sql`. A 029 usa o segredo `cron_secret` do Vault, o mesmo da 025. Se as chaves entrarem antes da 027, os pedidos seguem com o token do app, mas o botão **Conectar iFood** dá erro.
+3. Para a homologação, criar na Vercel `IFOOD_CONNECT_CLIENT_ID` e `IFOOD_CONNECT_CLIENT_SECRET` com as chaves do app de teste distribuído (**Teste (D)**) e fazer o Redeploy. Foi assim na primeira homologação, com o Teste (C). Você cola os valores; eu não vejo nem digito chaves. Com as duas preenchidas, o botão aparece em Configurações para os restaurantes do plano Profissional. Com as chaves de teste, ele só funciona com a loja de teste. Sem elas, nada muda.
+4. Conectar a loja de teste pelo **Conectar iFood** e conferir um pedido no quadro. Conferir no editor SQL que o job chama a rota: `select status_code, created from net._http_response order by created desc limit 5` deve mostrar `200` a cada 30 segundos.
+5. Rodar o assistente de homologação do **Fome Play Conectar**: módulos Order e Events, a loja de teste e Events: **Polling**. O iFood confere o polling a cada 30 segundos com o header `x-polling-merchants` e o ack depois de cada resposta 200. Uma tentativa a cada 4 horas, e só o dono do app inicia.
+6. Depois da aprovação, trocar `IFOOD_CONNECT_CLIENT_ID` e `IFOOD_CONNECT_CLIENT_SECRET` pelas chaves do Fome Play Conectar e fazer o Redeploy. Com o segredo novo, a loja de teste precisa conectar de novo.
 
 ## O que já foi conferido na loja de teste (22/12)
 

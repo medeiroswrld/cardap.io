@@ -319,6 +319,8 @@ async function restaurantAuth(scope: AdapterScope, deps: ConnectDeps): Promise<I
       current = await renew(restaurantId, refused ?? current.access, keys, deps);
       return current.access;
     },
+    // iFood says this authorization no longer covers the restaurant's store: connect again.
+    storeRefused: () => lost(restaurantId, row.refreshToken, deps),
   };
 }
 

@@ -1385,5 +1385,48 @@ await ok("027: unlinking drops the restaurant's iFood authorization, even before
   await root();
 });
 
+// --- 028: Conectar iFood polling (every 30 s) ---
+const polls = async (limit = 10) => (await db.query("select id from marketplace_claim_polls($1) as t(id)", [limit])).rows.map((r) => r.id);
+const setCredentials = (rest, sql) => db.query(`update marketplace_credentials set ${sql} where restaurant_id=$1`, [rest]);
+
+await ok("028: the polling claim hands each connected restaurant out once every 20 seconds", async () => {
+  await root();
+  await setPlan(a, "profissional");
+  await login(ownerA);
+  await db.query("select link_marketplace($1,'ifood','m-poll-a')", [a]);
+  await root();
+  // b authorized the app but has no iFood link: nothing to poll.
+  await db.query("update marketplace_links set status='desvinculado' where restaurant_id=$1 and channel='ifood'", [b]);
+  for (const r of [a, b])
+    await db.query(
+      "insert into marketplace_credentials(restaurant_id,channel,access_token,access_expires_at,refresh_token) values($1,'ifood','x',now(),'y')",
+      [r],
+    );
+  for (const who of [() => login(ownerA), anon]) {
+    await who();
+    await rejects(() => polls(), "permission denied");
+  }
+  await root();
+  assert.deepEqual(await polls(), [a]);
+  // Claimed: not again within 20 seconds, whatever calls.
+  assert.deepEqual(await polls(), []);
+  assert.ok((await db.query("select polled_at from marketplace_credentials where restaurant_id=$1", [a])).rows[0].polled_at);
+  await setCredentials(a, "polled_at=now()-interval '21 seconds'");
+  assert.deepEqual(await polls(), [a]);
+  // The limit, then the least recently polled first.
+  await setCredentials(a, "polled_at=null");
+  assert.deepEqual(await polls(0), []);
+  // A refused authorization is never polled (the owner connects again).
+  await setCredentials(a, "broken_at=now()");
+  assert.deepEqual(await polls(), []);
+  // Unlinked: no polling either.
+  await setCredentials(a, "broken_at=null");
+  await db.query("update marketplace_links set status='desvinculado' where restaurant_id=$1 and channel='ifood'", [a]);
+  assert.deepEqual(await polls(), []);
+  // A link with an error is still polled: the error may be passing.
+  await db.query("update marketplace_links set status='erro' where restaurant_id=$1 and channel='ifood'", [a]);
+  assert.deepEqual(await polls(), [a]);
+});
+
 await root();
 console.log(`${count} marketplace DB tests passed`);

@@ -357,7 +357,8 @@ test("every exported API method uses the wrapper with an allowlisted static rout
     }
   }
   // 69: POST and PUT /api/restaurants/[id]/marketplaces/connect (Conectar iFood).
-  assert.equal(count, 69);
+  // 70: POST /api/cron/marketplaces-poll (Conectar iFood polling, every 30 s).
+  assert.equal(count, 70);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
@@ -516,6 +517,7 @@ test("marketplace routes are allowlisted and marketplace codes map to statuses",
   for (const [method, route] of [
     ["POST", "/api/marketplaces/[channel]/webhook"],
     ["POST", "/api/cron/marketplaces-reconcile"],
+    ["POST", "/api/cron/marketplaces-poll"],
     ["PUT", "/api/restaurants/[id]/marketplaces"],
     ["POST", "/api/restaurants/[id]/orders/[orderId]/platform"],
     ["POST", "/api/restaurants/[id]/marketplaces/connect"],

@@ -6,6 +6,7 @@ import {
   processingOrder,
   storeWebhookEvents,
   type MarketplaceDb,
+  type PollResult,
   type ProcessResult,
   type ReconcileAllResult,
 } from "./process";
@@ -29,8 +30,9 @@ export type WebhookDeps = {
   /** Without a scope: the app's adapter (parsing). With a store: that store's restaurant's adapter. */
   adapterFor: (channel: Channel, scope?: AdapterScope) => MarketplaceAdapter;
   /**
-   * Signing secret(s) of the channel; undefined when not configured. iFood signs each event with the
-   * secret of the app the store authorized (IFOOD_CLIENT_SECRET or IFOOD_CONNECT_CLIENT_SECRET).
+   * Signing secret(s) of the channel (any one may match); undefined when not configured. iFood
+   * signs with the app's IFOOD_CLIENT_SECRET. The Conectar iFood app (distributed) has no webhook:
+   * iFood offers it to centralized apps only, so its events come by polling (pollConnected).
    */
   secretFor: (channel: Channel) => string | undefined | (string | undefined)[];
   now?: () => Date;
@@ -202,6 +204,20 @@ export async function handleReconcile(authHeader: string | null, deps: Reconcile
       errors: out.errors.length,
     },
   };
+}
+
+export type PollDeps = {
+  /** CRON_SECRET; undefined when not configured (then every call is refused). */
+  secret: string | undefined;
+  run: () => Promise<PollResult>;
+};
+
+/** Cron entry every 30 s (029): Conectar iFood polling of the connected restaurants. */
+export async function handlePoll(authHeader: string | null, deps: PollDeps): Promise<HandlerResult> {
+  if (!cronAuthorized(authHeader, deps.secret)) return { status: 401, body: { error: "UNAUTHORIZED" } };
+  const out = await deps.run();
+  // Only the count of errors: their texts may carry platform messages.
+  return { status: 200, body: { polled: out.polled, processed: out.processed, pending: out.pending, errors: out.errors.length } };
 }
 
 /**

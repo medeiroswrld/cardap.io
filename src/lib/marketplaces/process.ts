@@ -66,6 +66,11 @@ export interface MarketplaceDb {
   reconcileCandidates(limit: number): Promise<string[]>;
   claimReconcile(restaurantId: string): Promise<boolean>;
   finishReconcile(restaurantId: string, error: string | null): Promise<void>;
+  /**
+   * Conectar iFood (028): restaurants with their own iFood authorization and an iFood link, not
+   * polled in the last 20 seconds, least recently polled first; each one is claimed once.
+   */
+  claimPolls(limit: number): Promise<string[]>;
 }
 
 export type EventDeps = {
@@ -100,6 +105,10 @@ const PLACED_FAST_LIMIT = 20;
 const RESTAURANT_SYNC_BUDGET_MS = 20_000;
 const RECONCILE_PER_CALL = 10;
 const RECONCILE_ALL_BUDGET_MS = 45_000;
+// Conectar iFood polling (every 30 s, 029): a budget under the interval, a few restaurants at a time.
+const POLL_PER_CALL = 60;
+const POLL_CONCURRENCY = 6;
+const POLL_BUDGET_MS = 20_000;
 const SQL_CODES = ["NOT_FOUND", "STORE_NOT_LINKED", "INVALID_INPUT", "STALE_ORDER"] as const;
 
 const isRejected = (e: unknown) => (e as { code?: unknown } | null)?.code === "MARKETPLACE_REJECTED";
@@ -302,8 +311,12 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
     out.error = errorText(e);
     return out;
   }
-  if (!out.claimed) return out;
+  if (out.claimed) await reconcileClaimed(restaurantId, deps, out);
+  return out;
+}
 
+/** The reconcile of a restaurant someone already claimed (reconcile or polling claim); never throws. */
+async function reconcileClaimed(restaurantId: string, deps: JobDeps, out: ReconcileResult): Promise<void> {
   const errors: string[] = [];
   const since = new Date(clock(deps).getTime() - RETRY_WINDOW_MS);
   let links: StoreLink[] = [];
@@ -381,7 +394,6 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
   } catch {
     // The 2-minute lease expires on its own; the next call retries.
   }
-  return out;
 }
 
 /**
@@ -479,6 +491,47 @@ export async function syncRestaurant(restaurantId: string, input: JobDeps): Prom
     // Failed rows stay queued.
   }
   await reconcileRestaurant(restaurantId, deps);
+}
+
+export type PollResult = { polled: number; processed: number; pending: number; errors: string[] };
+
+/**
+ * Conectar iFood polling (Supabase Cron every 30 s, 029). iFood gives distributed apps no webhook,
+ * so a connected restaurant's events come from polling with its own token, which also keeps its
+ * store online in iFood. Each claimed restaurant gets the whole reconcile (poll, process, ack, link
+ * status), then the confirm of the orders it just created is sent. Never throws; 20 s budget.
+ */
+export async function pollConnected(input: JobDeps): Promise<PollResult> {
+  const deps: JobDeps = { ...input, deadline: input.deadline ?? new Date(clock(input).getTime() + POLL_BUDGET_MS) };
+  const out: PollResult = { polled: 0, processed: 0, pending: 0, errors: [] };
+  let ids: string[];
+  try {
+    ids = await deps.db.claimPolls(POLL_PER_CALL);
+  } catch (e) {
+    out.errors.push(errorText(e));
+    return out;
+  }
+  let next = 0;
+  // A claimed restaurant left out by the deadline is claimed again on the next run.
+  const worker = async () => {
+    while (next < ids.length && !pastDeadline(deps)) {
+      const restaurantId = ids[next++];
+      const result: ReconcileResult = { claimed: true, processed: 0, pending: 0, error: null };
+      await reconcileClaimed(restaurantId, deps, result);
+      out.polled++;
+      out.processed += result.processed;
+      out.pending += result.pending;
+      if (result.error) out.errors.push(result.error);
+      if (result.processed === 0 || pastDeadline(deps)) continue;
+      try {
+        await drainOutbox(deps, 20, undefined, restaurantId);
+      } catch (e) {
+        out.errors.push(errorText(e)); // Failed rows stay queued for the 1-minute cron.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(POLL_CONCURRENCY, ids.length) }, worker));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +735,11 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
     },
     async finishReconcile(restaurantId, error) {
       await rpc("marketplace_finish_reconcile", { p_restaurant: restaurantId, p_error: error });
+    },
+    async claimPolls(limit) {
+      const rows = await rpc<unknown[] | null>("marketplace_claim_polls", { p_limit: limit });
+      // A setof uuid comes back as plain values; a row object is accepted too.
+      return (rows ?? []).map((r) => String(typeof r === "object" && r !== null ? Object.values(r)[0] : r));
     },
   };
 }

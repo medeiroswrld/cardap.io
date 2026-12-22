@@ -44,6 +44,12 @@ export type IfoodAuth = {
    * store check renews it once on 403. A restaurant's own token already covers its store.
    */
   renewsOn403: boolean;
+  /**
+   * A restaurant's own token only. iFood says this authorization no longer covers the restaurant's
+   * store (403 { unauthorizedMerchants } on polling): the connection stops and the owner connects
+   * again. Throws the reconnect error (MARKETPLACE_UNAVAILABLE if a reconnection replaced it meanwhile).
+   */
+  storeRefused?: () => Promise<never>;
 };
 
 type Deps = {
@@ -146,6 +152,13 @@ const iso = (v: unknown, fallback: number) => {
   return Number.isNaN(d.getTime()) ? new Date(fallback).toISOString() : d.toISOString();
 };
 
+// iFood's 403 on polling lists the stores the token does not cover: { unauthorizedMerchants: [...] }.
+function refusedStoresOf(body: unknown): string[] {
+  const list = obj(body).unauthorizedMerchants;
+  if (!Array.isArray(list)) return [];
+  return list.map((x) => str(x) || str(obj(x).id) || str(obj(x).merchantId)).filter(Boolean);
+}
+
 function platformMessage(body: unknown): string | undefined {
   const b = obj(body);
   const e = obj(b.error);
@@ -245,8 +258,10 @@ export function createIfoodAdapter({ fetch, env, now, auth }: Deps): Marketplace
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
         const rejected = marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(r.body), bearer));
-        // Some answers mean something precise (verifyDeliveryCode: 400 or 422 = wrong code).
+        // Some answers mean something precise (verifyDeliveryCode: 400 or 422 = wrong code; polling:
+        // 403 with the stores the token does not cover).
         (rejected as Error & { status?: number }).status = r.status;
+        if (r.status === 403) (rejected as Error & { refusedStores?: string[] }).refusedStores = refusedStoresOf(r.body);
         throw rejected;
       }
       throw marketplaceError("MARKETPLACE_UNAVAILABLE");
@@ -442,7 +457,21 @@ export function createIfoodAdapter({ fetch, env, now, auth }: Deps): Marketplace
     },
     async pollEvents(storeIds) {
       if (storeIds.length === 0) return [];
-      const r = await call("GET", "/events/v1.0/events:polling", { headers: { "x-polling-merchants": storeIds.join(",") } });
+      let r: Awaited<ReturnType<typeof call>>;
+      try {
+        r = await call("GET", "/events/v1.0/events:polling", { headers: { "x-polling-merchants": storeIds.join(",") } });
+      } catch (e) {
+        // The owner took the store out of the restaurant's own authorization. Polling a store
+        // without authorization again and again is an infraction at iFood (it can block the app),
+        // so that connection stops here and the link asks to connect again. Any other 403 (a
+        // firewall's) proves nothing; the app's token has nothing to stop.
+        const refused = (e as { refusedStores?: unknown } | null)?.refusedStores;
+        if (Array.isArray(refused) && storeIds.some((id) => refused.includes(id))) {
+          const source = await restaurantAuth();
+          if (source?.storeRefused) await source.storeRefused();
+        }
+        throw e;
+      }
       const list = Array.isArray(r.body) ? r.body : [];
       return list.map(mapEvent).filter((e): e is PlatformEvent => e !== null);
     },

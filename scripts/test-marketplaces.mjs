@@ -660,6 +660,9 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
     async finishReconcile(restaurantId, error) {
       finished.push({ restaurantId, error });
     },
+    async claimPolls(limit) {
+      return (this.connected ?? []).slice(0, limit);
+    },
   };
 }
 
@@ -1215,6 +1218,112 @@ test("reconcile route: wrong or missing secret is 401 and runs nothing", async (
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.body, { autoAccepted: 1, sent: 2, failed: 1, reconciled: 3, purged: 7, errors: 1 });
   assert.equal(runs, 1);
+});
+
+test("poll: each connected restaurant gets its reconcile with its own adapter, then its new orders' confirm", async () => {
+  const db = fakeDb({ links: [{ restaurantId: "r1", channel: "ifood", storeId: "m-1" }, { restaurantId: "r2", channel: "ifood", storeId: "m-2" }] });
+  db.connected = ["r1"]; // r2 uses the Fome Play app: its events come by webhook
+  db.autoAcceptOnCreate = true;
+  const adapter = fakeAdapter({ poll: [ev("e1", "placed", "A")] });
+  const scopes = [];
+  const out = await proc.pollConnected({ db, adapterFor: (channel, scope) => (scopes.push(scope), adapter) });
+  assert.deepEqual(out, { polled: 1, processed: 1, pending: 0, errors: [] });
+  assert.ok(scopes.length > 0 && scopes.every((s) => s?.restaurantId === "r1"));
+  assert.deepEqual(adapter.calls.poll, [["m-1"]]);
+  assert.deepEqual(adapter.calls.ack, [["e1"]]);
+  // The confirm goes out in this run, not on the next 1-minute cron.
+  assert.deepEqual(adapter.calls.send.map((c) => c.action), ["confirm"]);
+  // The link status is kept up to date, and the polling claim (028) stands for the reconcile claim.
+  assert.deepEqual(db.finished, [{ restaurantId: "r1", error: null }]);
+  assert.equal(db.claims.size, 0);
+  // Nothing new: no outbound call.
+  adapter.state.poll = [];
+  const quiet = await proc.pollConnected({ db, adapterFor: () => adapter });
+  assert.deepEqual(quiet, { polled: 1, processed: 0, pending: 0, errors: [] });
+  assert.equal(adapter.calls.send.length, 1);
+});
+
+test("poll: a failed claim is reported and never thrown; errors reach the link; no restaurant starts past the deadline", async () => {
+  const db = fakeDb();
+  db.claimPolls = async () => {
+    throw new Error("db down");
+  };
+  assert.deepEqual(await proc.pollConnected({ db, adapterFor: () => fakeAdapter() }), { polled: 0, processed: 0, pending: 0, errors: ["db down"] });
+
+  const down = fakeDb();
+  down.connected = ["r1"];
+  const failing = fakeAdapter();
+  failing.pollEvents = async () => {
+    throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+  };
+  const r = await proc.pollConnected({ db: down, adapterFor: () => failing });
+  assert.deepEqual(r, { polled: 1, processed: 0, pending: 0, errors: ["MARKETPLACE_UNAVAILABLE"] });
+  assert.deepEqual(down.finished, [{ restaurantId: "r1", error: "MARKETPLACE_UNAVAILABLE" }]);
+
+  const late = fakeDb();
+  late.connected = ["r1"];
+  const idle = fakeAdapter();
+  const none = await proc.pollConnected({ db: late, adapterFor: () => idle, deadline: new Date(0) });
+  assert.equal(none.polled, 0);
+  assert.deepEqual(idle.calls.poll, []);
+  assert.deepEqual(late.finished, []);
+});
+
+test("poll: up to 6 restaurants at a time, each polled once", async () => {
+  const ids = Array.from({ length: 9 }, (_, i) => "r" + i);
+  const db = fakeDb({ links: ids.map((id, i) => ({ restaurantId: id, channel: "ifood", storeId: "m-" + i })) });
+  db.connected = ids;
+  let running = 0;
+  let peak = 0;
+  const adapter = fakeAdapter();
+  adapter.pollEvents = async (stores) => {
+    adapter.calls.poll.push(stores);
+    running++;
+    peak = Math.max(peak, running);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    running--;
+    return [];
+  };
+  const out = await proc.pollConnected({ db, adapterFor: () => adapter });
+  assert.equal(out.polled, 9);
+  assert.equal(peak, 6);
+  assert.deepEqual(adapter.calls.poll.flat().sort(), ids.map((_, i) => "m-" + i).sort());
+});
+
+test("poll route: wrong or missing secret is 401 and runs nothing", async () => {
+  let runs = 0;
+  const deps = (secret) => ({
+    secret,
+    run: async () => {
+      runs++;
+      return { polled: 2, processed: 3, pending: 1, errors: ["x", "y"] };
+    },
+  });
+  for (const [header, secret] of [[null, "cron-s"], ["Bearer nope", "cron-s"], ["cron-s", "cron-s"], ["Bearer ", undefined], ["Bearer undefined", undefined]]) {
+    assert.equal((await http.handlePoll(header, deps(secret))).status, 401, String(header));
+  }
+  assert.equal(runs, 0);
+  const ok = await http.handlePoll("Bearer cron-s", deps("cron-s"));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, { polled: 2, processed: 3, pending: 1, errors: 2 });
+  assert.equal(runs, 1);
+});
+
+test("polling cron: every 30 seconds, only while a restaurant is connected, under the route's 30 s", () => {
+  const sql = fs.readFileSync("supabase/migrations/029_marketplaces_poll_cron.sql", "utf8");
+  assert.match(sql, /'marketplaces-poll',\s*'30 seconds'/);
+  assert.match(sql, /url := 'https:\/\/fomeplay\.com\.br\/api\/cron\/marketplaces-poll'/);
+  assert.match(sql, /vault\.decrypted_secrets where name = 'cron_secret'/);
+  assert.match(sql, /where exists \(\s*select 1 from public\.marketplace_credentials c/);
+  assert.match(sql, /where c\.broken_at is null/);
+  assert.match(sql, /timeout_milliseconds := 25000/);
+  const route = fs.readFileSync("src/app/api/cron/marketplaces-poll/route.ts", "utf8");
+  assert.match(route, /^export const maxDuration = 30;$/m);
+  // Without the Conectar iFood keys, nothing is claimed or polled.
+  assert.match(route, /connectAvailable\(process\.env\)\s*\?\s*pollConnected\(marketplaceDeps\(\)\)/);
+  // The webhook only takes the Fome Play app's secret: iFood gives distributed apps no webhook.
+  const webhook = fs.readFileSync("src/app/api/marketplaces/[channel]/webhook/route.ts", "utf8");
+  assert.doesNotMatch(webhook, /IFOOD_CONNECT_CLIENT_SECRET/);
 });
 
 test("marketplace error messages and plan feature", () => {
@@ -2237,7 +2346,33 @@ test("connect: the store check with a restaurant's token never renews it on 403"
   assert.equal(f.calls[0].headers["x-polling-merchants"], "m-2");
 });
 
-test("webhook: a signature made with the Conectar iFood app's secret is accepted too", async () => {
+test("connect: polling a store the owner took out of the authorization stops the connection; nothing is polled again", async () => {
+  const POLL = "GET /events/v1.0/events:polling";
+  const f = connectFake({ [POLL]: res(403, { message: "Unauthorized merchants", unauthorizedMerchants: ["m-1"] }) });
+  connected(f.store, f.clock);
+  const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).pollEvents(["m-1"]));
+  assert.equal(e.code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(e.reconnect, true);
+  assert.deepEqual(f.store.broken.map((b) => b.restaurantId), ["r1"]);
+  assert.match(f.store.broken[0].message, /Conecte o iFood de novo/);
+  // Broken: the next run makes no call to iFood (and never uses the app token instead).
+  const before = f.calls.length;
+  assert.equal((await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).pollEvents(["m-1"]))).reconnect, true);
+  assert.equal(f.calls.length, before);
+  // Another 403 (a firewall's, or another store listed) proves nothing: kept, refused as before.
+  for (const body of [{ message: "Forbidden" }, { unauthorizedMerchants: ["m-2"] }, "<html>"]) {
+    const g = connectFake({ [POLL]: res(403, body) });
+    connected(g.store, g.clock);
+    assert.equal((await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, g.deps).pollEvents(["m-1"]))).code, "MARKETPLACE_REJECTED");
+    assert.deepEqual(g.store.broken, []);
+  }
+  // The app's token (a store of the Fome Play app): nothing to stop, the refusal goes on as before.
+  const h = connectFake({ [POLL]: res(403, { unauthorizedMerchants: ["m-9"] }), [TOKEN_ROUTE]: res(200, { accessToken: "app-tok", expiresIn: 3600 }) });
+  assert.equal((await codeOf(cx.scopedIfoodAdapter({ storeId: "m-9" }, h.deps).pollEvents(["m-9"]))).code, "MARKETPLACE_REJECTED");
+  assert.deepEqual(h.store.broken, []);
+});
+
+test("webhook: with several signing secrets, a signature made with any one of them is accepted", async () => {
   const body = JSON.stringify([{ id: "w-cx", kind: "other", orderId: "A" }]);
   const two = { secretFor: () => [WEBHOOK_SECRET, "connect-secret"] };
   assert.equal((await http.handleWebhook("ifood", body, signed(body, "connect-secret"), webhookDeps(two).deps)).status, 202);

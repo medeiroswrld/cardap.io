@@ -6,12 +6,9 @@ import type { Channel } from "@/lib/marketplaces/types";
 
 type Context = { params: Promise<{ channel: string }> };
 
-// Signing secrets per platform, read from env only (never logged). iFood signs each event with the
-// secret of the app the store authorized: the Fome Play app or the Conectar iFood app.
-const secretFor = (channel: Channel) =>
-  channel === "ifood"
-    ? [process.env.IFOOD_CLIENT_SECRET, process.env.IFOOD_CONNECT_CLIENT_SECRET]
-    : process.env.FOOD99_APP_SECRET;
+// Signing secrets per platform, read from env only (never logged). Only the Fome Play app
+// (centralized) has a webhook: iFood gives distributed apps none, so Conectar iFood polls (029).
+const secretFor = (channel: Channel) => (channel === "ifood" ? process.env.IFOOD_CLIENT_SECRET : process.env.FOOD99_APP_SECRET);
 
 async function handlePOST(request: Request, { params }: Context) {
   try {

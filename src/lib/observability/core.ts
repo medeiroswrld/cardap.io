@@ -159,6 +159,7 @@ const routes = new Set([
   "/api/courier/locations",
   "/api/cron/purge-courier-locations",
   "/api/cron/marketplaces-reconcile",
+  "/api/cron/marketplaces-poll",
   "/api/marketplaces/[channel]/webhook",
   ...[
     "catalog",
