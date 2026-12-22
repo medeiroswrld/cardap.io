@@ -166,7 +166,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
         const rejected = marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(parsed), headers));
-        // Some answers mean something precise (verifyDeliveryCode: 422 = wrong code).
+        // Some answers mean something precise (verifyDeliveryCode: 400 or 422 = wrong code).
         (rejected as Error & { status?: number }).status = r.status;
         throw rejected;
       }
@@ -387,12 +387,15 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       await call("POST", order(externalId, ACTION_PATHS[action]), action === "dispatch" ? { body: { deliveredBy: "MERCHANT" } } : {});
     },
     async verifyDeliveryCode(externalId, code) {
-      // 200 {"valid":true}: iFood then concludes the order (CONCLUDED event). 422: wrong code.
+      // 200 {"valid":true}: iFood then concludes the order (CONCLUDED event). A wrong code comes
+      // back as 400 (what iFood answered on the test store) or 422 (the docs): the person types it
+      // again. Anything else (404, 409...) stays a platform refusal.
       try {
         const r = await call("POST", order(externalId, "verifyDeliveryCode"), { body: { code } });
         return obj(r.body).valid !== false;
       } catch (e) {
-        if ((e as { status?: unknown }).status === 422) return false;
+        const status = (e as { status?: unknown }).status;
+        if (status === 400 || status === 422) return false;
         throw e;
       }
     },

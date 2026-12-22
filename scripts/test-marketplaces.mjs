@@ -1749,7 +1749,7 @@ test("ifood: DELIVERY_DROP_CODE_REQUESTED maps to delivery_code_requested", () =
   assert.equal(evs[0].externalOrderId, "o-1");
 });
 
-test("ifood: verifyDeliveryCode posts the code; 422 or valid:false is a wrong code; other failures throw", async () => {
+test("ifood: verifyDeliveryCode posts the code; 400, 422 or valid:false is a wrong code; other failures throw", async () => {
   const path = "POST /order/v1.0/orders/o-1/verifyDeliveryCode";
   let sent;
   const ok = makeFake({
@@ -1760,11 +1760,13 @@ test("ifood: verifyDeliveryCode posts the code; 422 or valid:false is a wrong co
   });
   assert.equal(await ok.adapter.verifyDeliveryCode("o-1", "6543"), true);
   assert.deepEqual(sent, { code: "6543" });
+  // The iFood test store answered a wrong code with 400; the docs say 422. Both: type it again.
+  assert.equal(await makeFake({ [path]: res(400, { message: "Invalid delivery code" }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
   assert.equal(await makeFake({ [path]: res(422, { message: "Invalid code" }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
   assert.equal(await makeFake({ [path]: res(200, { valid: false }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
   const down = await codeOf(makeFake({ [path]: res(503, {}) }).adapter.verifyDeliveryCode("o-1", "1234"));
   assert.equal(down.code, "MARKETPLACE_UNAVAILABLE");
-  const refused = await codeOf(makeFake({ [path]: res(400, { message: "Pedido não despachado" }) }).adapter.verifyDeliveryCode("o-1", "1234"));
+  const refused = await codeOf(makeFake({ [path]: res(404, { message: "Order not eligible" }) }).adapter.verifyDeliveryCode("o-1", "1234"));
   assert.equal(refused.code, "MARKETPLACE_REJECTED");
   assert.equal((await codeOf(adapterMod.getAdapter("99food").verifyDeliveryCode("x", "1234"))).code, "MARKETPLACE_UNAVAILABLE");
 });
