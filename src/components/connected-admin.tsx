@@ -166,9 +166,10 @@ export function ConnectedAdmin({ id }: { id: string }) {
         () => void refresh(),
       )
       .subscribe();
-    const timer = setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, 15000);
+    // Polls in a background tab too: Realtime can stop delivering with no error (the channel
+    // still looks joined), and the new-order alert of a background tab depends on this refresh.
+    // The browser stretches background timers to about a minute, which bounds the delay.
+    const timer = setInterval(() => void refresh(), 15000);
     const visible = () => {
       if (!document.hidden) void refresh();
     };

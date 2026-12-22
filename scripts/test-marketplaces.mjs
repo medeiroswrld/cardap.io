@@ -1612,6 +1612,15 @@ test("platform route: a stale order says it was updated, and the board reloads o
   assert.match(boardSource, /err\.status === 409\) \{[\s\S]{0,400}setNotice\(err\.message\);\s*await onChanged\(\);/);
 });
 
+test("board: a background tab keeps polling, since Realtime can go quiet with no error", () => {
+  // Found after the iFood homologation: a board tab open for 40 minutes still had its channel
+  // "joined", yet got no events, and the hidden tab skipped the poll, so #301 sat in "Saiu para
+  // entrega" for 18 minutes. The new-order alert of a background tab depends on this poll too.
+  const admin = fs.readFileSync("src/components/connected-admin.tsx", "utf8");
+  assert.match(admin, /const timer = setInterval\(\(\) => void refresh\(\), 15000\);/);
+  assert.doesNotMatch(admin, /setInterval\(\(\) => \{\s*if \(!document\.hidden\)/);
+});
+
 test("webhook and cron routes export maxDuration 60", () => {
   for (const file of ["src/app/api/marketplaces/[channel]/webhook/route.ts", "src/app/api/cron/marketplaces-reconcile/route.ts"]) {
     assert.match(fs.readFileSync(file, "utf8"), /^export const maxDuration = 60;$/m, file);
