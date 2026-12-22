@@ -316,16 +316,13 @@ test("ifood: send hits the right path per action", async () => {
   }
 });
 
-test("ifood: cancellation helpers and store access", async () => {
+test("ifood: cancellation helpers", async () => {
   const f = makeFake({
     "GET /order/v1.0/orders/o1/cancellationReasons": res(200, { reasons: [{ code: "501", description: "Falta de item" }, { description: "sem código" }] }),
     "GET /order/v1.0/orders/o2/cancellationReasons": res(200, [{ cancelCodeId: "503", description: "Antigo" }]),
     "POST /order/v1.0/orders/o1/requestCancellation": res(202, { status: "ACCEPTED" }),
     "POST /order/v1.0/disputes/d1/accept": res(201, { id: "s1", status: "ACCEPTED", disputeId: "d1" }),
     "POST /order/v1.0/disputes/d1/reject": res(201, { id: "s2", status: "REJECTED", disputeId: "d1" }),
-    "GET /merchant/v1.0/merchants/ok": res(200, {}),
-    "GET /merchant/v1.0/merchants/no": res(403, { message: "forbidden" }),
-    "GET /merchant/v1.0/merchants/down": res(503),
   });
   assert.deepEqual(await f.adapter.cancellationReasons("o1"), [{ code: "501", label: "Falta de item" }]);
   assert.deepEqual(await f.adapter.cancellationReasons("o2"), [{ code: "503", label: "Antigo" }]);
@@ -340,9 +337,6 @@ test("ifood: cancellation helpers and store access", async () => {
   await f.adapter.answerCancelRequest("o1", false, { id: "d1", acceptReason: "CUSTOMER_REQUEST" });
   assert.equal(f.calls.at(-1).path, "/order/v1.0/disputes/d1/reject");
   assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "UNKNOWN_ISSUE" });
-  assert.equal(await f.adapter.checkStoreAccess("ok"), true);
-  assert.equal(await f.adapter.checkStoreAccess("no"), false);
-  assert.equal((await codeOf(f.adapter.checkStoreAccess("down")))?.code, "MARKETPLACE_UNAVAILABLE");
 });
 
 test("ifood: 4xx is MARKETPLACE_REJECTED with platform message; 5xx/network is MARKETPLACE_UNAVAILABLE", async () => {
@@ -471,6 +465,38 @@ test("ifood: a changed client secret fetches a new token", async () => {
   assert.equal(nTokens(a.calls), 1);
   assert.equal(nTokens(b.calls), 1); // different secret: not served from A's cache
   assert.equal(nTokens(c.calls), 0); // same secret: cache hit
+});
+
+test("ifood: store access is checked with Events polling and renews the token once on 403", async () => {
+  // The Fome Play app is homologated for Order and Events only: the portal marks Merchant as
+  // "Módulo não homologado", so the check polls with x-polling-merchants instead of calling the
+  // Merchant API. iFood answers 403 { unauthorizedMerchants } for a store that did not authorize
+  // the app, and a token issued before the store approved does not see it ("se o acesso foi
+  // aprovado recentemente, gere um novo token"): the check renews the token once on 403.
+  const f = makeFake({
+    "GET /events/v1.0/events:polling": (init) => {
+      const store = init.headers["x-polling-merchants"];
+      if (store === "down") return res(503);
+      if (store === "ok") return res(204);
+      if (store === "late" && init.headers.Authorization !== "Bearer tok-1") return res(204);
+      return res(403, { unauthorizedMerchants: [store] });
+    },
+    "POST /order/v1.0/orders/o9/confirm": res(403, { message: "forbidden" }),
+  });
+  const nTokens = () => f.calls.filter((c) => c.path === TOKEN).length;
+  assert.equal(await f.adapter.checkStoreAccess("late"), true); // tok-1 is older than the approval
+  assert.equal(nTokens(), 2);
+  assert.equal(await f.adapter.checkStoreAccess("ok"), true); // reuses tok-2
+  assert.equal(nTokens(), 2);
+  assert.equal(await f.adapter.checkStoreAccess("no"), false); // still 403 with a new token: no access
+  assert.equal(nTokens(), 3);
+  assert.equal((await codeOf(f.adapter.checkStoreAccess("down")))?.code, "MARKETPLACE_UNAVAILABLE");
+  const polls = f.calls.filter((c) => c.path === "/events/v1.0/events:polling");
+  assert.deepEqual(polls.map((c) => c.headers["x-polling-merchants"]), ["late", "late", "ok", "no", "no", "down"]);
+  assert.ok(f.calls.every((c) => !c.path.startsWith("/merchant/")));
+  // Only the store check renews the token on 403: an action that gets 403 is rejected as before.
+  assert.equal((await codeOf(f.adapter.send("confirm", "o9")))?.code, "MARKETPLACE_REJECTED");
+  assert.equal(nTokens(), 3);
 });
 
 test("ifood: concurrent first calls share one token request; failure clears it", async () => {

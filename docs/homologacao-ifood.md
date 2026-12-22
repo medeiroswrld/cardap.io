@@ -89,7 +89,7 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
   2. Na Vercel, troque `IFOOD_CLIENT_ID` e `IFOOD_CLIENT_SECRET` pelas chaves do **Fome Play** e faça o Redeploy. Você cola os valores; eu não vejo nem digito chaves. O `IFOOD_API_URL` não muda. O token do iFood só enxerga as lojas que já tinham autorizado o app quando ele foi emitido, e o Fome Play guarda o token até expirar.
   3. No portal, confirme no app **Fome Play** o webhook `https://fomeplay.com.br/api/marketplaces/ifood/webhook`.
   4. Peça o acesso à loja real: no portal, em **Meus aplicativos → Fome Play → Permissões**, busque a loja pelo ID ou CNPJ e envie a solicitação. No Portal do Parceiro, um usuário com perfil de Dono aprova. Se esse usuário for desativado ou excluído, a integração para e a solicitação precisa ser enviada de novo.
-  5. Só depois da aprovação, vincule a loja real em **Configurações → iFood e 99Food**, com o ID longo da loja (tela da loja no Portal do Parceiro). Se o Fome Play disser que ainda não tem acesso mesmo depois da aprovação, faça um Redeploy e tente de novo.
+  5. Só depois da aprovação, vincule a loja real em **Configurações → iFood e 99Food**, com o ID longo da loja (tela da loja no Portal do Parceiro). Se o Fome Play disser que ainda não tem acesso, confira a aprovação e tente de novo: nessa hora ele pede um token novo ao iFood. A conferência usa a consulta de eventos (módulo Events), porque o app foi homologado só em Order e Events; o portal marca o módulo Merchant como "Módulo não homologado".
 
 ## O que já foi conferido na loja de teste (22/12)
 

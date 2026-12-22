@@ -1,5 +1,7 @@
 /**
- * iFood adapter (Merchant API: Authentication, Order, Events, Merchant modules).
+ * iFood adapter (Merchant API: Authentication, Order and Events modules). The Fome Play app is
+ * homologated for Order and Events only (approved on 2026-12-22); the portal marks the Merchant
+ * module "Módulo não homologado", so nothing here calls it.
  *
  * DOCS STATUS: checked on 2026-12-22 against the logged-in developer portal (the guides and the API
  * reference): authentication (client_credentials, form body), order details fields, order and
@@ -100,7 +102,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
   async function call(
     method: string,
     path: string,
-    opts: { body?: unknown; headers?: Record<string, string>; notFoundUnavailable?: boolean } = {},
+    opts: { body?: unknown; headers?: Record<string, string>; notFoundUnavailable?: boolean; renewTokenOn403?: boolean } = {},
   ) {
     const base = env.IFOOD_API_URL;
     const clientId = env.IFOOD_CLIENT_ID;
@@ -145,7 +147,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       return out;
     }
 
-    async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false) {
+    async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false, renewOn403 = false) {
       let r;
       try {
         r = await fetch(base + p, { method: m, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
@@ -161,7 +163,7 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       }
       if (r.ok) return { status: r.status, body: parsed };
       if (isToken) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
-      if (r.status === 401) return { status: 401, body: parsed };
+      if (r.status === 401 || (r.status === 403 && renewOn403)) return { status: r.status, body: parsed };
       // iFood may answer 404 for an order for a short while right after it is placed: retry later.
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
@@ -177,9 +179,11 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     for (let attempt = 0; attempt < 2; attempt++) {
       const headers: Record<string, string> = { ...(opts.headers ?? {}), Authorization: `Bearer ${await token()}` };
       if (payload !== undefined) headers["Content-Type"] = "application/json";
-      const r = await send(method, path, headers, payload);
-      if (r.status !== 401) return r;
-      tokens.delete(cacheKey); // stale or revoked token: refresh once, then give up
+      const r = await send(method, path, headers, payload, false, opts.renewTokenOn403 === true && attempt === 0);
+      if (r.status !== 401 && r.status !== 403) return r;
+      // 401: stale or revoked token. 403 (store check only): the token may be older than the store's
+      // approval. Refresh once, then give up (a second 403 is rejected inside send).
+      tokens.delete(cacheKey);
     }
     throw marketplaceError("MARKETPLACE_UNAVAILABLE");
   }
@@ -425,9 +429,13 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       const body = accept ? (dispute.acceptReason ? { reason: dispute.acceptReason } : {}) : { reason: REJECT_REASON };
       await call("POST", path, { body });
     },
+    // Events polling, not the Merchant API (not homologated for this app). iFood answers 403
+    // { unauthorizedMerchants } for a store that did not authorize the app. A token issued before the
+    // store approved does not see it yet ("se o acesso foi aprovado recentemente, gere um novo token"),
+    // so this check, and only this one, renews the token once on 403. Nothing is acknowledged here.
     async checkStoreAccess(storeId) {
       try {
-        await call("GET", `/merchant/v1.0/merchants/${encodeURIComponent(storeId)}`);
+        await call("GET", "/events/v1.0/events:polling", { headers: { "x-polling-merchants": storeId }, renewTokenOn403: true });
         return true;
       } catch (e) {
         if ((e as { code?: string }).code === "MARKETPLACE_REJECTED") return false;
