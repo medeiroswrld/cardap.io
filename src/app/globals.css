@@ -1425,6 +1425,17 @@ button:hover:not(:disabled) {
   font-size: 10px;
   margin-top: 4px;
 }
+/* A radio in a choice list (iFood cancel reasons, courier choice) is sized like the checkbox:
+   the base input rule would make it a 100%-wide, 44px-tall text field. */
+.checkbox-label input[type="radio"] {
+  width: 17px;
+  height: 17px;
+  min-height: 17px;
+  padding: 0;
+  margin: 3px 0;
+  flex: none;
+  accent-color: var(--brand);
+}
 .privacy-note,
 .field-help {
   font-size: 10px;
@@ -6543,5 +6554,6 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .platform-notices { display: grid; gap: 8px; }
 .platform-notices p { margin: 0; }
 .platform-cancel-reasons { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
-.platform-cancel-reasons .checkbox-label { min-height: 44px; }
+.platform-cancel-reasons .checkbox-label { min-height: 44px; align-items: center; font-size: 14px; line-height: 1.4; }
+.platform-cancel-reasons .checkbox-label input[type="radio"] { margin: 0; }
 .platform-message { margin: 4px 0 0; font-size: 13px; }

@@ -330,7 +330,8 @@ test("ifood: cancellation helpers and store access", async () => {
   assert.deepEqual(await f.adapter.cancellationReasons("o1"), [{ code: "501", label: "Falta de item" }]);
   assert.deepEqual(await f.adapter.cancellationReasons("o2"), [{ code: "503", label: "Antigo" }]);
   await f.adapter.requestCancel("o1", "501", "Falta de item");
-  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "501" });
+  // The live API requires cancellationCode (400 "Field 'cancellationCode' is required" without it).
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "Falta de item", cancellationCode: "501" });
   await f.adapter.answerCancelRequest("o1", true, { id: "d1", acceptReason: "CUSTOMER_REQUEST" });
   assert.equal(f.calls.at(-1).path, "/order/v1.0/disputes/d1/accept");
   assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "CUSTOMER_REQUEST" });
@@ -1749,7 +1750,7 @@ test("ifood: DELIVERY_DROP_CODE_REQUESTED maps to delivery_code_requested", () =
   assert.equal(evs[0].externalOrderId, "o-1");
 });
 
-test("ifood: verifyDeliveryCode posts the code; 400, 422 or valid:false is a wrong code; other failures throw", async () => {
+test("ifood: verifyDeliveryCode posts the code; 400, 422, valid:false or success:false is a wrong code; other failures throw", async () => {
   const path = "POST /order/v1.0/orders/o-1/verifyDeliveryCode";
   let sent;
   const ok = makeFake({
@@ -1764,6 +1765,9 @@ test("ifood: verifyDeliveryCode posts the code; 400, 422 or valid:false is a wro
   assert.equal(await makeFake({ [path]: res(400, { message: "Invalid delivery code" }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
   assert.equal(await makeFake({ [path]: res(422, { message: "Invalid code" }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
   assert.equal(await makeFake({ [path]: res(200, { valid: false }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
+  // The API reference answers {"success": ...} ("confirmed or not").
+  assert.equal(await makeFake({ [path]: res(200, { success: false }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
+  assert.equal(await makeFake({ [path]: res(200, { success: true }) }).adapter.verifyDeliveryCode("o-1", "6543"), true);
   const down = await codeOf(makeFake({ [path]: res(503, {}) }).adapter.verifyDeliveryCode("o-1", "1234"));
   assert.equal(down.code, "MARKETPLACE_UNAVAILABLE");
   const refused = await codeOf(makeFake({ [path]: res(404, { message: "Order not eligible" }) }).adapter.verifyDeliveryCode("o-1", "1234"));

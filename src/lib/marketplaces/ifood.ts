@@ -387,12 +387,15 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       await call("POST", order(externalId, ACTION_PATHS[action]), action === "dispatch" ? { body: { deliveredBy: "MERCHANT" } } : {});
     },
     async verifyDeliveryCode(externalId, code) {
-      // 200 {"valid":true}: iFood then concludes the order (CONCLUDED event). A wrong code comes
-      // back as 400 (what iFood answered on the test store) or 422 (the docs): the person types it
-      // again. Anything else (404, 409...) stays a platform refusal.
+      // A right code: iFood then concludes the order (CONCLUDED event). The answer is a 200 whose
+      // body is {"valid": ...} in the guide and {"success": ...} in the API reference ("confirmed
+      // or not"): either one false is a wrong code. A wrong code also comes back as 400 (what iFood
+      // answered on the test store) or 422 (the docs): the person types it again. Anything else
+      // (404, 409...) stays a platform refusal.
       try {
         const r = await call("POST", order(externalId, "verifyDeliveryCode"), { body: { code } });
-        return obj(r.body).valid !== false;
+        const answer = obj(r.body);
+        return answer.valid !== false && answer.success !== false;
       } catch (e) {
         const status = (e as { status?: unknown }).status;
         if (status === 400 || status === 422) return false;
@@ -410,9 +413,12 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
         })
         .filter((x) => x.code);
     },
-    async requestCancel(externalId, code) {
-      // The documented body is only the reason code; the staff text stays on our order.
-      await call("POST", order(externalId, "requestCancellation"), { body: { reason: code } });
+    async requestCancel(externalId, code, reason) {
+      // API reference (POST /orders/{id}/requestCancellation): {"reason", "cancellationCode"}. The
+      // live API refuses a body without cancellationCode (400 "Field 'cancellationCode' is
+      // required"), whatever the guide's {"reason": "<code>"} example says. reason is the text of
+      // the reason picked on the board (the platform's own label for that code).
+      await call("POST", order(externalId, "requestCancellation"), { body: { reason, cancellationCode: code } });
     },
     async answerCancelRequest(_externalId, accept, dispute) {
       const path = `/order/v1.0/disputes/${encodeURIComponent(dispute.id)}/${accept ? "accept" : "reject"}`;
