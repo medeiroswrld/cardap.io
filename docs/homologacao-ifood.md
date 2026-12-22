@@ -11,7 +11,7 @@ Assistente do Portal do Desenvolvedor do iFood para os módulos **Order** e **Ev
 
 1. Abra o Fome Play no restaurante de teste (Brasa Burger), na seção **Pedidos**.
 2. Em **Configurações → iFood e 99Food**, confira se aparece "Loja 4417280 · Vinculada".
-3. Confira se não há pedido de teste do iFood aberto no quadro. Hoje não há: o #297 e o #298 foram entregues e o #299, cancelado.
+3. Confira se não há pedido de teste do iFood aberto no quadro. Pedido de teste parado é concluído pelo próprio iFood cerca de 30 minutos depois de criado (foi assim com o #300 e o #303 em 22/12).
 
 ## No portal: Homologação → Nova homologação
 
@@ -96,5 +96,6 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
 | Pedido completo de entrega própria | #298 | Confirmar (202), iniciar preparo (202), pronto (202) e despacho (202). Os eventos PLACED, CONFIRMED, DELIVERY_DROP_CODE_REQUESTED, PREPARATION_STARTED, READY_TO_PICKUP e DISPATCHED foram entregues ao webhook. O pedido foi concluído pelo iFood cerca de 20 minutos depois do despacho. |
 | Cancelamento | #299 | Motivos carregados do iFood. O iFood aceitou o pedido de cancelamento (com `cancellationCode`) e mandou CANCELLATION_REQUESTED e CANCELLED às 10:16. O pedido foi para Cancelado. |
 | Código errado | #298 | O iFood respondeu 400, e o quadro fechava a janela com "A plataforma recusou a operação". Corrigido em 2afdd1e: agora o quadro avisa "Código de entrega incorreto" e deixa digitar de novo. Os testes cobrem a correção, mas ela ainda não foi repetida ao vivo, porque o iFood concluiu o #298 antes. |
-| Assistente de homologação (Webhook, Order + Events) | #300 a #303 | Finalizado em 22/12 às 11:10: **100% de sucesso, 6 de 6 itens**. Cancelado o 7260 (#302), despachado o 7364 (#301); o iFood concluiu o 7364 às 10:46, 3 minutos depois do despacho. O quadro aberto em segundo plano só mostrou o #301 em Entregue depois de recarregar: falta investigar. |
+| Assistente de homologação (Webhook, Order + Events) | #300 a #303 | Finalizado em 22/12 às 11:10: **100% de sucesso, 6 de 6 itens**. Cancelado o 7260 (#302), despachado o 7364 (#301); o iFood concluiu o 7364 às 10:46, 3 minutos depois do despacho. O quadro aberto em segundo plano só mostrou o #301 em Entregue depois de recarregar (ver "Quadro em segundo plano"). |
+| Quadro em segundo plano | #304 e #305 | Causa do #301 parado: o tempo real do Supabase pode parar de entregar sem dar erro. O quadro aberto havia 40 minutos continuava "conectado", mas não recebeu o #304, que uma aba nova recebeu na hora. E a aba escondida pulava a consulta de 15 s. Corrigido em 681550b: o quadro consulta também em segundo plano (o navegador estica para cerca de 1 minuto), e o aviso de pedido novo depende disso. Conferido no ar simulando a aba escondida: o quadro seguiu buscando a cada 15 s. |
 | Pedido desatualizado | #298 | O iFood concluiu o pedido enquanto a janela do código estava aberta. A rota recusou a ação, o que está certo, mas mostrou uma mensagem genérica. Corrigido em 8bc79dd: agora avisa "Este pedido já foi atualizado pela plataforma ou por outra pessoa. A lista foi atualizada." e recarrega a lista. Ainda não foi repetido ao vivo. |
