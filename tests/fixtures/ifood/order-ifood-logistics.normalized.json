@@ -5,5 +5,6 @@
   "address": { "street": "Rua das Flores", "number": "120", "complement": "ap 4", "reference": "", "neighborhood": "Jardim" },
   "items": [{ "name": "Pizza Calabresa", "externalCode": "PZ1", "quantity": 2, "unitPriceCents": 3000, "details": "1x Borda catupiry; sem cebola" }],
   "deliveryFeeCents": 700, "discountCents": 1000, "totalCents": 5700,
-  "payment": { "method": "online", "changeForCents": null }
+  "payment": { "method": "online", "changeForCents": null },
+  "info": { "paymentDetail": "Pix", "cashDueCents": null, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] }
 }

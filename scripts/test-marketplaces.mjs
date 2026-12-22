@@ -108,7 +108,8 @@ test("outboxAction mirrors apply_order_transition", () => {
   assert.equal(st.outboxAction("em_preparo", own), "start_preparation");
   assert.equal(st.outboxAction("pronto", pickup), "ready");
   assert.equal(st.outboxAction("pronto", ext), "ready");
-  assert.equal(st.outboxAction("pronto", own), null);
+  // 026: the restaurant's own delivery also notifies ready (iFood: readyToPickup before dispatch).
+  assert.equal(st.outboxAction("pronto", own), "ready");
   assert.equal(st.outboxAction("saiu_para_entrega", own), "dispatch");
   assert.equal(st.outboxAction("saiu_para_entrega", ext), null);
   assert.equal(st.outboxAction("saiu_para_entrega", pickup), "dispatch");
@@ -179,13 +180,13 @@ const codeOf = async (p) => {
   return null;
 };
 
-test("ifood: token is cached across calls and refreshed after expires_in - 60s", async () => {
+test("ifood: token is cached across calls and renewed only once expired (not ahead of time)", async () => {
   const { adapter, calls, clock } = makeFake({ "GET /order/v1.0/orders/x": res(200, strip(json(FX + "order-own.raw.json"))) });
   await adapter.fetchOrder("x");
   await adapter.fetchOrder("x");
   assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 1);
   assert.equal(calls.find((c) => c.path.includes("orders")).headers.Authorization, "Bearer tok-1");
-  clock.t += (3600 - 61) * 1000;
+  clock.t += (3600 - 1) * 1000;
   await adapter.fetchOrder("x");
   assert.equal(calls.filter((c) => c.path.includes("oauth")).length, 1);
   clock.t += 2000;
@@ -567,6 +568,11 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
       }
       return { id, created: true };
     },
+    async markDeliveryCodeRequired(channel, externalId) {
+      const o = orders.get(`${channel}:${externalId}`);
+      if (!o) throw sqlError("NOT_FOUND");
+      o.deliveryCodeRequired = true;
+    },
     async applyPlatformEvent(channel, externalId, kind) {
       const o = orders.get(`${channel}:${externalId}`);
       if (!o) throw sqlError("NOT_FOUND");
@@ -923,7 +929,8 @@ test("process: stored pending placed plus a newly polled cancel end cancelled in
   assert.equal(db.orders.get("ifood:A").status, "cancelado");
   assert.equal(db.events.get("ifood:e1").processed, true);
   assert.equal(db.events.get("ifood:e2").processed, true);
-  assert.deepEqual(adapter.calls.ack, [["e2"]]);
+  // The stored webhook event is acknowledged too once processed (iFood: every event).
+  assert.deepEqual(adapter.calls.ack, [["e2", "e1"]]);
 });
 
 test("process: polled events already processed are acked, pending duplicates are not", async () => {
@@ -1675,4 +1682,168 @@ test("board: an early refusal (seen before our request) stays hidden", () => {
   const first = board.watchPlatformOrders(null, [W({})]);
   assert.deepEqual(board.watchPlatformOrders(first.next, [early]).notices, []);
   assert.equal(board.cancelRequestKind(W({ cancel_request: { kind: "merchant_refused", early: false } })), "merchant_refused");
+});
+
+// ---- 026: iFood homologation (display data, delivery code, acknowledgment of every event) ----
+const info = load("src/lib/marketplaces/info.ts");
+
+test("ifood: order info has the card brand, cash due, CPF, pickup code, notes and who pays each discount", async () => {
+  const base = strip(json(FX + "order-own.raw.json"));
+  const raw = {
+    ...base,
+    extraInfo: "  Mandar   talheres ",
+    customer: { ...base.customer, documentNumber: "123.456.789-09" },
+    delivery: { ...base.delivery, pickupCode: "4321", observations: "Deixar na portaria" },
+    payments: {
+      prepaid: 32,
+      pending: 25,
+      methods: [
+        { value: 25, type: "OFFLINE", method: "CASH", cash: { changeFor: 50 } },
+        { value: 32, type: "ONLINE", method: "CREDIT", card: { brand: "VISA" } },
+      ],
+    },
+    benefits: [
+      { value: 10, target: "CART", sponsorshipValues: [{ name: "IFOOD", value: 6 }, { name: "MERCHANT", value: 4 }] },
+      { value: 5, target: "DELIVERY_FEE", sponsorshipValues: [{ name: "IFOOD", value: 5 }, { name: "MERCHANT", value: 0 }] },
+      { value: 0, target: "ITEM", sponsorshipValues: [] },
+    ],
+  };
+  const f = makeFake({ [`GET /order/v1.0/orders/${raw.id}`]: res(200, raw) });
+  const order = await f.adapter.fetchOrder(raw.id);
+  assert.deepEqual(order.info, {
+    paymentDetail: "Dinheiro R$ 25,00 + Crédito VISA R$ 32,00",
+    cashDueCents: 2500,
+    document: "12345678909",
+    pickupCode: "4321",
+    deliveryNotes: "Deixar na portaria",
+    notes: "Mandar talheres",
+    benefits: [
+      { label: "Desconto no pedido", valueCents: 1000, sponsors: [{ name: "iFood", valueCents: 600 }, { name: "Loja", valueCents: 400 }] },
+      { label: "Desconto na taxa de entrega", valueCents: 500, sponsors: [{ name: "iFood", valueCents: 500 }] },
+    ],
+  });
+  assert.deepEqual(order.payment, { method: "dinheiro", changeForCents: 5000 });
+  // A takeout note is an order note; a document that is neither a CPF nor a CNPJ is left out.
+  const take = {
+    ...raw,
+    id: "o-take-x",
+    orderType: "TAKEOUT",
+    extraInfo: "",
+    takeout: { mode: "DEFAULT", observations: "Retira o Zé" },
+    customer: { ...raw.customer, documentNumber: "123" },
+  };
+  const g = makeFake({ "GET /order/v1.0/orders/o-take-x": res(200, take) });
+  const t = (await g.adapter.fetchOrder("o-take-x")).info;
+  assert.equal(t.notes, "Retira o Zé");
+  assert.equal(t.document, null);
+});
+
+test("ifood: DELIVERY_DROP_CODE_REQUESTED maps to delivery_code_requested", () => {
+  const { adapter } = makeFake({});
+  const at = "2026-12-22T11:51:07.659Z";
+  const evs = adapter.parseWebhook([
+    { id: "d1", code: "DDCR", fullCode: "DELIVERY_DROP_CODE_REQUESTED", orderId: "o-1", merchantId: "m-1", createdAt: at },
+    { id: "d2", code: "DDCR", orderId: "o-2", merchantId: "m-1", createdAt: at },
+  ]);
+  assert.deepEqual(evs.map((e) => e.kind), ["delivery_code_requested", "delivery_code_requested"]);
+  assert.equal(evs[0].externalOrderId, "o-1");
+});
+
+test("ifood: verifyDeliveryCode posts the code; 422 or valid:false is a wrong code; other failures throw", async () => {
+  const path = "POST /order/v1.0/orders/o-1/verifyDeliveryCode";
+  let sent;
+  const ok = makeFake({
+    [path]: (init) => {
+      sent = JSON.parse(init.body);
+      return res(200, { valid: true });
+    },
+  });
+  assert.equal(await ok.adapter.verifyDeliveryCode("o-1", "6543"), true);
+  assert.deepEqual(sent, { code: "6543" });
+  assert.equal(await makeFake({ [path]: res(422, { message: "Invalid code" }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
+  assert.equal(await makeFake({ [path]: res(200, { valid: false }) }).adapter.verifyDeliveryCode("o-1", "0000"), false);
+  const down = await codeOf(makeFake({ [path]: res(503, {}) }).adapter.verifyDeliveryCode("o-1", "1234"));
+  assert.equal(down.code, "MARKETPLACE_UNAVAILABLE");
+  const refused = await codeOf(makeFake({ [path]: res(400, { message: "Pedido não despachado" }) }).adapter.verifyDeliveryCode("o-1", "1234"));
+  assert.equal(refused.code, "MARKETPLACE_REJECTED");
+  assert.equal((await codeOf(adapterMod.getAdapter("99food").verifyDeliveryCode("x", "1234"))).code, "MARKETPLACE_UNAVAILABLE");
+});
+
+test("process: a delivery code request flags the order; before its order it waits", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const deps = { db, adapter };
+  const [early] = await proc.storeWebhookEvents("ifood", [ev("c0", "delivery_code_requested", "A")], { db });
+  assert.equal(await proc.processEvent(early, deps), "pending");
+  assert.equal(db.events.get("ifood:c0").processed, false);
+  const [placed] = await proc.storeWebhookEvents("ifood", [ev("p1", "placed", "A")], { db });
+  await proc.processEvent(placed, deps);
+  assert.equal(await proc.processEvent(early, deps), "applied");
+  assert.equal(db.orders.get("ifood:A").deliveryCodeRequired, true);
+  assert.equal(db.events.get("ifood:c0").processed, true);
+});
+
+test("webhook: settled events are acknowledged after processing; pending ones are not; an ack failure is harmless", async () => {
+  const { deps, adapter } = webhookDeps();
+  const body = JSON.stringify([
+    { id: "k1", kind: "placed", orderId: "A" },
+    { id: "k2", kind: "confirmed", orderId: "A" },
+    { id: "k3", kind: "cancelled", orderId: "Z" }, // no order Z yet: stays pending for the reconcile
+  ]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  await r.after();
+  assert.deepEqual(adapter.calls.ack, [["k1", "k2"]]);
+  const other = webhookDeps();
+  other.adapter.ackEvents = async () => {
+    throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE" });
+  };
+  const again = await http.handleWebhook("ifood", body, signed(body), other.deps);
+  await again.after(); // never throws
+  assert.equal(other.db.events.get("ifood:k1").processed, true);
+});
+
+test("order info: read defensively, CPF/CNPJ formatted, who pays each discount, change to bring, delivery code", () => {
+  assert.equal(info.readOrderInfo(null), null);
+  assert.equal(info.readOrderInfo([1]), null);
+  assert.equal(info.readOrderInfo("x"), null);
+  const read = info.readOrderInfo({
+    paymentDetail: "  Crédito   VISA ",
+    cashDueCents: -5,
+    document: "123",
+    pickupCode: 42,
+    deliveryNotes: "Portão azul",
+    benefits: [
+      {
+        label: "Desconto no pedido",
+        valueCents: 500,
+        sponsors: [{ name: "iFood", valueCents: 300 }, { name: "Loja", valueCents: 200 }, { name: "", valueCents: 1 }, "x"],
+      },
+      { label: "Desconto", valueCents: 0 },
+      null,
+    ],
+  });
+  assert.deepEqual(read, {
+    paymentDetail: "Crédito VISA",
+    cashDueCents: null,
+    document: null,
+    pickupCode: null,
+    deliveryNotes: "Portão azul",
+    notes: null,
+    benefits: [{ label: "Desconto no pedido", valueCents: 500, sponsors: [{ name: "iFood", valueCents: 300 }, { name: "Loja", valueCents: 200 }] }],
+  });
+  assert.equal(info.documentLabel("12345678909"), "CPF 123.456.789-09");
+  assert.equal(info.documentLabel("12345678000195"), "CNPJ 12.345.678/0001-95");
+  const brl = (c) => `R$ ${(c / 100).toFixed(2).replace(".", ",")}`;
+  assert.equal(info.benefitLine(read.benefits[0], brl), "Desconto no pedido -R$ 5,00 (quem paga: iFood R$ 3,00, Loja R$ 2,00)");
+  assert.equal(info.benefitLine({ label: "Desconto", valueCents: 100, sponsors: [] }, brl), "Desconto -R$ 1,00");
+  assert.equal(info.changeToBring(10000, 4500), 5500);
+  assert.equal(info.changeToBring(4500, 4500), null);
+  assert.equal(info.changeToBring(null, 4500), null);
+  const coded = { channel: "ifood", fulfillment: "entrega", external_logistics: false, delivery_code_required: true };
+  assert.equal(info.needsDeliveryCode(coded), true);
+  assert.equal(info.needsDeliveryCode({ ...coded, external_logistics: null }), true);
+  assert.equal(info.needsDeliveryCode({ ...coded, external_logistics: true }), false);
+  assert.equal(info.needsDeliveryCode({ ...coded, fulfillment: "retirada" }), false);
+  assert.equal(info.needsDeliveryCode({ ...coded, channel: "propria" }), false);
+  assert.equal(info.needsDeliveryCode({ ...coded, delivery_code_required: undefined }), false);
 });

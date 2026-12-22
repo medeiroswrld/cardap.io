@@ -24,5 +24,6 @@
   "discountCents": 0,
   "totalCents": 20099,
   "payment": { "method": "online", "changeForCents": null },
+  "info": { "paymentDetail": "Crédito", "cashDueCents": null, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] },
   "raw": { "id": "b7c1e0d4-odd0-4c55-9e1a-2f6d8a3b9c01" }
 }

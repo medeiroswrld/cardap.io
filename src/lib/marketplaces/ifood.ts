@@ -40,7 +40,30 @@ const EVENT_KINDS: Record<string, PlatformEventKind> = {
   CAN: "cancelled", CANCELLED: "cancelled",
   CARF: "cancel_request_closed", CANCELLATION_REQUEST_FAILED: "cancel_request_closed",
   HSS: "cancel_request_settled", HANDSHAKE_SETTLEMENT: "cancel_request_settled",
+  // Own delivery: the order is concluded with the customer's code (verifyDeliveryCode).
+  DDCR: "delivery_code_requested", DELIVERY_DROP_CODE_REQUESTED: "delivery_code_requested",
 };
+
+// Labels for the board and the ticket (iFood criteria: card brand, who pays each discount).
+const PAYMENT_NAMES: Record<string, string> = {
+  CREDIT: "Crédito",
+  DEBIT: "Débito",
+  MEAL_VOUCHER: "Vale-refeição",
+  FOOD_VOUCHER: "Vale-alimentação",
+  GIFT_CARD: "Vale-presente",
+  DIGITAL_WALLET: "Carteira digital",
+  PIX: "Pix",
+  CASH: "Dinheiro",
+  BANK_PAY: "Pagamento bancário",
+  OTHER: "Outro",
+};
+const BENEFIT_LABELS: Record<string, string> = {
+  CART: "Desconto no pedido",
+  DELIVERY_FEE: "Desconto na taxa de entrega",
+  ITEM: "Desconto em item",
+  PROGRESSIVE_DISCOUNT_ITEM: "Desconto progressivo",
+};
+const SPONSOR_NAMES: Record<string, string> = { IFOOD: "iFood", MERCHANT: "Loja", EXTERNAL: "Parceiro", CHAIN: "Rede" };
 const DISPUTE_CODES = new Set(["HSD", "HANDSHAKE_DISPUTE"]);
 // Reject reason for a customer's cancellation (Handshake Platform > negotiationReasons).
 const REJECT_REASON = "UNKNOWN_ISSUE";
@@ -95,7 +118,9 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       const j = obj(r.body);
       const value = str(j.accessToken);
       if (!value) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
-      const ttl = (Number(j.expiresIn) || 0) - 60;
+      // iFood criteria: renew the token only once it has expired, never ahead of time. A call that
+      // still meets an expired token gets 401 and is retried once with a new token (below).
+      const ttl = Number(j.expiresIn) || 0;
       tokens.set(cacheKey, { value, expiresAt: now() + Math.max(ttl, 0) * 1000 });
       return value;
     }
@@ -140,7 +165,10 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       // iFood may answer 404 for an order for a short while right after it is placed: retry later.
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
-        throw marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(parsed), headers));
+        const rejected = marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(parsed), headers));
+        // Some answers mean something precise (verifyDeliveryCode: 422 = wrong code).
+        (rejected as Error & { status?: number }).status = r.status;
+        throw rejected;
       }
       throw marketplaceError("MARKETPLACE_UNAVAILABLE");
     }
@@ -229,6 +257,36 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     const method: PlatformOrder["payment"]["method"] = isCash ? "dinheiro" : online ? "online" : "cartao";
     const changeFor = cents(obj(m.cash).changeFor);
 
+    // What the board and the ticket must show (orders.external_info), short and without the raw payload.
+    const clip = (v: unknown, max: number) => str(v).replace(/\s+/g, " ").trim().slice(0, max) || null;
+    const paymentDetail =
+      methods
+        .map((x) => {
+          const kind = str(x.method).toUpperCase();
+          const label = [PAYMENT_NAMES[kind] ?? str(x.method), str(obj(x.card).brand), str(obj(x.wallet).name)]
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .join(" ");
+          return methods.length > 1 && label ? `${label} ${brl(cents(x.value))}` : label;
+        })
+        .filter(Boolean)
+        .join(" + ")
+        .slice(0, 200) || null;
+    const cashMethod = methods.find((x) => str(x.method).toUpperCase() === "CASH");
+    const benefits = (Array.isArray(raw.benefits) ? raw.benefits : [])
+      .map(obj)
+      .map((b) => ({
+        label: BENEFIT_LABELS[str(b.target).toUpperCase()] ?? "Desconto",
+        valueCents: cents(b.value),
+        sponsors: (Array.isArray(b.sponsorshipValues) ? b.sponsorshipValues : [])
+          .map(obj)
+          .map((s) => ({ name: SPONSOR_NAMES[str(s.name).toUpperCase()] ?? (clip(s.name, 40) || "Outro"), valueCents: cents(s.value) }))
+          .filter((s) => s.valueCents > 0),
+      }))
+      .filter((b) => b.valueCents > 0)
+      .slice(0, 10);
+    const notes = [clip(raw.extraInfo, 500), clip(obj(raw.takeout).observations, 500)].filter(Boolean).join(" · ");
+
     const schedule = obj(raw.schedule);
     const scheduledFor =
       str(raw.orderTiming) === "SCHEDULED" && str(schedule.deliveryDateTimeStart)
@@ -254,6 +312,16 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       discountCents: cents(total.benefits),
       totalCents,
       payment: { method, changeForCents: method === "dinheiro" && changeFor > 0 ? changeFor : null },
+      info: {
+        paymentDetail,
+        cashDueCents: cashMethod ? cents(cashMethod.value) : null,
+        // CPF (11 digits) or CNPJ (14), digits only; anything else is not a document.
+        document: /^(\d{11}|\d{14})$/.test(str(customer.documentNumber).replace(/\D/g, "")) ? str(customer.documentNumber).replace(/\D/g, "") : null,
+        pickupCode: clip(delivery.pickupCode, 32),
+        deliveryNotes: clip(delivery.observations, 500),
+        notes: notes || null,
+        benefits,
+      },
       raw,
     };
   }
@@ -313,8 +381,20 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       await call("POST", "/events/v1.0/events/acknowledgment", { body: ids.map((id) => ({ id })) });
     },
     async send(action, externalId) {
-      // dispatch is only sent for the restaurant's own delivery (status.ts), after readyToPickup.
+      // dispatch is only sent for the restaurant's own delivery (status.ts); readyToPickup was
+      // queued before it when the order got ready (migration 026), and the queue sends an
+      // order's actions in order.
       await call("POST", order(externalId, ACTION_PATHS[action]), action === "dispatch" ? { body: { deliveredBy: "MERCHANT" } } : {});
+    },
+    async verifyDeliveryCode(externalId, code) {
+      // 200 {"valid":true}: iFood then concludes the order (CONCLUDED event). 422: wrong code.
+      try {
+        const r = await call("POST", order(externalId, "verifyDeliveryCode"), { body: { code } });
+        return obj(r.body).valid !== false;
+      } catch (e) {
+        if ((e as { status?: unknown }).status === 422) return false;
+        throw e;
+      }
     },
     async cancellationReasons(externalId) {
       const r = await call("GET", order(externalId, "cancellationReasons"));

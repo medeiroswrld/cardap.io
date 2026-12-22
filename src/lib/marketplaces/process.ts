@@ -45,6 +45,8 @@ export interface MarketplaceDb {
     reason: string | null,
     payload: Record<string, unknown>,
   ): Promise<{ applied: boolean }>;
+  /** iFood asked for the customer's delivery code (026); NOT_FOUND while the order is not imported. */
+  markDeliveryCodeRequired(channel: Channel, externalId: string): Promise<void>;
   /** `restaurantId` limits the list to one restaurant. */
   dueAutoAccept(limit: number, restaurantId?: string): Promise<string[]>;
   autoAccept(orderId: string): Promise<boolean>;
@@ -165,6 +167,21 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
     await db.markEvent(channel, event.id, null);
     if (result.created) deps.onCreated?.(result.id);
     return result.created ? "created" : "stale";
+  }
+  if (event.kind === "delivery_code_requested") {
+    try {
+      await db.markDeliveryCodeRequired(channel, event.externalOrderId);
+    } catch (e) {
+      const code = sqlCode(e);
+      if (code === "NOT_FOUND") return "pending";
+      if (code === "INVALID_INPUT") {
+        await db.markEvent(channel, event.id, code);
+        return "ignored";
+      }
+      throw e;
+    }
+    await db.markEvent(channel, event.id, null);
+    return "applied";
   }
   let applied: boolean;
   try {
@@ -334,11 +351,12 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
         else out.processed++;
       }
 
-      // Ack what was processed now, plus polled events stored and processed earlier (e.g. by
-      // the webhook): those are neither new nor among the stored pending ones.
+      // Ack what was processed now (stored webhook events included: iFood wants every event
+      // acknowledged), plus polled events stored and processed earlier (e.g. by the webhook):
+      // those are neither new nor among the stored pending ones.
       const freshIds = new Set(fresh.map((e) => e.id));
       const pendingIds = new Set(stored.map((e) => e.id));
-      const ack = [...new Set(polled.map((e) => e.id))].filter((id) => {
+      const ack = [...new Set([...polled, ...stored].map((e) => e.id))].filter((id) => {
         const r = results.get(id);
         if (r !== undefined) return r !== "pending" && r !== "error";
         return !freshIds.has(id) && !pendingIds.has(id);
@@ -579,6 +597,9 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         p_payload: payload,
       });
       return { applied: Boolean(r?.applied) };
+    },
+    async markDeliveryCodeRequired(channel, externalId) {
+      await rpc("marketplace_delivery_code_requested", { p_channel: channel, p_external_id: externalId });
     },
     async dueAutoAccept(limit, restaurantId) {
       const rows = await rpc<unknown[]>("marketplace_due_auto_accept", { p_limit: limit, p_restaurant: restaurantId ?? null });

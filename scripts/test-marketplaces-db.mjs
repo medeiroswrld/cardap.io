@@ -385,7 +385,7 @@ await ok("board transitions enqueue outbox", async () => {
   await root();
   // Rows created in the same millisecond tie on created_at, so compare as a set.
   assert.deepEqual((await outbox(r.id)).sort(), ["confirm", "ready", "start_preparation"]);
-  // Own logistics: pronto sends nothing, saiu_para_entrega sends dispatch.
+  // Own logistics (026): pronto sends ready, then saiu_para_entrega sends dispatch (iFood: ready before dispatch).
   const own = await createPlatform(platformOrder());
   await login(ownerA);
   await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, own.id]);
@@ -393,7 +393,9 @@ await ok("board transitions enqueue outbox", async () => {
   await rejects(() => db.query("select advance_order($1,$2,'pronto','entregue')", [a, own.id]), "INVALID_TRANSITION");
   await db.query("select advance_order($1,$2,'pronto','saiu_para_entrega')", [a, own.id]);
   await root();
-  assert.deepEqual((await outbox(own.id)).sort(), ["confirm", "dispatch", "start_preparation"]);
+  assert.deepEqual((await outbox(own.id)).sort(), ["confirm", "dispatch", "ready", "start_preparation"]);
+  const sent = (await db.query("select action from marketplace_outbox where order_id=$1 and action in ('ready','dispatch') order by created_at", [own.id])).rows;
+  assert.deepEqual(sent.map((r) => r.action), ["ready", "dispatch"]);
   const propria = await insertOrder({ guestId: await guest() });
   await login(ownerA);
   await db.query("select advance_order($1,$2,'recebido','em_preparo')", [a, propria]);
@@ -1196,8 +1198,13 @@ await ok("erasing a customer clears their platform orders' payload and item deta
     await db.query("insert into contacts(restaurant_id,name,phone) values($1,'Rita',$2) returning id", [a, phone])
   ).rows[0].id;
   const p = await createPlatform(
-    platformOrder({ customer: { name: "Rita", phone }, items: [{ name: "Pizza", externalCode: null, quantity: 1, unitPriceCents: 4500, details: "Sem cebola; tocar campainha da Rita" }] }),
+    platformOrder({
+      customer: { name: "Rita", phone },
+      items: [{ name: "Pizza", externalCode: null, quantity: 1, unitPriceCents: 4500, details: "Sem cebola; tocar campainha da Rita" }],
+      info: { document: "12345678909", deliveryNotes: "Casa da Rita, portão azul" },
+    }),
   );
+  assert.equal((await orderRow(p.id)).external_info.document, "12345678909");
   const other = await createPlatform(platformOrder({ customer: { name: "Outra", phone: "11911112222" } }));
   await setStatus(p.id, "entregue");
   await login(ownerA);
@@ -1208,11 +1215,104 @@ await ok("erasing a customer clears their platform orders' payload and item deta
   assert.equal(o.customer_name, "Cliente removido");
   assert.equal(o.customer_phone, "");
   assert.equal(o.external_payload, null);
+  assert.equal(o.external_info, null);
   assert.deepEqual((await db.query("select details from order_items where order_id=$1", [p.id])).rows, [{ details: "" }]);
   assert.equal(Number((await db.query("select count(*) from order_addresses where order_id=$1", [p.id])).rows[0].count), 0);
   // Another customer's platform order is untouched.
   assert.deepEqual((await orderRow(other.id)).external_payload, { orderType: "DELIVERY" });
   assert.deepEqual((await db.query("select details from order_items where order_id=$1", [other.id])).rows, [{ details: "Sem cebola" }]);
+});
+
+// --- 026: iFood homologation ---
+await ok("external_info keeps the platform display data (nulls stripped); none stays null", async () => {
+  const info = {
+    paymentDetail: "Crédito VISA",
+    cashDueCents: null,
+    document: "12345678909",
+    pickupCode: "4321",
+    deliveryNotes: "Deixar na portaria",
+    notes: null,
+    benefits: [{ label: "Desconto no pedido", valueCents: 500, sponsors: [{ name: "iFood", valueCents: 300 }, { name: "Loja", valueCents: 200 }] }],
+  };
+  const r = await createPlatform(platformOrder({ info }));
+  const o = await orderRow(r.id);
+  assert.deepEqual(o.external_info, {
+    paymentDetail: "Crédito VISA",
+    document: "12345678909",
+    pickupCode: "4321",
+    deliveryNotes: "Deixar na portaria",
+    benefits: info.benefits,
+  });
+  assert.equal(o.delivery_code_required, false);
+  const plain = await createPlatform(platformOrder());
+  assert.equal((await orderRow(plain.id)).external_info, null);
+  const odd = await createPlatform(platformOrder({ info: "x" }));
+  assert.equal((await orderRow(odd.id)).external_info, null);
+  await rejects(() => db.query("update orders set external_info='[1]' where id=$1", [r.id]), "orders_external_info_object");
+});
+
+await ok("delivery code request flags the order; unknown order is NOT_FOUND; service_role only", async () => {
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  await root();
+  const res = (await db.query("select marketplace_delivery_code_requested('ifood',$1) r", [order.externalId])).rows[0].r;
+  assert.deepEqual(res, { id: r.id, applied: true, status: "recebido" });
+  assert.equal((await orderRow(r.id)).delivery_code_required, true);
+  // Repeated event: same answer.
+  assert.equal((await db.query("select marketplace_delivery_code_requested('ifood',$1) r", [order.externalId])).rows[0].r.applied, true);
+  await rejects(() => db.query("select marketplace_delivery_code_requested('ifood','nope')"), "NOT_FOUND");
+  await rejects(() => db.query("select marketplace_delivery_code_requested('99food',$1)", [order.externalId]), "NOT_FOUND");
+  await rejects(() => db.query("select marketplace_delivery_code_requested('outro','x')"), "INVALID_INPUT");
+  await rejects(() => db.query("select marketplace_delivery_code_requested('ifood','  ')"), "INVALID_INPUT");
+  await login(ownerA);
+  await rejects(() => db.query("select marketplace_delivery_code_requested('ifood',$1)", [order.externalId]), "permission denied");
+  await root();
+});
+
+await ok("courier app sees the delivery code flag, notes and cash due; target checks the courier's run", async () => {
+  await root();
+  const courier = (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Zé',500) returning id", [a])).rows[0].id;
+  const other = (await db.query("insert into couriers(restaurant_id,name,fee_cents) values($1,'Lia',500) returning id", [a])).rows[0].id;
+  await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,$3,'web')", [courier, a, "h-ze"]);
+  await db.query("insert into courier_devices(courier_id,restaurant_id,token_hash,platform) values($1,$2,$3,'web')", [other, a, "h-lia"]);
+  const coded = platformOrder({
+    payment: { method: "dinheiro", changeForCents: 10000 },
+    info: { paymentDetail: "Dinheiro", cashDueCents: 4500, deliveryNotes: "Portão azul", document: "12345678909" },
+  });
+  const c = await createPlatform(coded);
+  await db.query("select marketplace_delivery_code_requested('ifood',$1)", [coded.externalId]);
+  const theirs = await createPlatform(platformOrder({ externalLogistics: true }));
+  await db.query("update orders set delivery_code_required=true where id=$1", [theirs.id]);
+  const own = await insertOrder({ guestId: await guest() });
+  const run = (await db.query("insert into delivery_runs(restaurant_id,courier_id) values($1,$2) returning id", [a, courier])).rows[0].id;
+  await db.query("update orders set status='pronto',run_id=$2,courier_fee_cents=500 where id=any($1)", [[c.id, theirs.id, own], run]);
+
+  const me = (await db.query("select courier_me('h-ze') r")).rows[0].r;
+  const byId = Object.fromEntries(me.run.orders.map((o) => [o.id, o]));
+  assert.equal(byId[c.id].delivery_code_required, true);
+  assert.equal(byId[c.id].delivery_notes, "Portão azul");
+  assert.equal(byId[c.id].cash_due_cents, 4500);
+  assert.equal("document" in byId[c.id], false);
+  assert.equal(JSON.stringify(me).includes("12345678909"), false);
+  // Platform courier and own orders never ask for the code.
+  assert.equal(byId[theirs.id].delivery_code_required, false);
+  assert.equal(byId[own].delivery_code_required, false);
+  assert.equal(byId[own].delivery_notes, null);
+  assert.equal(byId[own].cash_due_cents, null);
+
+  // Not out yet: stale screen.
+  await rejects(() => db.query("select courier_delivery_code_target('h-ze',$1)", [c.id]), "RUN_NOT_ACTIVE");
+  await db.query("select courier_start_run('h-ze',$1)", [run]);
+  assert.equal((await orderRow(c.id)).status, "saiu_para_entrega");
+  const target = (await db.query("select courier_delivery_code_target('h-ze',$1) r", [c.id])).rows[0].r;
+  assert.deepEqual(target, { channel: "ifood", external_id: coded.externalId, required: true });
+  assert.equal((await db.query("select courier_delivery_code_target('h-ze',$1) r", [own])).rows[0].r.required, false);
+  // Another courier's order, or a bad token.
+  await rejects(() => db.query("select courier_delivery_code_target('h-lia',$1)", [c.id]), "RUN_NOT_ACTIVE");
+  await rejects(() => db.query("select courier_delivery_code_target('nope',$1)", [c.id]), "COURIER_TOKEN_INVALID");
+  await login(ownerA);
+  await rejects(() => db.query("select courier_delivery_code_target('h-ze',$1)", [c.id]), "permission denied");
+  await root();
 });
 
 await root();

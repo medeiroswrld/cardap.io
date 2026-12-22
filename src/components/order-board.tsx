@@ -45,6 +45,7 @@ import {
 import type { Plan } from "@/lib/plans";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
+import { benefitLine, changeToBring, documentLabel, needsDeliveryCode, readOrderInfo } from "@/lib/marketplaces/info";
 import { ApiRequestError, requestJson } from "@/lib/client-api";
 import { Button } from "./ui/button";
 import { Modal } from "./ui/dialog";
@@ -274,6 +275,17 @@ export function OrderBoard({
                   const dispatchable = canDispatch(order, couriers);
                   const issue = order.status === "saiu_para_entrega" ? order.delivery_issue : null;
                   const cardAlerts = alertsForOrder(alerts, order);
+                  // iFood/99Food display data (026): null for own orders and older platform orders.
+                  const info = channel ? readOrderInfo(order.external_info) : null;
+                  const paymentLabel =
+                    order.payment_method === "online"
+                      ? onlinePaymentLabel(channel ?? "ifood")
+                      : order.payment_method === "pix" && paysFirst(order)
+                        ? "Pix (pago pelo cardápio)"
+                        : order.payment_method
+                          ? paymentNames[order.payment_method]
+                          : "";
+                  const toBring = changeToBring(order.change_for_cents, info?.cashDueCents ?? order.total_cents);
                   return (
                     <article
                       className={`order-card${countdown && countdown.state !== "ok" ? " order-card-deadline" : ""}`}
@@ -345,18 +357,33 @@ export function OrderBoard({
                           {address.reference && ` · Ref.: ${address.reference}`}
                         </p>
                       )}
+                      {info?.deliveryNotes && (
+                        <p>
+                          <strong>Obs. da entrega:</strong> {info.deliveryNotes}
+                        </p>
+                      )}
                       {online && order.payment_method && (
                         <p>
-                          Pagamento:{" "}
-                          {order.payment_method === "online"
-                            ? onlinePaymentLabel(channel ?? "ifood")
-                            : order.payment_method === "pix" && paysFirst(order)
-                              ? "Pix (pago pelo cardápio)"
-                              : paymentNames[order.payment_method]}
+                          Pagamento: {paymentLabel}
+                          {info?.paymentDetail && info.paymentDetail !== paymentLabel ? ` · ${info.paymentDetail}` : ""}
                           {order.change_for_cents
-                            ? ` · troco para ${money(order.change_for_cents)}`
+                            ? ` · troco para ${money(order.change_for_cents)}${toBring ? ` (levar ${money(toBring)})` : ""}`
                             : ""}
                         </p>
+                      )}
+                      {info?.document && <p>Nota fiscal: {documentLabel(info.document)}</p>}
+                      {info?.pickupCode && (
+                        <p>
+                          Código de coleta: <strong>{info.pickupCode}</strong>
+                        </p>
+                      )}
+                      {info?.notes && (
+                        <p>
+                          <strong>Obs. do pedido:</strong> {info.notes}
+                        </p>
+                      )}
+                      {needsDeliveryCode(order) && (order.status === "pronto" || order.status === "saiu_para_entrega") && (
+                        <p className="live-tag">Entrega com código do cliente</p>
                       )}
                       <ul className="connected-items">
                         {order.order_items.map((item) => (
@@ -374,12 +401,18 @@ export function OrderBoard({
                       {order.delivery_fee_cents > 0 && (
                         <p>Taxa {money(order.delivery_fee_cents)}</p>
                       )}
-                      {(order.discount_cents ?? 0) > 0 && (
-                        <p className="discount-note">
-                          Desconto{order.coupon_code ? ` (${order.coupon_code})` : ""}{" "}
-                          −{money(order.discount_cents ?? 0)}
-                        </p>
-                      )}
+                      {info && info.benefits.length > 0
+                        ? info.benefits.map((benefit, i) => (
+                            <p key={i} className="discount-note">
+                              {benefitLine(benefit, money)}
+                            </p>
+                          ))
+                        : (order.discount_cents ?? 0) > 0 && (
+                            <p className="discount-note">
+                              Desconto{order.coupon_code ? ` (${order.coupon_code})` : ""}{" "}
+                              −{money(order.discount_cents ?? 0)}
+                            </p>
+                          )}
                       <strong>{money(order.total_cents)}</strong>
                       {order.courier_name && order.run_id && (
                         <p>
@@ -715,16 +748,26 @@ export function OrderBoard({
             onSubmit={async (e) => {
               e.preventDefault();
               const form = new FormData(e.currentTarget);
+              const code = String(form.get("code") || "").trim();
               setSubmitting(true);
               try {
-                await change(
-                  selected,
-                  status,
-                  String(form.get("reason") || "") || undefined,
-                  form.get("estimate")
-                    ? Number(form.get("estimate"))
-                    : undefined,
-                );
+                if (status === "entregue" && code && needsDeliveryCode(selected)) {
+                  // iFood checks the customer's code and concludes the order; then it is delivered here.
+                  await requestJson(`/api/restaurants/${restaurantId}/orders/${selected.id}/platform`, {
+                    action: "deliver_with_code",
+                    code,
+                  });
+                  await onChanged();
+                } else {
+                  await change(
+                    selected,
+                    status,
+                    String(form.get("reason") || "") || undefined,
+                    form.get("estimate")
+                      ? Number(form.get("estimate"))
+                      : undefined,
+                  );
+                }
                 setSelected(null);
               } catch (err) {
                 if (err instanceof ApiRequestError && err.status === 409) {
@@ -773,6 +816,23 @@ export function OrderBoard({
                   <label className="form-label">
                     Estimativa de preparo em minutos (opcional)
                     <input type="number" name="estimate" min={1} max={180} />
+                  </label>
+                )}
+                {status === "entregue" && needsDeliveryCode(selected) && (
+                  <label className="form-label">
+                    Código de entrega do cliente
+                    <input
+                      name="code"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      pattern="[0-9]{4,8}"
+                      maxLength={8}
+                      title="Só números, de 4 a 8 dígitos"
+                    />
+                    <small className="field-help">
+                      O iFood pede o código que o cliente recebeu no app para concluir o pedido. Sem o
+                      código, o pedido fica entregue só aqui no quadro.
+                    </small>
                   </label>
                 )}
               </>

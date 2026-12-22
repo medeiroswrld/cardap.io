@@ -66,6 +66,8 @@ export const apiErrorMessages: Record<string, string> = {
   MARKETPLACE_REJECTED: "A plataforma recusou a operação. Atualize o pedido e tente de novo.",
   MARKETPLACE_UNAVAILABLE: "A plataforma não respondeu. Tente de novo em instantes.",
   PLATFORM_ORDER_ACTION: "Pedidos de plataforma são cancelados pelo botão da plataforma.",
+  DELIVERY_CODE_INVALID: "Código de entrega incorreto. Confira com o cliente e tente de novo.",
+  DELIVERY_CODE_REQUIRED: "Este pedido do iFood precisa do código de entrega do cliente.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };

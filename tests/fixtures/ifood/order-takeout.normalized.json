@@ -5,5 +5,6 @@
   "address": null,
   "items": [{ "name": "Suco", "externalCode": null, "quantity": 1, "unitPriceCents": 800, "details": "" }],
   "deliveryFeeCents": 0, "discountCents": 0, "totalCents": 800,
-  "payment": { "method": "online", "changeForCents": null }
+  "payment": { "method": "online", "changeForCents": null },
+  "info": { "paymentDetail": "Crédito", "cashDueCents": null, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] }
 }

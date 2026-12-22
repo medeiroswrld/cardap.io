@@ -140,6 +140,11 @@ export type RealOrder = {
   } | null;
   // Only the platform order type is kept ({ orderType }).
   external_payload?: unknown;
+  // What the platform asks the board and the ticket to show (migration 026; read with
+  // readOrderInfo): payment with the card brand, CPF/CNPJ, pickup code, notes, discounts.
+  external_info?: unknown;
+  // iFood asked for the customer's delivery code to conclude the order (own delivery).
+  delivery_code_required?: boolean;
   // Delivery runs (migration 023). courier_* come from the embedded run, flattened by the workspace route.
   run_id?: string | null;
   out_at?: string | null;

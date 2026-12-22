@@ -114,6 +114,8 @@ export const errorCodes = [
   "MARKETPLACE_REJECTED",
   "MARKETPLACE_UNAVAILABLE",
   "PLATFORM_ORDER_ACTION",
+  "DELIVERY_CODE_INVALID",
+  "DELIVERY_CODE_REQUIRED",
   "PAYLOAD_TOO_LARGE",
   "23505",
   "42501",
@@ -334,6 +336,8 @@ export function errorStatus(code: ErrorCode) {
       "HUMAN_CHECK_FAILED",
       "PAIRING_CODE_INVALID",
       "STORE_NOT_AUTHORIZED",
+      "DELIVERY_CODE_INVALID",
+      "DELIVERY_CODE_REQUIRED",
     ].includes(code)
   )
     return 400;

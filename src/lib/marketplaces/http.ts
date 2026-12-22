@@ -66,11 +66,12 @@ export function isChannel(value: string): value is Channel {
 }
 
 /**
- * Verifies the signature on the exact raw body, stores the events once each and answers 200;
+ * Verifies the signature on the exact raw body, stores the events once each and answers 202;
  * the new events are processed after the response within a 20 s budget. A 'placed' event whose
  * order cannot be fetched yet is retried after 2, 5 and 10 s while the budget lasts; a created
- * order has its queued platform call (confirm, with auto-accept on) sent right away. Whatever is
- * not processed (budget, platform or database failure) stays pending for the reconcile.
+ * order has its queued platform call (confirm, with auto-accept on) sent right away; the events
+ * settled here are then acknowledged to the platform. Whatever is not processed (budget, platform
+ * or database failure) stays pending for the reconcile.
  * A failure to store throws, so the route answers 5xx and the platform delivers again.
  */
 export async function handleWebhook(
@@ -107,6 +108,7 @@ export async function handleWebhook(
       const deadline = clock().getTime() + PROCESS_BUDGET_MS;
       const sleep = deps.sleep ?? wait;
       const created: string[] = [];
+      const settled: string[] = [];
       const eventDeps = { db: deps.db, adapter, onCreated: (id: string) => created.push(id) };
       for (const event of processingOrder(fresh)) {
         if (clock().getTime() >= deadline) break;
@@ -117,16 +119,18 @@ export async function handleWebhook(
           // Stays unprocessed in marketplace_events; the reconcile retries it.
           result = "error";
         }
-        if (event.kind !== "placed") continue;
-        for (const delay of PLACED_RETRY_DELAYS_MS) {
-          if (result !== "pending" || clock().getTime() + delay >= deadline) break;
-          await sleep(delay);
-          try {
-            result = await processEvent(event, eventDeps);
-          } catch {
-            result = "error";
+        if (event.kind === "placed") {
+          for (const delay of PLACED_RETRY_DELAYS_MS) {
+            if (result !== "pending" || clock().getTime() + delay >= deadline) break;
+            await sleep(delay);
+            try {
+              result = await processEvent(event, eventDeps);
+            } catch {
+              result = "error";
+            }
           }
         }
+        if (result !== "pending" && result !== "error") settled.push(event.id);
       }
       // Send the confirm queued for each new order now, not on the next cron run.
       for (const orderId of created) {
@@ -135,6 +139,15 @@ export async function handleWebhook(
           await drainOutbox({ db: deps.db, adapterFor: deps.adapterFor, now: deps.now, deadline: new Date(deadline) }, 20, orderId);
         } catch {
           // Stays queued (sync_error on the card); the cron retries.
+        }
+      }
+      // iFood criteria: every event is acknowledged, webhook ones included. Only what was
+      // settled here; a pending or failed event is acknowledged once the reconcile processes it.
+      if (settled.length > 0) {
+        try {
+          await adapter.ackEvents(settled);
+        } catch {
+          // Best effort: the platform keeps the event in polling, and the reconcile acks it there.
         }
       }
     },

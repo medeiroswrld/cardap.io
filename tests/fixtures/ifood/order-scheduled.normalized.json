@@ -5,5 +5,6 @@
   "address": { "street": "Av Brasil", "number": "10", "complement": "", "reference": "", "neighborhood": "Centro" },
   "items": [{ "name": "Lasanha", "externalCode": null, "quantity": 1, "unitPriceCents": 4000, "details": "" }],
   "deliveryFeeCents": 600, "discountCents": 0, "totalCents": 4600,
-  "payment": { "method": "online", "changeForCents": null }
+  "payment": { "method": "online", "changeForCents": null },
+  "info": { "paymentDetail": "Crédito", "cashDueCents": null, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] }
 }

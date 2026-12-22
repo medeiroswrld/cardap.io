@@ -862,7 +862,8 @@ await ok("live hides other restaurants and requires profissional", async () => {
   assert.equal(mine.run.id, r.run);
   assert.equal(mine.run.status, "em_rota");
   assert.equal(mine.run.orders.length, 2);
-  assert.equal(mine.run.orders[0].estimate_minutes, 30);
+  // Two orders created in the same millisecond tie on created_at and then sort by uuid: look it up by id.
+  assert.equal(mine.run.orders.find((o) => o.id === r.orders[0]).estimate_minutes, 30);
   assert.ok("zone_name" in mine.run.orders[0] && "delivery_issue" in mine.run.orders[0] && mine.run.orders[0].number);
   assert.ok(live.couriers.some((x) => x.run === null));
   const trail = live.trails.find((t) => t.run_id === r.run);

@@ -12,6 +12,8 @@ export type PlatformEventKind =
   | "cancel_requested"
   | "cancel_request_closed"
   | "cancel_request_settled"
+  // iFood DELIVERY_DROP_CODE_REQUESTED: the order is concluded only with the customer's code.
+  | "delivery_code_requested"
   | "other";
 
 /** A customer's cancellation request the restaurant answers (iFood: a HANDSHAKE_DISPUTE). */
@@ -37,6 +39,11 @@ export interface MarketplaceAdapter {
   requestCancel(externalId: string, code: string, reason: string): Promise<void>;
   answerCancelRequest(externalId: string, accept: boolean, dispute: { id: string; acceptReason: string | null }): Promise<void>;
   checkStoreAccess(storeId: string): Promise<boolean>;
+  /**
+   * The customer's delivery code for an order of the restaurant's own delivery: true when the
+   * platform accepted it (the platform then concludes the order), false when it is wrong.
+   */
+  verifyDeliveryCode(externalId: string, code: string): Promise<boolean>;
   parseWebhook(body: unknown): PlatformEvent[];
 }
 
@@ -58,6 +65,7 @@ function unavailableAdapter(channel: Channel): MarketplaceAdapter {
     pollEvents: failAsync,
     ackEvents: failAsync,
     send: failAsync,
+    verifyDeliveryCode: failAsync,
     cancellationReasons: failAsync,
     requestCancel: failAsync,
     answerCancelRequest: failAsync,

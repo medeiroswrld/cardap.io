@@ -98,6 +98,9 @@ const action = z.discriminatedUnion("action", [
   z.object({ action: z.literal("confirm_cancelled") }),
   // "Seguir com o pedido" (pending request) or "Entendi" (refusal notice): clears the request.
   z.object({ action: z.literal("keep_order") }),
+  // iFood, the restaurant's own delivery: the customer's delivery code. iFood checks it and
+  // concludes the order; then it is delivered here too.
+  z.object({ action: z.literal("deliver_with_code"), code: z.string().trim().regex(/^\d{4,8}$/) }),
 ]);
 
 async function handlePOST(request: Request, { params }: Context) {
@@ -147,6 +150,49 @@ async function handlePOST(request: Request, { params }: Context) {
       // Member-scoped RPC (is_member, restaurant and platform checks, audit row in SQL).
       const { data, error } = await supabase.rpc("marketplace_keep_order", { p_restaurant: id, p_order: orderId });
       if (error) throw error;
+      return Response.json(data, { headers: noStore });
+    }
+
+    if (body.action === "deliver_with_code") {
+      // Columns from 024 only, so the other actions never depend on migration 026.
+      const { data: row, error: rowError } = await supabase
+        .from("orders")
+        .select("fulfillment,external_logistics")
+        .eq("restaurant_id", id)
+        .eq("id", orderId)
+        .single();
+      if (rowError) throw rowError;
+      if (
+        order.channel !== "ifood" ||
+        order.status !== "saiu_para_entrega" ||
+        row.fulfillment !== "entrega" ||
+        row.external_logistics === true
+      ) {
+        throw new Error("STALE_ORDER");
+      }
+      if (!(await getAdapter(order.channel).verifyDeliveryCode(order.external_id, body.code))) {
+        throw new Error("DELIVERY_CODE_INVALID");
+      }
+      // iFood accepted the code and concludes the order; its CONCLUDED event may already have
+      // delivered it here, which is the same outcome.
+      const { data, error } = await supabase.rpc("advance_order", {
+        p_restaurant: id,
+        p_order: orderId,
+        p_expected: "saiu_para_entrega",
+        p_status: "entregue",
+        p_reason: null,
+        p_estimate: null,
+      });
+      if (error) {
+        const { data: now } = await supabase
+          .from("orders")
+          .select("status")
+          .eq("restaurant_id", id)
+          .eq("id", orderId)
+          .maybeSingle();
+        if (now?.status === "entregue") return Response.json({ id: orderId, status: "entregue" }, { headers: noStore });
+        throw error;
+      }
       return Response.json(data, { headers: noStore });
     }
 

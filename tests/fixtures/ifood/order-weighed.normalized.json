@@ -8,5 +8,6 @@
     { "name": "Pão", "externalCode": null, "quantity": 2, "unitPriceCents": 100, "details": "" }
   ],
   "deliveryFeeCents": 0, "discountCents": 1950, "totalCents": 1,
-  "payment": { "method": "online", "changeForCents": null }
+  "payment": { "method": "online", "changeForCents": null },
+  "info": { "paymentDetail": "Crédito", "cashDueCents": null, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] }
 }

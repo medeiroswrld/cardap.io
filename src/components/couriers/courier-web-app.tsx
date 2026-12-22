@@ -31,6 +31,12 @@ type CourierOrder = {
   change_for_cents: number | null;
   pix_paid: boolean;
   delivery_issue: string | null;
+  // Migration 026 (absent before it). iFood asked for the customer's delivery code.
+  delivery_code_required?: boolean;
+  // Platform delivery instructions ("Deixar na portaria").
+  delivery_notes?: string | null;
+  // Platform cash amount to collect, when the platform sent one (else the order total).
+  cash_due_cents?: number | null;
 };
 type Me = {
   restaurant: { id: string; name: string };
@@ -321,14 +327,19 @@ function OrderCard({
   order: CourierOrder;
   out: boolean;
   busy: boolean;
-  onFinish: (result: "entregue" | "problema", reason?: string) => Promise<boolean>;
+  onFinish: (result: "entregue" | "problema", reason?: string, code?: string) => Promise<boolean>;
 }) {
   const [mode, setMode] = useState<"idle" | "confirm" | "problem">("idle");
   const [reason, setReason] = useState("");
+  const [code, setCode] = useState("");
   const address = addressOf(order);
   const phone = contactPhone(order.customer_phone ?? "");
   const big = "button !min-h-14 !text-base flex-1";
   const reasonOk = reason.trim().length >= 3 && reason.trim().length <= 200;
+  const needsCode = order.delivery_code_required === true;
+  const codeOk = /^\d{4,8}$/.test(code);
+  const cashDue = order.cash_due_cents ?? order.total_cents;
+  const toBring = order.change_for_cents && order.change_for_cents > cashDue ? order.change_for_cents - cashDue : 0;
 
   return (
     <li className="flex flex-col gap-3 rounded-2xl border p-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
@@ -344,13 +355,19 @@ function OrderCard({
       )}
       <p className="text-base font-semibold">
         {order.payment_method === "dinheiro"
-          ? `Cobrar ${money(order.total_cents)} em dinheiro${order.change_for_cents ? ` (troco para ${money(order.change_for_cents)})` : ""}`
+          ? `Cobrar ${money(cashDue)} em dinheiro${order.change_for_cents ? ` (troco para ${money(order.change_for_cents)}${toBring ? `: levar ${money(toBring)}` : ""})` : ""}`
           : order.pix_paid || order.payment_method === "pix"
             ? "Pix: já pago"
             : order.payment_method === "online"
               ? "Pago online na plataforma: não cobrar"
               : `Pagamento: ${(order.payment_method && (paymentNames as Record<string, string>)[order.payment_method]) || "no local"}`}
       </p>
+      {order.delivery_notes && (
+        <p className="rounded-lg p-3 text-base" style={{ background: "var(--soft)" }}>
+          Obs. da entrega: {order.delivery_notes}
+        </p>
+      )}
+      {needsCode && <p className="text-base font-semibold">Peça o código de entrega ao cliente.</p>}
       {order.delivery_issue && (
         <p className="rounded-lg p-3 text-base" style={{ background: "var(--soft)" }}>
           Problema informado: {order.delivery_issue}
@@ -405,19 +422,36 @@ function OrderCard({
         </div>
       )}
       {out && mode === "confirm" && (
-        <div className="flex gap-2">
-          <button
-            className={`${big} button-primary`}
-            disabled={busy}
-            onClick={async () => {
-              if (!(await onFinish("entregue"))) setMode("idle");
-            }}
-          >
-            Confirmar entrega
-          </button>
-          <button className={`${big} button-outline`} onClick={() => setMode("idle")} disabled={busy}>
-            Voltar
-          </button>
+        <div className="flex flex-col gap-2">
+          {needsCode && (
+            <label className="flex flex-col gap-2 text-base font-semibold">
+              Código de entrega do cliente
+              <input
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 8))}
+                inputMode="numeric"
+                autoComplete="off"
+                className="rounded-xl border p-3 text-lg"
+                style={{ borderColor: "var(--border)", background: "var(--surface)" }}
+              />
+            </label>
+          )}
+          <div className="flex gap-2">
+            <button
+              className={`${big} button-primary`}
+              disabled={busy || (needsCode && !codeOk)}
+              onClick={async () => {
+                const done = await onFinish("entregue", undefined, needsCode ? code : undefined);
+                // A wrong code stays on this step, to type it again.
+                if (!done && !needsCode) setMode("idle");
+              }}
+            >
+              Confirmar entrega
+            </button>
+            <button className={`${big} button-outline`} onClick={() => setMode("idle")} disabled={busy}>
+              Voltar
+            </button>
+          </div>
         </div>
       )}
       {out && mode === "problem" && (
@@ -574,11 +608,11 @@ function Deliveries({
               order={order}
               out={!!out}
               busy={busy}
-              onFinish={(result, reason) =>
+              onFinish={(result, reason, code) =>
                 act(() =>
                   api(`/api/courier/orders/${order.id}/finish`, token, {
                     method: "POST",
-                    body: result === "problema" ? { result, reason } : { result },
+                    body: result === "problema" ? { result, reason } : code ? { result, code } : { result },
                   }),
                 )
               }

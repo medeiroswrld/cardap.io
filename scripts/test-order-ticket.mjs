@@ -103,6 +103,43 @@ test("platform ticket prints the badge, display id, schedule, item details and o
   assert.ok(ticket.ticketHtml({ ...platform, channel: "99food", external_display_id: null }, "Casa", 80).includes("99FOOD"));
 });
 
+test("platform ticket prints the card brand, CPF, pickup code, notes and who pays each discount", () => {
+  const platform = {
+    ...order,
+    channel: "ifood",
+    external_display_id: "4821",
+    total_cents: 4700,
+    discount_cents: 1000,
+    payment_method: "dinheiro",
+    change_for_cents: 10000,
+    external_info: {
+      paymentDetail: "Dinheiro R$ 25,00 + Crédito VISA R$ 22,00",
+      cashDueCents: 2500,
+      document: "12345678909",
+      pickupCode: "4321",
+      deliveryNotes: "Deixar na portaria <b>",
+      notes: "Mandar talheres",
+      benefits: [{ label: "Desconto no pedido", valueCents: 1000, sponsors: [{ name: "iFood", valueCents: 600 }, { name: "Loja", valueCents: 400 }] }],
+    },
+  };
+  const html = ticket.ticketHtml(platform, "Casa", 80);
+  for (const text of [
+    "OBS. ENTREGA: Deixar na portaria &lt;b&gt;",
+    "Nota fiscal: CPF 123.456.789-09",
+    "CÓDIGO DE COLETA: 4321",
+    "OBS. PEDIDO: Mandar talheres",
+    "Desconto no pedido",
+    "Quem paga: iFood R$",
+    "Dinheiro R$ 25,00 + Crédito VISA R$ 22,00",
+  ])
+    assert.ok(html.includes(text), text);
+  // The change counts against the cash part only: 100,00 - 25,00.
+  assert.match(html, /levar R\$\s75,00/);
+  // An own order never reads external_info.
+  const own = ticket.ticketHtml({ ...order, external_info: platform.external_info }, "Casa", 80);
+  assert.ok(!own.includes("CPF") && !own.includes("COLETA"));
+});
+
 test("own-order ticket is unchanged by platform fields", () => {
   const before = ticket.ticketHtml(order, "Casa", 80, "America/Sao_Paulo");
   assert.equal(ticket.ticketHtml({ ...order, channel: "propria", external_display_id: null, scheduled_for: null }, "Casa", 80, "America/Sao_Paulo"), before);

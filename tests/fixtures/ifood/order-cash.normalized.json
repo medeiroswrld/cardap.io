@@ -5,5 +5,6 @@
   "address": { "street": "Rua Um", "number": "5", "complement": "", "reference": "", "neighborhood": "Vila" },
   "items": [{ "name": "Hambúrguer", "externalCode": null, "quantity": 1, "unitPriceCents": 3250, "details": "" }],
   "deliveryFeeCents": 500, "discountCents": 0, "totalCents": 3750,
-  "payment": { "method": "dinheiro", "changeForCents": 5000 }
+  "payment": { "method": "dinheiro", "changeForCents": 5000 },
+  "info": { "paymentDetail": "Dinheiro", "cashDueCents": 3750, "document": null, "pickupCode": null, "deliveryNotes": null, "notes": null, "benefits": [] }
 }

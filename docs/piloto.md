@@ -123,12 +123,23 @@ Ordem:
 4. **Aplicar `supabase/migrations/025_marketplaces_cron.sql`** à mão (agenda a chamada a cada 1 minuto em `/api/cron/marketplaces-reconcile`; pode ser rodada de novo, pois remove o agendamento anterior). Ela não entra nos testes automáticos.
 5. **Conferir que o cron autentica**: dois ou três minutos depois da 025, rodar no editor SQL `select status_code, created from net._http_response order by created desc limit 5`. As linhas devem mostrar `200`. Se aparecer `401`, o segredo do Vault não é igual ao `CRON_SECRET` da Vercel: corrigir o segredo (sem salvá-lo em arquivo) e conferir de novo.
 6. Vincular uma loja de teste (Configurações, plano Profissional) e conferir o pedido no quadro.
+7. **Aplicar `supabase/migrations/026_ifood_homologation.sql`** à mão (detalhes em "Migração 026", abaixo).
 
 O quadro aberto também confirma e sincroniza os pedidos do próprio restaurante (aceite automático, envio das ações à plataforma e conferência), então a confirmação não depende só do cron do Supabase. O webhook também envia na hora a confirmação de um pedido novo aceito automaticamente.
 
 **Antes de liberar para um segundo restaurante: exigir prova de que a loja é do restaurante (CNPJ ou código do portal).** Hoje basta a loja estar autorizada para o app no iFood; no piloto só a loja do próprio restaurante é vinculada.
 
 O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro e o sandbox.
+
+### Migração 026 (homologação iFood)
+
+O teste de 22/12/2026 na loja de teste (pedido #8634, entrega própria) mostrou que o "Marcar pronto" não avisava o iFood. A 026 corrige isso e acrescenta o que os critérios de homologação pedem. Pode ser aplicada antes ou depois do deploy: o código novo funciona sem ela, só sem os itens abaixo. Rodar o arquivo inteiro no editor SQL do Supabase de produção (pode ser rodado de novo) e conferir: `select count(*) from information_schema.columns where table_name='orders' and column_name in ('external_info','delivery_code_required')` deve dar `2`.
+
+- **Pronto avisa o iFood também na entrega própria**: `readyToPickup` sai antes do `dispatch`, como pede a documentação.
+- **Dados na tela e na comanda**: bandeira do cartão, troco calculado só sobre a parte em dinheiro, CPF/CNPJ quando o cliente pede nota, código de coleta, observações da entrega e do pedido, e quem paga cada desconto (iFood ou Loja). Ficam em `orders.external_info`, só esses campos (nunca o payload inteiro); apagar o cliente no CRM limpa.
+- **Código de entrega** (entrega própria): o iFood manda `DELIVERY_DROP_CODE_REQUESTED` logo depois de confirmar o pedido. Para concluir, o entregador (no app) ou a equipe (no quadro, ao marcar entregue) digita o código de 4 a 8 dígitos que o cliente informa. O código é conferido em `verifyDeliveryCode` e, se estiver certo, o iFood conclui o pedido; código errado não conclui. Sem a 026, o código não é pedido.
+- **Confirmação dos eventos (ack)**: o webhook e a conferência confirmam no iFood todo evento tratado; um evento que ainda espera (por exemplo, chegou antes do pedido) fica para a próxima conferência.
+- **Token**: renovado só quando vence, sem renovação antecipada.
 
 ### Antes de ligar em produção (homologação iFood)
 
@@ -139,5 +150,6 @@ O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro 
 - [ ] **Pedidos estranhos não são descartados**: total zero ou negativo vira 1 centavo com "Total na plataforma: R$ …" no primeiro item; quantidade fracionada é arredondada para cima com "Qtd. original: …" no item. Conferir no sandbox um pedido por peso e um pedido com cupom de 100%.
 - [ ] Telefone do cliente iFood: guardado como "número ID: localizador"; o app do entregador liga só para o número (0800 sem +55, sem WhatsApp) e mostra o localizador à parte. Conferir o formato real no sandbox.
 - [ ] `createMarketplaceDb` nunca foi exercitado contra um PostgREST real. Fazer um teste de fumaça em staging: vincular e desvincular a loja, receber um webhook e rodar a conferência (reconcile).
+- [ ] Depois da 026, repetir na loja de teste um pedido completo de entrega própria (confirmar → preparo → pronto → despachar → concluir com o código de entrega) e um cancelamento, e conferir nos Logs de Eventos do portal que todos os eventos foram confirmados (ack).
 - [ ] Rodar o roteiro oficial de homologação do iFood com a loja de teste.
 

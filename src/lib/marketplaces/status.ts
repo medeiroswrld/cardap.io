@@ -2,9 +2,10 @@ import type { Channel, OutboxAction } from "./types";
 
 /**
  * Platform call to enqueue when an order enters `status`. Mirrors the outbox block of
- * apply_order_transition (migration 024): ready only for pickup or platform couriers,
- * dispatch never for platform couriers. (The SQL also requires coming from em_preparo
- * for ready; this function has no "from".) Cancel/refuse go through the platform first.
+ * apply_order_transition (migration 026): ready for every order, the restaurant's own delivery
+ * included (iFood: readyToPickup before dispatch); dispatch never for platform couriers. (The SQL
+ * also requires coming from em_preparo for ready; this function has no "from".) Cancel/refuse go
+ * through the platform first.
  */
 export function outboxAction(
   status: string,
@@ -16,7 +17,7 @@ export function outboxAction(
     case "em_preparo":
       return "start_preparation";
     case "pronto":
-      return order.fulfillment === "retirada" || order.externalLogistics ? "ready" : null;
+      return "ready";
     case "saiu_para_entrega":
       return order.externalLogistics ? null : "dispatch";
     default:

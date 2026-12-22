@@ -2,6 +2,7 @@
 // the browser. Pure functions: the component only opens the print dialog.
 import { fulfillmentLabel, paymentNames, paysFirst, type Fulfillment, type PaymentMethod } from "./order-flow";
 import type { AddOn } from "./product-options";
+import { documentLabel, readOrderInfo } from "./marketplaces/info";
 
 export type PaperWidth = 58 | 80;
 
@@ -25,6 +26,8 @@ export type TicketOrder = {
   channel?: string | null;
   external_display_id?: string | null;
   scheduled_for?: string | null;
+  // Platform display data (migration 026): card brand, CPF/CNPJ, pickup code, notes, discounts.
+  external_info?: unknown;
   order_status_events?: { status: string }[];
   dining_tables: { number: number } | null;
   order_addresses: {
@@ -112,6 +115,7 @@ export function ticketHtml(
     `<div class="center big">PEDIDO #${order.number}</div>`,
   ];
   const platform = order.channel ? PLATFORM_NAMES[order.channel] : undefined;
+  const info = platform ? readOrderInfo(order.external_info) : null;
   if (platform) {
     parts.push(
       `<div class="center big">${e(`${platform.toUpperCase()}${order.external_display_id ? ` #${order.external_display_id}` : ""}`)}</div>`,
@@ -136,11 +140,23 @@ export function ticketHtml(
     );
     if (a.reference) parts.push(`<div>Ref.: ${e(a.reference)}</div>`);
   }
-  if (order.customer_name || (order.fulfillment === "entrega" && a)) parts.push(`<hr>`);
+  if (info?.deliveryNotes) parts.push(`<div class="strong">OBS. ENTREGA: ${e(info.deliveryNotes)}</div>`);
+  if (info?.document) parts.push(`<div>Nota fiscal: ${e(documentLabel(info.document))}</div>`);
+  if (info?.pickupCode) parts.push(`<div class="strong">CÓDIGO DE COLETA: ${e(info.pickupCode)}</div>`);
+  if (order.customer_name || (order.fulfillment === "entrega" && a) || info?.deliveryNotes || info?.document || info?.pickupCode)
+    parts.push(`<hr>`);
+  if (info?.notes) parts.push(`<div class="strong">OBS. PEDIDO: ${e(info.notes)}</div>`, `<hr>`);
   parts.push(items, `<hr>`);
   if (order.delivery_fee_cents > 0 || discount > 0) {
     parts.push(`<div class="row"><span>Subtotal</span><span>${brl(subtotal)}</span></div>`);
-    if (discount > 0)
+    if (info && info.benefits.length > 0) {
+      // Each platform discount and who pays it (iFood or the store).
+      for (const b of info.benefits) {
+        parts.push(`<div class="row"><span>${e(b.label)}</span><span>-${brl(b.valueCents)}</span></div>`);
+        if (b.sponsors.length)
+          parts.push(`<div class="sub">Quem paga: ${e(b.sponsors.map((s) => `${s.name} ${brl(s.valueCents)}`).join(", "))}</div>`);
+      }
+    } else if (discount > 0)
       parts.push(
         `<div class="row"><span>Desconto${order.coupon_code ? ` (${e(order.coupon_code)})` : ""}</span><span>-${brl(discount)}</span></div>`,
       );
@@ -159,9 +175,11 @@ export function ticketHtml(
     parts.push(`<div>Pagamento: ${e(prepaidPix ? "Pix (pago pelo cardápio)" : paymentNames[order.payment_method])}</div>`);
     if (order.change_for_cents)
       parts.push(
-        `<div class="strong">Troco para ${brl(order.change_for_cents)} (levar ${brl(order.change_for_cents - order.total_cents)})</div>`,
+        `<div class="strong">Troco para ${brl(order.change_for_cents)} (levar ${brl(order.change_for_cents - (info?.cashDueCents ?? order.total_cents))})</div>`,
       );
   }
+  // As the platform describes it, with the card brand ("Crédito VISA").
+  if (info?.paymentDetail) parts.push(`<div>${e(info.paymentDetail)}</div>`);
   if (order.estimate_minutes) parts.push(`<div>Estimativa: ${order.estimate_minutes} min</div>`);
   parts.push(`<div class="center end">.</div>`);
   const body = width === 58 ? 48 : 72;
