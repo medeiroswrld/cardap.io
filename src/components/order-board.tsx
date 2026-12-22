@@ -22,6 +22,7 @@ import {
   canDispatch,
   canMarkDelivered,
   canUnassign,
+  answerDeadline,
   channelNames,
   columnTitle,
   countdownAnnouncement,
@@ -440,7 +441,11 @@ export function OrderBoard({
                           <p>
                             <strong>Cliente pediu para cancelar</strong>
                             {order.cancel_request.reason && `: ${order.cancel_request.reason}`}
+                            {order.cancel_request.dispute_id
+                              ? answerDeadline(order.cancel_request.expires_at, timeZone)
+                              : ` Responda no portal do ${channelNames[channel]}.`}
                           </p>
+                          {order.cancel_request.dispute_id && (
                           <div className="connected-order-actions">
                             <Button
                               variant="outline"
@@ -459,6 +464,7 @@ export function OrderBoard({
                               Recusar
                             </Button>
                           </div>
+                          )}
                         </div>
                       )}
                       {channel && order.sync_error && !history && (

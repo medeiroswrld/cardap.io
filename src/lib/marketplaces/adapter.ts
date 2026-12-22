@@ -11,7 +11,11 @@ export type PlatformEventKind =
   | "cancelled"
   | "cancel_requested"
   | "cancel_request_closed"
+  | "cancel_request_settled"
   | "other";
+
+/** A customer's cancellation request the restaurant answers (iFood: a HANDSHAKE_DISPUTE). */
+export type PlatformDispute = { id: string; expiresAt: string | null; acceptReason: string | null };
 
 export type PlatformEvent = {
   id: string;
@@ -20,6 +24,7 @@ export type PlatformEvent = {
   kind: PlatformEventKind;
   reason: string | null;
   at: string;
+  dispute?: PlatformDispute | null;
 };
 
 export interface MarketplaceAdapter {
@@ -30,7 +35,7 @@ export interface MarketplaceAdapter {
   send(action: OutboxAction, externalId: string, payload?: unknown): Promise<void>;
   cancellationReasons(externalId: string): Promise<{ code: string; label: string }[]>;
   requestCancel(externalId: string, code: string, reason: string): Promise<void>;
-  answerCancelRequest(externalId: string, accept: boolean): Promise<void>;
+  answerCancelRequest(externalId: string, accept: boolean, dispute: { id: string; acceptReason: string | null }): Promise<void>;
   checkStoreAccess(storeId: string): Promise<boolean>;
   parseWebhook(body: unknown): PlatformEvent[];
 }

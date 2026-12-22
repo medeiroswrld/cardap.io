@@ -19,6 +19,14 @@ test("verifySignature accepts a valid signature for both schemes", () => {
   }
 });
 
+test("verifySignature accepts the iFood documentation example (Events > Validação de assinatura)", () => {
+  const body =
+    '{"code":"PLC","createdAt":"2023-02-20T18:19:03.20162269Z","fullCode":"PLACED","id":"a38ba215-f949-4b2c-982a-0582a9d0c10e","merchantId":"cad65e8f-6fc6-438a-b159-e64a902a6b9a","orderId":"2c97e104-35ed-4c18-85d7-854a40b6b9e3"}';
+  const doc = "6f9ed23a7b505a3b6907c5f6eb2ad1b056fbf35a643d365a9a072ed7aabca153";
+  assert.equal(sig.verifySignature(body, doc, "dummysecret", "ifood"), true);
+  assert.equal(sig.verifySignature(body, doc, "othersecret", "ifood"), false);
+});
+
 test("verifySignature rejects invalid, altered, wrong-secret, missing and odd-length headers", () => {
   const body = '{"a":1}';
   const good = hmac(body, "s3cret");
@@ -242,7 +250,11 @@ test("ifood: pollEvents sends merchants header, parses events; ack posts ids", a
   const call = f.calls.find((c) => c.path.endsWith("polling"));
   assert.equal(call.headers["x-polling-merchants"], "m-1,m-2");
   assert.deepEqual(evs.map((e) => e.kind), ["placed", "confirmed", "cancel_requested", "other"]);
-  assert.deepEqual(evs[2], { id: "ev-3", storeId: "m-1", externalOrderId: "o-own-1", kind: "cancel_requested", reason: "Cliente desistiu", at: "2026-12-02T12:05:00.000Z" });
+  assert.deepEqual(evs[2], {
+    id: "ev-3", storeId: "m-1", externalOrderId: "o-own-1", at: "2026-12-02T12:05:00.000Z",
+    kind: "cancel_requested", reason: "Cliente desistiu",
+    dispute: { id: "dsp-1", expiresAt: "2026-12-02T12:12:00.000Z", acceptReason: "CUSTOMER_REQUEST" },
+  });
   await f.adapter.ackEvents(["ev-1", "ev-2"]);
   const ack = f.calls.find((c) => c.path.endsWith("acknowledgment"));
   assert.deepEqual(JSON.parse(ack.body), [{ id: "ev-1" }, { id: "ev-2" }]);
@@ -255,11 +267,38 @@ test("ifood: parseWebhook maps codes to kinds, unknown to other, skips junk", ()
   const { adapter } = makeFake({});
   const mk = (code, extra = {}) => ({ id: "e" + code, code, orderId: "o", merchantId: "m", createdAt: "2026-12-02T12:00:00Z", ...extra });
   const kinds = Object.fromEntries(
-    ["PLC", "CFM", "PRS", "RTP", "DSP", "CON", "CAN", "CAR", "ZZZ"].map((c) => [c, adapter.parseWebhook([mk(c)])[0].kind]),
+    ["PLC", "CFM", "PRS", "RTP", "DSP", "CON", "CAN", "CAR", "CARF", "HSS", "ZZZ"].map((c) => [c, adapter.parseWebhook([mk(c)])[0].kind]),
   );
-  assert.deepEqual(kinds, { PLC: "placed", CFM: "confirmed", PRS: "preparing", RTP: "ready", DSP: "dispatched", CON: "concluded", CAN: "cancelled", CAR: "cancel_requested", ZZZ: "other" });
+  assert.deepEqual(kinds, {
+    PLC: "placed", CFM: "confirmed", PRS: "preparing", RTP: "ready", DSP: "dispatched", CON: "concluded", CAN: "cancelled",
+    CAR: "other", CARF: "cancel_request_closed", HSS: "cancel_request_settled", ZZZ: "other",
+  });
   assert.equal(adapter.parseWebhook(mk("PLC")).length, 1); // single object
-  assert.equal(adapter.parseWebhook([mk("CAN", { metadata: { reason: "Loja fechada" } })])[0].reason, "Loja fechada");
+  // Documented metadata keys (Order > Eventos de pedido).
+  assert.equal(adapter.parseWebhook([mk("CAN", { metadata: { CANCEL_CODE: "501", CANCEL_REASON: "Loja fechada" } })])[0].reason, "Loja fechada");
+  assert.equal(adapter.parseWebhook([mk("CAN", { metadata: { CANCEL_CODE_DESCRIPTION: "Sem entregador" } })])[0].reason, "Sem entregador");
+  assert.equal(adapter.parseWebhook([mk("CARF", { metadata: { CANCELLATION_REQUEST_FAILED_REASON: "Pedido já saiu" } })])[0].reason, "Pedido já saiu");
+  // KEEPALIVE has no orderId: not an order event.
+  assert.deepEqual(adapter.parseWebhook({ code: "KEEPALIVE", fullCode: "KEEPALIVE", id: "k" }), []);
+  assert.deepEqual(adapter.parseWebhook(null), []);
+  assert.deepEqual(adapter.parseWebhook([{ code: "PLC" }, 5]), []);
+});
+
+test("ifood: a customer's full-cancellation dispute is answerable; other disputes are noted only", () => {
+  const { adapter } = makeFake({});
+  const hsd = (metadata) => ({ id: "h1", code: "HSD", fullCode: "HANDSHAKE_DISPUTE", orderId: "o", merchantId: "m", createdAt: "2026-12-02T12:00:00Z", metadata });
+  const [full] = adapter.parseWebhook([hsd({ id: "d1", action: "CANCELLATION", message: "Comida fria", expiresAt: "2026-12-02T12:07:00Z", acceptCancellationReasons: ["PRODUCT_QUALITY"] })]);
+  assert.equal(full.kind, "cancel_requested");
+  assert.equal(full.reason, "Comida fria");
+  assert.deepEqual(full.dispute, { id: "d1", expiresAt: "2026-12-02T12:07:00.000Z", acceptReason: "PRODUCT_QUALITY" });
+  const [noReasons] = adapter.parseWebhook([hsd({ id: "d2", action: "CANCELLATION", expiresAt: "nope" })]);
+  assert.deepEqual(noReasons.dispute, { id: "d2", expiresAt: null, acceptReason: null });
+  for (const action of ["PARTIAL_CANCELLATION", "PROPOSED_AMOUNT_REFUND", "PROPOSED_ADDITIONAL_TIME"]) {
+    const [e] = adapter.parseWebhook([hsd({ id: "d3", action, message: "x" })]);
+    assert.equal(e.kind, "other", action);
+    assert.equal(e.dispute, undefined);
+  }
+  assert.equal(adapter.parseWebhook([hsd({ action: "CANCELLATION" })])[0].kind, "other"); // no dispute id
   assert.deepEqual(adapter.parseWebhook(null), []);
   assert.deepEqual(adapter.parseWebhook([{ code: "PLC" }, 5]), []);
 });
@@ -271,26 +310,34 @@ test("ifood: send hits the right path per action", async () => {
   for (const [action, p] of Object.entries(paths)) {
     await f.adapter.send(action, "o1");
     assert.equal(f.calls.at(-1).path, `/order/v1.0/orders/o1/${p}`);
+    // Own delivery only (Order > Endpoints): dispatch says who delivers.
+    assert.deepEqual(f.calls.at(-1).body ? JSON.parse(f.calls.at(-1).body) : undefined, action === "dispatch" ? { deliveredBy: "MERCHANT" } : undefined);
   }
 });
 
 test("ifood: cancellation helpers and store access", async () => {
   const f = makeFake({
-    "GET /order/v1.0/orders/o1/cancellationReasons": res(200, [{ cancelCodeId: "501", description: "Falta de item" }]),
-    "POST /order/v1.0/orders/o1/requestCancellation": res(202),
-    "POST /order/v1.0/orders/o1/acceptCancellation": res(202),
-    "POST /order/v1.0/orders/o1/denyCancellation": res(202),
+    "GET /order/v1.0/orders/o1/cancellationReasons": res(200, { reasons: [{ code: "501", description: "Falta de item" }, { description: "sem código" }] }),
+    "GET /order/v1.0/orders/o2/cancellationReasons": res(200, [{ cancelCodeId: "503", description: "Antigo" }]),
+    "POST /order/v1.0/orders/o1/requestCancellation": res(202, { status: "ACCEPTED" }),
+    "POST /order/v1.0/disputes/d1/accept": res(201, { id: "s1", status: "ACCEPTED", disputeId: "d1" }),
+    "POST /order/v1.0/disputes/d1/reject": res(201, { id: "s2", status: "REJECTED", disputeId: "d1" }),
     "GET /merchant/v1.0/merchants/ok": res(200, {}),
     "GET /merchant/v1.0/merchants/no": res(403, { message: "forbidden" }),
     "GET /merchant/v1.0/merchants/down": res(503),
   });
   assert.deepEqual(await f.adapter.cancellationReasons("o1"), [{ code: "501", label: "Falta de item" }]);
+  assert.deepEqual(await f.adapter.cancellationReasons("o2"), [{ code: "503", label: "Antigo" }]);
   await f.adapter.requestCancel("o1", "501", "Falta de item");
-  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { cancellationCode: "501", reason: "Falta de item" });
-  await f.adapter.answerCancelRequest("o1", true);
-  assert.ok(f.calls.at(-1).path.endsWith("acceptCancellation"));
-  await f.adapter.answerCancelRequest("o1", false);
-  assert.ok(f.calls.at(-1).path.endsWith("denyCancellation"));
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "501" });
+  await f.adapter.answerCancelRequest("o1", true, { id: "d1", acceptReason: "CUSTOMER_REQUEST" });
+  assert.equal(f.calls.at(-1).path, "/order/v1.0/disputes/d1/accept");
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "CUSTOMER_REQUEST" });
+  await f.adapter.answerCancelRequest("o1", true, { id: "d1", acceptReason: null });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), {});
+  await f.adapter.answerCancelRequest("o1", false, { id: "d1", acceptReason: "CUSTOMER_REQUEST" });
+  assert.equal(f.calls.at(-1).path, "/order/v1.0/disputes/d1/reject");
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { reason: "UNKNOWN_ISSUE" });
   assert.equal(await f.adapter.checkStoreAccess("ok"), true);
   assert.equal(await f.adapter.checkStoreAccess("no"), false);
   assert.equal((await codeOf(f.adapter.checkStoreAccess("down")))?.code, "MARKETPLACE_UNAVAILABLE");
@@ -640,6 +687,35 @@ test("process: placed creates the order, status events apply, other is ignored",
   assert.equal(await proc.processEvent(evs[3], deps), "ignored");
   for (const id of ["e1", "e2", "e3", "e4"]) assert.equal(db.events.get("ifood:" + id).processed, true, id);
   assert.equal(db.orders.get("ifood:A").status, "recebido");
+});
+
+test("process: a customer's dispute reaches SQL with its id, deadline and accept reason", async () => {
+  const db = fakeDb();
+  const adapter = fakeAdapter();
+  const seen = [];
+  const apply = db.applyPlatformEvent.bind(db);
+  db.applyPlatformEvent = async (channel, externalId, kind, reason, payload) => {
+    seen.push({ kind, reason, payload });
+    return apply(channel, externalId, kind, reason, payload);
+  };
+  const placed = ev("d0", "placed", "D");
+  const dispute = { ...ev("d1", "cancel_requested", "D"), reason: "Comida fria", dispute: { id: "dsp", expiresAt: "2026-12-18T12:07:00.000Z", acceptReason: "PRODUCT_QUALITY" } };
+  const settled = ev("d2", "cancel_request_settled", "D");
+  await proc.storeWebhookEvents("ifood", [placed, dispute, settled], { db });
+  await proc.processEvent(placed, { db, adapter });
+  await proc.processEvent(dispute, { db, adapter });
+  await proc.processEvent(settled, { db, adapter });
+  assert.deepEqual(seen[0], {
+    kind: "cancel_requested", reason: "Comida fria",
+    payload: { at: dispute.at, disputeId: "dsp", expiresAt: "2026-12-18T12:07:00.000Z", acceptReason: "PRODUCT_QUALITY" },
+  });
+  assert.deepEqual(seen[1].payload, { at: settled.at });
+});
+
+test("board: answerDeadline names the time the customer's dispute expires", () => {
+  assert.equal(board.answerDeadline("2026-12-02T12:07:00Z", "America/Sao_Paulo"), " Responda até 09:07.");
+  assert.equal(board.answerDeadline(null), "");
+  assert.equal(board.answerDeadline("nope"), "");
 });
 
 test("process: webhook and reconcile racing the same event make one order", async () => {
@@ -1023,21 +1099,33 @@ test("webhook: unknown channel is 404; malformed JSON with a valid signature is 
   assert.deepEqual(inserts, []);
 });
 
-test("webhook: duplicate delivery answers 200 both times and processes once", async () => {
+test("webhook: duplicate delivery answers 202 both times and processes once", async () => {
   const { deps, db, adapter } = webhookDeps();
   const body = JSON.stringify([{ id: "w1", kind: "placed", orderId: "A" }]);
   const first = await http.handleWebhook("ifood", body, signed(body), deps);
-  assert.equal(first.status, 200);
+  assert.equal(first.status, 202);
   await first.after?.();
   const second = await http.handleWebhook("ifood", body, signed(body), deps);
-  assert.equal(second.status, 200);
+  assert.equal(second.status, 202);
   await second.after?.();
   assert.deepEqual(adapter.calls.fetch, ["A"]);
   assert.equal(db.orders.size, 1);
   assert.equal(db.events.get("ifood:w1").processed, true);
 });
 
-test("webhook: answers 200 once stored even when processing fails; the event stays for reconcile", async () => {
+test("webhook: a signed KEEPALIVE answers 202 (keeps the stores online) and stores nothing", async () => {
+  // The real iFood adapter: KEEPALIVE has no orderId, so it is not an order event.
+  const { deps, inserts } = webhookDeps({ adapterFor: () => makeFake({}).adapter });
+  const body = JSON.stringify({ code: "KEEPALIVE", fullCode: "KEEPALIVE", id: "ka-1", createdAt: "2026-12-22T12:00:00Z" });
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  assert.equal(r.status, 202);
+  assert.equal(r.after, undefined);
+  assert.deepEqual(inserts, []);
+  // A wrong signature is still refused.
+  assert.equal((await http.handleWebhook("ifood", body, signed(body, "wrong"), deps)).status, 401);
+});
+
+test("webhook: answers 202 once stored even when processing fails; the event stays for reconcile", async () => {
   const { deps, db, adapter } = webhookDeps();
   adapter.state.failFetch = true;
   db.createPlatformOrder = async () => {
@@ -1045,7 +1133,7 @@ test("webhook: answers 200 once stored even when processing fails; the event sta
   };
   const body = JSON.stringify([{ id: "w2", kind: "placed", orderId: "B" }, { id: "w3", kind: "cancelled", orderId: "Z" }]);
   const r = await http.handleWebhook("ifood", body, signed(body), deps);
-  assert.equal(r.status, 200);
+  assert.equal(r.status, 202);
   await r.after(); // never throws
   assert.equal(db.events.get("ifood:w2").processed, false);
   assert.equal(db.events.get("ifood:w3").processed, false);

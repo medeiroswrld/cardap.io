@@ -1,19 +1,18 @@
 /**
  * iFood adapter (Merchant API: Authentication, Order, Events, Merchant modules).
  *
- * DOCS STATUS: developer.ifood.com.br answered HTTP 403 to automated fetches (2026-12-18), so the
- * endpoint paths, event codes and payload field names below come from prior knowledge of the
- * public iFood API, NOT from verified doc examples. Fixtures in tests/fixtures/ifood/*.raw.json and
- * events-poll.json carry a top-level "_derived" key for that reason. Correct the mapping at
- * sandbox homologation. Doc entry points to check against:
- *   https://developer.ifood.com.br/pt-BR/docs/guides/order/events
- *   https://developer.ifood.com.br/pt-BR/docs/guides/order/details
- *   https://developer.ifood.com.br/pt-BR/docs/guides/authentication
+ * DOCS STATUS: checked on 2026-12-22 against the logged-in developer portal (the guides and the API
+ * reference): authentication (client_credentials, form body), order details fields, order and
+ * handshake actions, events, webhook signature and presence. The order fixtures still carry a
+ * "_derived" key: they are built from the documented fields, not captured from real traffic.
+ *   https://developer.ifood.com.br/pt-BR/docs/food/guides/modules/order/endpoints
+ *   https://developer.ifood.com.br/pt-BR/docs/food/guides/modules/order/handshake-platform
+ *   https://developer.ifood.com.br/pt-BR/docs/food/guides/modules/events/presence
  * Env (never logged): IFOOD_CLIENT_ID, IFOOD_CLIENT_SECRET, IFOOD_API_URL.
  */
 import { createHash } from "node:crypto";
 import { marketplaceError } from "./adapter";
-import type { MarketplaceAdapter, PlatformEvent, PlatformEventKind } from "./adapter";
+import type { MarketplaceAdapter, PlatformDispute, PlatformEvent, PlatformEventKind } from "./adapter";
 import { normalizeAddress, normalizeItems } from "./normalize";
 import type { OutboxAction, PlatformItem, PlatformOrder } from "./types";
 
@@ -28,6 +27,9 @@ const REQUEST_TIMEOUT_MS = 10_000;
 type Deps = { fetch: FetchLike; env: Record<string, string | undefined>; now: () => number };
 
 // code and fullCode are both accepted.
+// CAR (CANCELLATION_REQUESTED) is "you or the customer asked": it has no answer endpoint, so it is
+// only noted ("other"). A customer's request the restaurant answers is a HANDSHAKE_DISPUTE (HSD),
+// mapped in mapEvent; HSS closes it. CARF answers our own requestCancellation.
 const EVENT_KINDS: Record<string, PlatformEventKind> = {
   PLC: "placed", PLACED: "placed",
   CFM: "confirmed", CONFIRMED: "confirmed",
@@ -36,9 +38,12 @@ const EVENT_KINDS: Record<string, PlatformEventKind> = {
   DSP: "dispatched", DISPATCHED: "dispatched",
   CON: "concluded", CONCLUDED: "concluded",
   CAN: "cancelled", CANCELLED: "cancelled",
-  CAR: "cancel_requested", CANCELLATION_REQUESTED: "cancel_requested",
   CARF: "cancel_request_closed", CANCELLATION_REQUEST_FAILED: "cancel_request_closed",
+  HSS: "cancel_request_settled", HANDSHAKE_SETTLEMENT: "cancel_request_settled",
 };
+const DISPUTE_CODES = new Set(["HSD", "HANDSHAKE_DISPUTE"]);
+// Reject reason for a customer's cancellation (Handshake Platform > negotiationReasons).
+const REJECT_REASON = "UNKNOWN_ISSUE";
 
 const ACTION_PATHS: Record<OutboxAction, string> = {
   confirm: "confirm",
@@ -259,13 +264,33 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
     const externalOrderId = str(ev.orderId);
     if (!id || !externalOrderId) return null;
     const meta = obj(ev.metadata);
+    const at = iso(ev.createdAt, now());
+    const base = { id, storeId: str(ev.merchantId), externalOrderId, at };
+    if (DISPUTE_CODES.has(str(ev.fullCode)) || DISPUTE_CODES.has(str(ev.code))) {
+      // Only a full cancellation is answered on the board; partial cancellations, refunds and
+      // extra time are answered in the iFood portal.
+      const disputeId = str(meta.id);
+      if (str(meta.action) !== "CANCELLATION" || !disputeId) return { ...base, kind: "other", reason: str(meta.message) || null };
+      const reasons = Array.isArray(meta.acceptCancellationReasons) ? meta.acceptCancellationReasons.map(str).filter(Boolean) : [];
+      const expires = str(meta.expiresAt);
+      const dispute: PlatformDispute = {
+        id: disputeId,
+        expiresAt: expires && !Number.isNaN(Date.parse(expires)) ? new Date(expires).toISOString() : null,
+        acceptReason: reasons[0] ?? null,
+      };
+      return { ...base, kind: "cancel_requested", reason: str(meta.message) || null, dispute };
+    }
     return {
-      id,
-      storeId: str(ev.merchantId),
-      externalOrderId,
+      ...base,
       kind: EVENT_KINDS[str(ev.fullCode)] ?? EVENT_KINDS[str(ev.code)] ?? "other",
-      reason: str(meta.reason) || str(meta.cancelCodeDescription) || str(meta.cancellationReason) || null,
-      at: iso(ev.createdAt, now()),
+      // CAN: CANCEL_REASON / CANCEL_CODE_DESCRIPTION; CARF: CANCELLATION_REQUEST_FAILED_REASON; CAR: details.
+      reason:
+        str(meta.CANCEL_REASON) ||
+        str(meta.CANCEL_CODE_DESCRIPTION) ||
+        str(meta.CANCELLATION_REQUEST_FAILED_REASON) ||
+        str(meta.details) ||
+        str(meta.reason) ||
+        null,
     };
   }
 
@@ -288,20 +313,28 @@ export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapte
       await call("POST", "/events/v1.0/events/acknowledgment", { body: ids.map((id) => ({ id })) });
     },
     async send(action, externalId) {
-      await call("POST", order(externalId, ACTION_PATHS[action]));
+      // dispatch is only sent for the restaurant's own delivery (status.ts), after readyToPickup.
+      await call("POST", order(externalId, ACTION_PATHS[action]), action === "dispatch" ? { body: { deliveredBy: "MERCHANT" } } : {});
     },
     async cancellationReasons(externalId) {
       const r = await call("GET", order(externalId, "cancellationReasons"));
-      return (Array.isArray(r.body) ? r.body : []).map((x) => {
-        const o = obj(x);
-        return { code: str(o.cancelCodeId), label: str(o.description) };
-      });
+      const body = obj(r.body);
+      const list = Array.isArray(body.reasons) ? body.reasons : Array.isArray(r.body) ? r.body : [];
+      return list
+        .map((x) => {
+          const o = obj(x);
+          return { code: str(o.code) || str(o.cancelCodeId), label: str(o.description) };
+        })
+        .filter((x) => x.code);
     },
-    async requestCancel(externalId, code, reason) {
-      await call("POST", order(externalId, "requestCancellation"), { body: { cancellationCode: code, reason } });
+    async requestCancel(externalId, code) {
+      // The documented body is only the reason code; the staff text stays on our order.
+      await call("POST", order(externalId, "requestCancellation"), { body: { reason: code } });
     },
-    async answerCancelRequest(externalId, accept) {
-      await call("POST", order(externalId, accept ? "acceptCancellation" : "denyCancellation"));
+    async answerCancelRequest(_externalId, accept, dispute) {
+      const path = `/order/v1.0/disputes/${encodeURIComponent(dispute.id)}/${accept ? "accept" : "reject"}`;
+      const body = accept ? (dispute.acceptReason ? { reason: dispute.acceptReason } : {}) : { reason: REJECT_REASON };
+      await call("POST", path, { body });
     },
     async checkStoreAccess(storeId) {
       try {

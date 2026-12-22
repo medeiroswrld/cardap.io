@@ -413,6 +413,26 @@ await ok("cancel request is stored and cleared", async () => {
   assert.equal((await platformEvent(order.externalId, "cancel_request_closed")).applied, false);
 });
 
+await ok("a customer's dispute keeps its id and accept reason; its settlement clears only that request", async () => {
+  const order = platformOrder();
+  const r = await createPlatform(order);
+  const payload = { at: "2026-12-18T19:55:00.000Z", disputeId: "dsp-9", expiresAt: "2026-12-18T20:02:00.000Z", acceptReason: "PRODUCT_QUALITY" };
+  assert.equal((await platformEvent(order.externalId, "cancel_requested", "Comida fria", payload)).applied, true);
+  assert.deepEqual((await orderRow(r.id)).cancel_request, {
+    reason: "Comida fria", expires_at: "2026-12-18T20:02:00.000Z", dispute_id: "dsp-9", accept_reason: "PRODUCT_QUALITY",
+  });
+  const settled = await platformEvent(order.externalId, "cancel_request_settled");
+  assert.deepEqual(settled, { id: r.id, applied: true, status: "recebido" });
+  assert.equal((await orderRow(r.id)).cancel_request, null);
+  // Nothing to settle: no-op, and no early refusal is recorded (unlike CARF).
+  assert.equal((await platformEvent(order.externalId, "cancel_request_settled")).applied, false);
+  assert.equal((await orderRow(r.id)).cancel_request, null);
+  // A pending restaurant request is never cleared by a customer's settlement.
+  await platformEvent(order.externalId, "merchant_cancel_requested", "Falta de item");
+  assert.equal((await platformEvent(order.externalId, "cancel_request_settled")).applied, false);
+  assert.equal((await orderRow(r.id)).cancel_request.kind, "merchant");
+});
+
 // --- Links, ops helpers and courier cash ---
 const ownerB = "29000000-0000-4000-8000-0000000000b2";
 await root();

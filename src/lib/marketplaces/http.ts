@@ -98,8 +98,10 @@ export async function handleWebhook(
   const events = adapter.parseWebhook(parsed);
   const fresh = await storeWebhookEvents(channel, events, deps);
   const clock = deps.now ?? (() => new Date());
+  // iFood wants 202 for every accepted delivery, KEEPALIVE included: any other code marks the
+  // stores offline (Events > Presença).
   return {
-    status: 200,
+    status: 202,
     body: { received: events.length, stored: fresh.length },
     after: fresh.length === 0 ? undefined : async () => {
       const deadline = clock().getTime() + PROCESS_BUDGET_MS;

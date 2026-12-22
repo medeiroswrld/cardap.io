@@ -213,6 +213,15 @@ export function autoAcceptedIds(orders: (ChannelOrder & { id: string; auto_accep
   return orders.filter((o) => platformChannel(o) && o.auto_accepted === true).map((o) => o.id);
 }
 
+// " Responda até 18:09." for a customer's dispute: without an answer the platform applies its own
+// timeout action (often a refund). Empty when the platform sent no deadline.
+export function answerDeadline(expiresAt: string | null | undefined, timeZone?: string): string {
+  const at = Date.parse(expiresAt ?? "");
+  if (Number.isNaN(at)) return "";
+  const time = new Date(at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone });
+  return ` Responda até ${time}.`;
+}
+
 // ---- Cancellation requests (orders.cancel_request, see apply_platform_event in 024).
 type CancelOrder = ChannelOrder & {
   cancel_request?: { kind?: string | null; reason?: string | null; platform_reason?: string | null } | null;

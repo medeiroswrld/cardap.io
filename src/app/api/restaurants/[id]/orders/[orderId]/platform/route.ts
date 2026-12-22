@@ -18,7 +18,12 @@ type PlatformOrderRow = {
   channel: Channel;
   external_id: string;
   // kind absent: the customer asked; 'merchant': our request is pending; 'merchant_refused': the platform said no.
-  cancel_request: { reason?: string | null; kind?: string | null } | null;
+  cancel_request: {
+    reason?: string | null;
+    kind?: string | null;
+    dispute_id?: string | null;
+    accept_reason?: string | null;
+  } | null;
 };
 const OPEN = ["aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"];
 
@@ -114,8 +119,16 @@ async function handlePOST(request: Request, { params }: Context) {
 
     if (body.action === "answer_cancel") {
       // Only a customer's request is answered here (ours carry a kind).
-      if (!OPEN.includes(order.status) || !order.cancel_request || order.cancel_request.kind) throw new Error("STALE_ORDER");
-      await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept);
+      // The answer goes to the customer's dispute (iFood Handshake Platform); without one there is
+      // nothing to answer here.
+      const disputeId = order.cancel_request?.dispute_id;
+      if (!OPEN.includes(order.status) || !order.cancel_request || order.cancel_request.kind || !disputeId) {
+        throw new Error("STALE_ORDER");
+      }
+      await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept, {
+        id: disputeId,
+        acceptReason: order.cancel_request.accept_reason ?? null,
+      });
       // The platform confirmed the answer: reflect it now instead of waiting for its event.
       const data = body.accept
         ? await applyPlatform(order, "cancelled", order.cancel_request.reason || "Cancelamento pedido pelo cliente", user.id)

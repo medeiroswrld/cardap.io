@@ -302,8 +302,9 @@ end $$;
 -- Lock order: run, then the run's orders by id, then the order.
 --
 -- Cancellation requests live in orders.cancel_request:
---   {reason, expires_at}                                  the customer asked the platform to cancel
---                                                         (the board answers with accept/deny);
+--   {reason, expires_at, dispute_id, accept_reason}       the customer asked the platform to cancel
+--                                                         (iFood HANDSHAKE_DISPUTE; the board answers
+--                                                         with accept/reject before expires_at);
 --   {kind:'merchant', reason, requested_at, actor_id}     the restaurant asked (kind
 --                                                         'merchant_cancel_requested', set by the board
 --                                                         route after the platform answered 2xx): the
@@ -320,9 +321,11 @@ end $$;
 -- merchant_cancel_requested landing on an early refusal under 5 minutes old ends refused (the
 -- flag is consumed), not pending. A refusal seen with the request pending is not early, so a
 -- staff retry after it goes pending as usual.
--- ASSUMPTION (confirm at iFood homologation, docs/piloto.md): CARF (CANCELLATION_REQUEST_FAILED)
--- answers the restaurant's own requestCancellation, and CAR (CANCELLATION_REQUESTED) may be the
--- echo of that same request, so CAR is ignored while a merchant request is pending.
+-- iFood docs (checked 2026-12-22): CARF (CANCELLATION_REQUEST_FAILED) answers the restaurant's own
+-- requestCancellation. The adapter does not map CAR at all; a customer's request comes as a
+-- HANDSHAKE_DISPUTE ('cancel_requested', ignored while a merchant request is pending) and is
+-- closed by HANDSHAKE_SETTLEMENT ('cancel_request_settled': clears only a customer request; an
+-- accepted one is then followed by the platform's 'cancelled').
 -- p_actor: the staff member behind a board action (audit trail); null for platform events.
 create or replace function public.apply_platform_event(p_channel text,p_external_id text,p_kind text,p_reason text,p_payload jsonb,p_actor uuid default null) returns jsonb
 language plpgsql security definer set search_path=public as $$
@@ -331,7 +334,7 @@ declare existing orders; v_id uuid; pre_run uuid; v_run delivery_runs; v_target 
  v_open boolean; v_reason text; v_req_kind text; v_actor uuid;
 begin
  if p_channel is null or p_channel not in ('ifood','99food') or p_kind is null
-  or p_kind not in ('confirmed','preparing','ready','dispatched','concluded','cancelled','cancel_requested','cancel_request_closed','merchant_cancel_requested') then
+  or p_kind not in ('confirmed','preparing','ready','dispatched','concluded','cancelled','cancel_requested','cancel_request_closed','cancel_request_settled','merchant_cancel_requested') then
   raise exception 'INVALID_INPUT';
  end if;
  loop
@@ -373,7 +376,17 @@ begin
    return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
   end if;
   update orders set cancel_request=jsonb_build_object('reason',p_reason,'expires_at',coalesce(p_payload->>'expires_at',p_payload->>'expiresAt'))
+    ||case when nullif(p_payload->>'disputeId','') is not null
+      then jsonb_build_object('dispute_id',p_payload->>'disputeId','accept_reason',nullif(p_payload->>'acceptReason',''))
+      else '{}'::jsonb end
   where id=existing.id;
+  return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
+ elsif p_kind='cancel_request_settled' then
+  -- The customer's dispute was answered, expired or settled: only that request is closed.
+  if existing.cancel_request is null or v_req_kind is not null then
+   return jsonb_build_object('id',existing.id,'applied',false,'status',existing.status);
+  end if;
+  update orders set cancel_request=null where id=existing.id;
   return jsonb_build_object('id',existing.id,'applied',true,'status',existing.status);
  elsif p_kind='cancel_request_closed' then
   if v_req_kind='merchant' then

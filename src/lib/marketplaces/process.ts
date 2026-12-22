@@ -168,7 +168,11 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
   }
   let applied: boolean;
   try {
-    ({ applied } = await db.applyPlatformEvent(channel, event.externalOrderId, event.kind, event.reason, { at: event.at }));
+    // A customer's dispute (iFood HSD) carries what the board needs to answer it.
+    const payload = event.dispute
+      ? { at: event.at, disputeId: event.dispute.id, expiresAt: event.dispute.expiresAt, acceptReason: event.dispute.acceptReason }
+      : { at: event.at };
+    ({ applied } = await db.applyPlatformEvent(channel, event.externalOrderId, event.kind, event.reason, payload));
   } catch (e) {
     const code = sqlCode(e);
     if (code === "NOT_FOUND") return "pending";
@@ -467,7 +471,18 @@ const eventOf = (r: EventRow): PlatformEvent => ({
   kind: r.kind as PlatformEvent["kind"],
   reason: typeof r.payload?.reason === "string" ? r.payload.reason : null,
   at: String(r.payload?.at ?? ""),
+  dispute: disputeOf(r.payload?.dispute),
 });
+function disputeOf(v: unknown): PlatformEvent["dispute"] {
+  if (!v || typeof v !== "object") return null;
+  const d = v as Record<string, unknown>;
+  if (typeof d.id !== "string" || !d.id) return null;
+  return {
+    id: d.id,
+    expiresAt: typeof d.expiresAt === "string" ? d.expiresAt : null,
+    acceptReason: typeof d.acceptReason === "string" ? d.acceptReason : null,
+  };
+}
 
 export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
   const rpc = async <T>(fn: string, args: Record<string, unknown>): Promise<T> => check(await client.rpc(fn, args)) as T;
@@ -492,7 +507,7 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         restaurant_id: restaurantOf.get(e.storeId) ?? null,
         kind: e.kind,
         // marketplace_status reads payload.externalOrderId and payload.at.
-        payload: { externalOrderId: e.externalOrderId, at: e.at, reason: e.reason },
+        payload: { externalOrderId: e.externalOrderId, at: e.at, reason: e.reason, ...(e.dispute ? { dispute: e.dispute } : {}) },
       }));
       const inserted = check(
         await client

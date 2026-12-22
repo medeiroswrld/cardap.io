@@ -130,6 +130,9 @@ export type RealOrder = {
     kind?: "merchant" | "merchant_refused" | null;
     reason?: string | null;
     expires_at?: string | null;
+    // iFood HANDSHAKE_DISPUTE answered by the board (customer requests only).
+    dispute_id?: string | null;
+    accept_reason?: string | null;
     requested_at?: string | null;
     platform_reason?: string | null;
     // A refusal seen before our request was recorded (hidden on the board).
