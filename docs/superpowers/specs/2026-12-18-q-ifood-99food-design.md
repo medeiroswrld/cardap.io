@@ -123,6 +123,7 @@ Critérios de sucesso:
 
 - Credenciais do app em variáveis de ambiente (`IFOOD_CLIENT_ID`, `IFOOD_CLIENT_SECRET`, `FOOD99_APP_ID`, `FOOD99_APP_SECRET`, mais o que a 99 exigir). Só placeholders em `.env.example`; nunca no banco nem no cliente.
 - Token do iFood (client_credentials) guardado em cache no servidor até expirar; renovado sob demanda.
+- Exceção posterior (22/12, Conectar iFood, migração 027): no app distribuído, o token de cada restaurante vem da autorização do dono. Por isso fica no banco, cifrado com uma chave derivada do `IFOOD_CONNECT_CLIENT_SECRET`, e só o servidor lê. As chaves dos apps continuam só na env. Detalhes em `docs/homologacao-ifood.md`.
 - Ambiente de testes e produção pela variável de URL base de cada plataforma.
 
 ## Modelo de dados (migração 024)

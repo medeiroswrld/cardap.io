@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { MarketplaceAdapter } from "./adapter";
+import type { AdapterScope, MarketplaceAdapter } from "./adapter";
 import {
   drainOutbox,
   processEvent,
@@ -26,9 +26,13 @@ export type HandlerResult = {
 
 export type WebhookDeps = {
   db: MarketplaceDb;
-  adapterFor: (channel: Channel) => MarketplaceAdapter;
-  /** Signing secret of the channel (iFood: IFOOD_CLIENT_SECRET); undefined when not configured. */
-  secretFor: (channel: Channel) => string | undefined;
+  /** Without a scope: the app's adapter (parsing). With a store: that store's restaurant's adapter. */
+  adapterFor: (channel: Channel, scope?: AdapterScope) => MarketplaceAdapter;
+  /**
+   * Signing secret(s) of the channel; undefined when not configured. iFood signs each event with the
+   * secret of the app the store authorized (IFOOD_CLIENT_SECRET or IFOOD_CONNECT_CLIENT_SECRET).
+   */
+  secretFor: (channel: Channel) => string | undefined | (string | undefined)[];
   now?: () => Date;
   /** Waits between fetch retries of a new order (tests pass a fake). */
   sleep?: (ms: number) => Promise<void>;
@@ -85,8 +89,9 @@ export async function handleWebhook(
   if (bodyTooLarge(headers) || Buffer.byteLength(rawBody, "utf8") > MAX_WEBHOOK_BYTES) {
     return { status: 413, body: { error: "PAYLOAD_TOO_LARGE" } };
   }
-  const secret = deps.secretFor(channel) ?? "";
-  if (!verifySignature(rawBody, headers.get(SIGNATURE_HEADER[channel]), secret, channel)) {
+  const secrets = [deps.secretFor(channel)].flat().filter((s): s is string => typeof s === "string" && s.length > 0);
+  const signature = headers.get(SIGNATURE_HEADER[channel]);
+  if (!secrets.some((secret) => verifySignature(rawBody, signature, secret, channel))) {
     return { status: 401, body: { error: "UNAUTHORIZED" } };
   }
   let parsed: unknown;
@@ -108,10 +113,21 @@ export async function handleWebhook(
       const deadline = clock().getTime() + PROCESS_BUDGET_MS;
       const sleep = deps.sleep ?? wait;
       const created: string[] = [];
-      const settled: string[] = [];
-      const eventDeps = { db: deps.db, adapter, onCreated: (id: string) => created.push(id) };
+      // Each store's events go through its restaurant's adapter (its own iFood authorization when
+      // it connected), one adapter per store for the whole delivery; acknowledged per store too.
+      const adapters = new Map<string, MarketplaceAdapter>();
+      const adapterOf = (storeId: string) => {
+        let a = adapters.get(storeId);
+        if (!a) {
+          a = deps.adapterFor(channel, { storeId });
+          adapters.set(storeId, a);
+        }
+        return a;
+      };
+      const settled = new Map<string, string[]>();
       for (const event of processingOrder(fresh)) {
         if (clock().getTime() >= deadline) break;
+        const eventDeps = { db: deps.db, adapter: adapterOf(event.storeId), onCreated: (id: string) => created.push(id) };
         let result: ProcessResult | "error";
         try {
           result = await processEvent(event, eventDeps);
@@ -130,7 +146,7 @@ export async function handleWebhook(
             }
           }
         }
-        if (result !== "pending" && result !== "error") settled.push(event.id);
+        if (result !== "pending" && result !== "error") settled.set(event.storeId, [...(settled.get(event.storeId) ?? []), event.id]);
       }
       // Send the confirm queued for each new order now, not on the next cron run.
       for (const orderId of created) {
@@ -143,9 +159,9 @@ export async function handleWebhook(
       }
       // iFood criteria: every event is acknowledged, webhook ones included. Only what was
       // settled here; a pending or failed event is acknowledged once the reconcile processes it.
-      if (settled.length > 0) {
+      for (const [storeId, ids] of settled) {
         try {
-          await adapter.ackEvents(settled);
+          await adapterOf(storeId).ackEvents(ids);
         } catch {
           // Best effort: the platform keeps the event in polling, and the reconcile acks it there.
         }

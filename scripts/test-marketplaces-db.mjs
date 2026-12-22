@@ -1305,13 +1305,83 @@ await ok("courier app sees the delivery code flag, notes and cash due; target ch
   await db.query("select courier_start_run('h-ze',$1)", [run]);
   assert.equal((await orderRow(c.id)).status, "saiu_para_entrega");
   const target = (await db.query("select courier_delivery_code_target('h-ze',$1) r", [c.id])).rows[0].r;
-  assert.deepEqual(target, { channel: "ifood", external_id: coded.externalId, required: true });
+  assert.deepEqual(target, { channel: "ifood", external_id: coded.externalId, restaurant_id: a, required: true });
   assert.equal((await db.query("select courier_delivery_code_target('h-ze',$1) r", [own])).rows[0].r.required, false);
   // Another courier's order, or a bad token.
   await rejects(() => db.query("select courier_delivery_code_target('h-lia',$1)", [c.id]), "RUN_NOT_ACTIVE");
   await rejects(() => db.query("select courier_delivery_code_target('nope',$1)", [c.id]), "COURIER_TOKEN_INVALID");
   await login(ownerA);
   await rejects(() => db.query("select courier_delivery_code_target('h-ze',$1)", [c.id]), "permission denied");
+  await root();
+});
+
+// --- 027: Conectar iFood (each restaurant's own authorization) ---
+const credentials = async (rest) =>
+  (await db.query("select count(*)::int n from marketplace_credentials where restaurant_id=$1", [rest])).rows[0].n;
+const claim = async (rest) => (await db.query("select * from marketplace_claim_credentials($1,'ifood',20)", [rest])).rows;
+
+await ok("027: the connection tables and the refresh lease are service role only", async () => {
+  await root();
+  await db.query(
+    "insert into marketplace_credentials(restaurant_id,channel,access_token,access_expires_at,refresh_token) values($1,'ifood','sealed-a',now(),'sealed-r')",
+    [a],
+  );
+  await db.query(
+    "insert into marketplace_connect_codes(restaurant_id,channel,verifier,expires_at) values($1,'ifood','v',now()+interval '10 minutes')",
+    [a],
+  );
+  for (const who of [() => login(ownerA), anon]) {
+    await who();
+    await rejects(() => db.query("select * from marketplace_credentials"), "permission denied");
+    await rejects(() => db.query("select * from marketplace_connect_codes"), "permission denied");
+    await rejects(() => db.query("select * from marketplace_claim_credentials($1,'ifood',20)", [a]), "permission denied");
+  }
+  await root();
+  await rejects(
+    () => db.query("insert into marketplace_credentials(restaurant_id,channel,access_token,access_expires_at,refresh_token) values($1,'99food','x',now(),'y')", [b]),
+    "check",
+  );
+  // One refresh at a time: the claim hands the row out once, then nothing while the lease runs.
+  const first = await claim(a);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].refresh_token, "sealed-r");
+  assert.ok(first[0].refreshing_until);
+  assert.equal((await claim(a)).length, 0);
+  // An expired lease (a server that died mid-refresh) can be claimed again.
+  await db.query("update marketplace_credentials set refreshing_until=now()-interval '1 second' where restaurant_id=$1", [a]);
+  assert.equal((await claim(a)).length, 1);
+  // A connection the platform refused is never refreshed again.
+  await db.query("update marketplace_credentials set refreshing_until=null,broken_at=now() where restaurant_id=$1", [a]);
+  assert.equal((await claim(a)).length, 0);
+  assert.equal((await claim(b)).length, 0);
+});
+
+await ok("027: unlinking drops the restaurant's iFood authorization, even before a store was picked", async () => {
+  await root();
+  await setPlan(a, "profissional");
+  await login(ownerA);
+  await db.query("select link_marketplace($1,'ifood','m-connect-a')", [a]);
+  await login(ownerB);
+  await rejects(() => db.query("select unlink_marketplace($1,'ifood')", [a]), "FORBIDDEN");
+  await login(ownerA);
+  await db.query("select unlink_marketplace($1,'ifood')", [a]);
+  await root();
+  assert.equal(await credentials(a), 0);
+  assert.equal((await db.query("select count(*)::int n from marketplace_connect_codes where restaurant_id=$1", [a])).rows[0].n, 0);
+  assert.equal((await linkRow(a, "ifood")).status, "desvinculado");
+  // Connected but no store linked yet (no link row at all): unlinking still clears the connection.
+  await db.query("delete from marketplace_links where restaurant_id=$1 and channel='ifood'", [a]);
+  await db.query(
+    "insert into marketplace_credentials(restaurant_id,channel,access_token,access_expires_at,refresh_token) values($1,'ifood','x',now(),'y')",
+    [a],
+  );
+  await login(ownerA);
+  await db.query("select unlink_marketplace($1,'ifood')", [a]);
+  await root();
+  assert.equal(await credentials(a), 0);
+  // Nothing to unlink at all.
+  await login(ownerA);
+  await rejects(() => db.query("select unlink_marketplace($1,'ifood')", [a]), "NOT_FOUND");
   await root();
 });
 

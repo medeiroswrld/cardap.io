@@ -3,36 +3,11 @@ import { withRequestLogging } from "@/lib/observability/logger";
 import { requireMember } from "@/lib/supabase/server";
 import { requirePlan } from "@/lib/billing-server";
 import { apiError, checkOrigin, noStore } from "@/lib/server-security";
-import { getAdapter } from "@/lib/marketplaces/adapter";
+import { adapterFor } from "@/lib/marketplaces/server";
+import { marketplaceSettings as status } from "@/lib/marketplaces/settings";
 
 type Context = { params: Promise<{ id: string }> };
-type Db = Awaited<ReturnType<typeof requireMember>>["supabase"];
 const channel = z.enum(["ifood", "99food"]);
-
-async function status(supabase: Db, id: string) {
-  const ifoodAvailable = Boolean(process.env.IFOOD_CLIENT_ID);
-  const food99Available = Boolean(process.env.FOOD99_APP_ID);
-  // No platform configured: nothing can be linked, so the card says "Em breve" without the database
-  // (this also lets the app run before migration 024 is applied).
-  if (!ifoodAvailable && !food99Available)
-    return { links: [], ifoodAvailable, food99Available, food99FeePercent: null };
-  const { data, error } = await supabase.rpc("marketplace_status", { p_restaurant: id });
-  if (error) throw error;
-  // Only whether each platform is configured and the owner's own fee setting; never the credentials.
-  const { data: restaurant, error: feeError } = await supabase
-    .from("restaurants")
-    .select("food99_fee_percent")
-    .eq("id", id)
-    .single();
-  if (feeError) throw feeError;
-  const fee = restaurant?.food99_fee_percent;
-  return {
-    links: data ?? [],
-    ifoodAvailable,
-    food99Available,
-    food99FeePercent: fee === null || fee === undefined ? null : Number(fee),
-  };
-}
 
 // Links of the restaurant (settings card and board). Any member: the board shows link errors.
 async function handleGET(_request: Request, { params }: Context) {
@@ -45,7 +20,8 @@ async function handleGET(_request: Request, { params }: Context) {
   }
 }
 
-// Links a store: owner, Profissional plan, and the platform must confirm access to the store.
+// Links a store: owner, Profissional plan, and the platform must confirm access to the store (with
+// the restaurant's own iFood authorization when it connected, else the app's token).
 async function handlePUT(request: Request, { params }: Context) {
   try {
     checkOrigin(request);
@@ -53,7 +29,9 @@ async function handlePUT(request: Request, { params }: Context) {
     const { supabase } = await requireMember(id, true);
     await requirePlan(id, "marketplace_orders", supabase);
     const body = z.object({ channel, storeId: z.string().trim().min(1).max(64) }).parse(await request.json());
-    if (!(await getAdapter(body.channel).checkStoreAccess(body.storeId))) throw new Error("STORE_NOT_AUTHORIZED");
+    if (!(await adapterFor(body.channel, { restaurantId: id }).checkStoreAccess(body.storeId))) {
+      throw new Error("STORE_NOT_AUTHORIZED");
+    }
     const { error } = await supabase.rpc("link_marketplace", {
       p_restaurant: id,
       p_channel: body.channel,
@@ -82,7 +60,8 @@ async function handlePATCH(request: Request, { params }: Context) {
   }
 }
 
-// Unlinking never needs the plan, so a restaurant whose plan dropped can stop receiving orders.
+// Unlinking never needs the plan, so a restaurant whose plan dropped can stop receiving orders. It
+// also drops the restaurant's own iFood authorization (and a connection with no store picked yet).
 async function handleDELETE(request: Request, { params }: Context) {
   try {
     checkOrigin(request);

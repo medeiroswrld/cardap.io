@@ -356,7 +356,8 @@ test("every exported API method uses the wrapper with an allowlisted static rout
       }
     }
   }
-  assert.equal(count, 67);
+  // 69: POST and PUT /api/restaurants/[id]/marketplaces/connect (Conectar iFood).
+  assert.equal(count, 69);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
@@ -517,6 +518,8 @@ test("marketplace routes are allowlisted and marketplace codes map to statuses",
     ["POST", "/api/cron/marketplaces-reconcile"],
     ["PUT", "/api/restaurants/[id]/marketplaces"],
     ["POST", "/api/restaurants/[id]/orders/[orderId]/platform"],
+    ["POST", "/api/restaurants/[id]/marketplaces/connect"],
+    ["PUT", "/api/restaurants/[id]/marketplaces/connect"],
   ])
     assert.equal(core.safeAction(method, route), `${method} ${route}`);
   const expected = {
@@ -529,6 +532,8 @@ test("marketplace routes are allowlisted and marketplace codes map to statuses",
     PAYLOAD_TOO_LARGE: 413,
     DELIVERY_CODE_INVALID: 400,
     DELIVERY_CODE_REQUIRED: 400,
+    CONNECT_EXPIRED: 400,
+    CONNECT_CODE_INVALID: 400,
   };
   for (const [code, status] of Object.entries(expected))
     assert.equal(core.errorStatus(core.errorCode(new Error(code))), status, code);

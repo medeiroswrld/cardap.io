@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { MarketplaceAdapter, PlatformEvent } from "./adapter";
+import { needsReconnect } from "./adapter";
+import type { AdapterScope, MarketplaceAdapter, PlatformEvent } from "./adapter";
 import type { Channel, OutboxAction, PlatformOrder } from "./types";
 
 /**
@@ -19,6 +20,8 @@ export type OutboxJob = {
   action: OutboxAction;
   payload: unknown;
   externalId: string | null;
+  /** The order's restaurant: its platform calls use that restaurant's authorization. */
+  restaurantId?: string;
 };
 
 export type StoreLink = { restaurantId: string; channel: Channel; storeId: string };
@@ -72,12 +75,16 @@ export type EventDeps = {
   report?: (error: string) => void;
   /** Called with the new order's id when a 'placed' event created it. */
   onCreated?: (orderId: string) => void;
-  /** Called when the platform could not be reached (fetch failed with anything but a refusal). */
-  onUnavailable?: () => void;
+  /**
+   * Called when the platform could not be reached (fetch failed with anything but a refusal),
+   * with the error: a restaurant's lost authorization (needsReconnect) concerns that restaurant only.
+   */
+  onUnavailable?: (error: unknown) => void;
 };
 export type JobDeps = {
   db: MarketplaceDb;
-  adapterFor: (channel: Channel) => MarketplaceAdapter;
+  /** The adapter for a restaurant or a store's restaurant (scope); without a scope, the app's. */
+  adapterFor: (channel: Channel, scope?: AdapterScope) => MarketplaceAdapter;
   now?: () => Date;
   /** No new restaurant or job is started after this (reconcileAll defaults it to now + 45 s). */
   deadline?: Date;
@@ -137,7 +144,7 @@ export async function processEvent(event: PlatformEvent, deps: EventDeps): Promi
     } catch (e) {
       // Platform unreachable: stays pending for a retry.
       if (!isRejected(e)) {
-        deps.onUnavailable?.();
+        deps.onUnavailable?.(e);
         return "pending";
       }
       // A rejected fetch (malformed order) will not get better: record it on the event and,
@@ -243,7 +250,7 @@ export async function drainOutbox(
       if (pastDeadline(deps)) break;
       try {
         if (!job.externalId) throw new Error("NOT_FOUND");
-        await deps.adapterFor(job.channel).send(job.action, job.externalId, job.payload);
+        await deps.adapterFor(job.channel, { restaurantId: job.restaurantId }).send(job.action, job.externalId, job.payload);
       } catch (e) {
         roundFailed++;
         await deps.db.outboxDone(job.id, errorText(e), isRejected(e));
@@ -312,7 +319,7 @@ export async function reconcileRestaurant(restaurantId: string, deps: JobDeps): 
   for (const [channel, storeIds] of byChannel) {
     if (pastDeadline(deps)) break;
     try {
-      const adapter = deps.adapterFor(channel);
+      const adapter = deps.adapterFor(channel, { restaurantId });
       let down = false;
       let polled: PlatformEvent[] = [];
       try {
@@ -391,16 +398,18 @@ export async function retryPendingPlaced(deps: JobDeps): Promise<number> {
     new Date(now - PLACED_FAST_WINDOW_MS),
     PLACED_FAST_LIMIT,
   );
-  const down = new Set<Channel>();
+  // A channel, or one store whose restaurant lost its own authorization (the others go on).
+  const down = new Set<string>();
   let created = 0;
   for (const { channel, event } of rows) {
     if (pastDeadline(deps)) break;
-    if (down.has(channel)) continue;
+    const store = `${channel}|${event.storeId}`;
+    if (down.has(channel) || down.has(store)) continue;
     try {
       const result = await processEvent(event, {
         db: deps.db,
-        adapter: deps.adapterFor(channel),
-        onUnavailable: () => down.add(channel),
+        adapter: deps.adapterFor(channel, { storeId: event.storeId }),
+        onUnavailable: (e) => down.add(needsReconnect(e) ? store : channel),
       });
       if (result === "created") created++;
     } catch {
@@ -612,7 +621,7 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
     },
     async claimOutbox(limit, orderId, restaurantId) {
       const rows = (await rpc<
-        { id: string; order_id: string; channel: Channel; action: OutboxAction; payload: unknown }[]
+        { id: string; order_id: string; restaurant_id: string; channel: Channel; action: OutboxAction; payload: unknown }[]
       >("marketplace_claim_outbox", { p_limit: limit, p_order: orderId ?? null, p_restaurant: restaurantId ?? null })) ?? [];
       if (rows.length === 0) return [];
       const orders = check(
@@ -625,6 +634,7 @@ export function createMarketplaceDb(client: SupabaseClient): MarketplaceDb {
         action: r.action,
         payload: r.payload,
         externalId: externalOf.get(r.order_id) ?? null,
+        restaurantId: r.restaurant_id,
       }));
     },
     async retryOutbox(restaurantId, orderId) {

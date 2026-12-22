@@ -91,6 +91,39 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
   4. Peça o acesso à loja real: no portal, em **Meus aplicativos → Fome Play → Permissões**, busque a loja pelo ID ou CNPJ e envie a solicitação. No Portal do Parceiro, um usuário com perfil de Dono aprova. Se esse usuário for desativado ou excluído, a integração para e a solicitação precisa ser enviada de novo.
   5. Só depois da aprovação, vincule a loja real em **Configurações → iFood e 99Food**, com o ID longo da loja (tela da loja no Portal do Parceiro). Se o Fome Play disser que ainda não tem acesso, confira a aprovação e tente de novo: nessa hora ele pede um token novo ao iFood. A conferência usa a consulta de eventos (módulo Events), porque o app foi homologado só em Order e Events; o portal marca o módulo Merchant como "Módulo não homologado".
 
+## Conectar iFood (o dono liga a loja sozinho)
+
+Com o app **Fome Play** (centralizado), cada loja nova depende de nós: pedimos o acesso em **Permissões** e o Dono aprova. O **Conectar iFood** tira esse passo. O dono autoriza a loja dele no Portal do Parceiro e cola o código de volta no Fome Play. Isso prova que a pessoa é dona da loja. O ID da loja é público, então só o ID não prova nada.
+
+**O que o código faz** (`src/lib/marketplaces/connect.ts`, rota `/api/restaurants/[id]/marketplaces/connect`, migração `027_marketplace_connect.sql`):
+
+1. Em **Configurações → iFood e 99Food**, o dono clica em **Conectar iFood**. O Fome Play pede ao iFood um código de vínculo, que vale 10 minutos.
+2. O dono clica em **Abrir o iFood**, entra com a conta de Dono, confere o código e clica em **Autorizar**. O iFood mostra um código de autorização, que vale 5 minutos. O mesmo pode ser feito em Portal do Parceiro → Serviços e soluções → Integrações → "Ativar aplicativo via código".
+3. O dono cola o código e clica em **Concluir**. O Fome Play troca o código pelos tokens do restaurante: o token de acesso vale 3 horas e o de renovação 168 horas.
+4. Se o token cobre uma loja só, ela é vinculada na hora, e o vínculo é conferido com o token do próprio restaurante. Se cobre várias lojas, o dono escolhe uma. Se o token não informa a loja, o dono digita o ID.
+
+**Como os tokens ficam guardados:**
+
+- Ficam em `marketplace_credentials`, cifrados com AES-256-GCM. A chave é derivada do `IFOOD_CONNECT_CLIENT_SECRET` e cada valor fica preso ao seu restaurante. Sem essa chave, uma cópia do banco não abre nenhum token. Só o servidor lê a tabela (service role), e a tela recebe apenas o estado: "conectado" ou "conecte de novo".
+- As chaves dos apps continuam só na Vercel. O spec diz "nunca no banco" sobre essas chaves, e isso não mudou. O token de cada restaurante precisa ficar no banco porque é dele: o iFood entrega o token uma vez e o Fome Play o renova sozinho.
+- O token é renovado só depois que expira ou quando o iFood o recusa (o iFood pede para não renovar antes). Um servidor por vez renova, com uma trava de 20 segundos em `marketplace_claim_credentials`. A conferência a cada 5 minutos mantém o token das lojas vinculadas sempre válido.
+- Se o dono revogar o app, ou se o iFood recusar a renovação com 400 ou 401, a loja fica "Com erro" com "A autorização do iFood expirou ou foi revogada. Conecte o iFood de novo em Configurações.". Os pedidos desse restaurante esperam e as outras lojas seguem normalmente. Depois de **Conectar o iFood de novo**, o que estava esperando é processado.
+- Outras recusas na renovação, como um 403 de firewall ou um 404, não derrubam a conexão: a chamada é repetida mais tarde.
+- Se o dono conectar de novo durante uma renovação recusada, vale a conexão nova.
+- Se as chaves do app distribuído saírem da Vercel, os restaurantes conectados esperam. Eles nunca passam a usar o token do app Fome Play, que o iFood recusaria para a loja deles.
+- Ao conectar de novo com outra conta, o Fome Play não troca a loja vinculada sozinho: se a loja vinculada não estiver na nova autorização, o dono escolhe a loja ou conecta de novo.
+- **Desvincular** apaga a autorização do restaurante.
+- Trocar o `IFOOD_CONNECT_CLIENT_SECRET` faz todos os restaurantes conectados conectarem de novo. Use o mesmo valor em todo ambiente que usa este banco.
+- Os restaurantes que não conectaram continuam com o token do app Fome Play, como hoje.
+- O webhook aceita eventos assinados por qualquer um dos dois apps.
+
+**Para ligar, nesta ordem:**
+
+1. No portal de desenvolvedores, criar um app **distribuído**. Um app centralizado aprovado não vira distribuído, então é um app novo, com homologação própria nos mesmos módulos (Order e Events) e o mesmo webhook. Sem renovação de token, o app centralizado não serve para isto.
+2. Aplicar `027_marketplace_connect.sql` no Supabase, antes das chaves. Se as chaves entrarem antes, os pedidos seguem com o token do app, mas o botão **Conectar iFood** dá erro.
+3. Na Vercel, criar `IFOOD_CONNECT_CLIENT_ID` e `IFOOD_CONNECT_CLIENT_SECRET` com as chaves do app distribuído e fazer o Redeploy. Você cola os valores; eu não vejo nem digito chaves. Com as duas preenchidas, o botão aparece em Configurações. Sem elas, nada muda.
+4. Conectar uma loja de teste, conferir um pedido no quadro, desvincular e conectar de novo.
+
 ## O que já foi conferido na loja de teste (22/12)
 
 | Teste | Pedido | Resultado |

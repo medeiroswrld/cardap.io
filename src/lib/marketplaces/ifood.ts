@@ -11,6 +11,8 @@
  *   https://developer.ifood.com.br/pt-BR/docs/food/guides/modules/order/handshake-platform
  *   https://developer.ifood.com.br/pt-BR/docs/food/guides/modules/events/presence
  * Env (never logged): IFOOD_CLIENT_ID, IFOOD_CLIENT_SECRET, IFOOD_API_URL.
+ * A restaurant that connected its store itself (Conectar iFood, connect.ts) gets an adapter with
+ * its own token source (Deps.auth); everything else uses the app's token (client_credentials).
  */
 import { createHash } from "node:crypto";
 import { marketplaceError } from "./adapter";
@@ -18,15 +20,67 @@ import type { MarketplaceAdapter, PlatformDispute, PlatformEvent, PlatformEventK
 import { normalizeAddress, normalizeItems } from "./normalize";
 import type { OutboxAction, PlatformItem, PlatformOrder } from "./types";
 
-type FetchLike = (
+export type FetchLike = (
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
 
 // A hung platform call must not eat the reconcile route's time budget.
 const REQUEST_TIMEOUT_MS = 10_000;
+export const IFOOD_TOKEN_PATH = "/authentication/v1.0/oauth/token";
+export const IFOOD_FORM_HEADERS: Readonly<Record<string, string>> = { "Content-Type": "application/x-www-form-urlencoded" };
 
-type Deps = { fetch: FetchLike; env: Record<string, string | undefined>; now: () => number };
+/** Where an adapter gets its access token from. */
+export type IfoodAuth = {
+  /**
+   * A valid access token. `refused` is the token the platform just refused (401, or 403 on the
+   * store check for the app token): the source renews it, once.
+   */
+  token(refused?: string): Promise<string>;
+  /** Credentials of the source, stripped from any platform text shown on the board. */
+  hidden: string[];
+  /**
+   * The app's own token: a store approved after it was issued is seen only by a new token, so the
+   * store check renews it once on 403. A restaurant's own token already covers its store.
+   */
+  renewsOn403: boolean;
+};
+
+type Deps = {
+  fetch: FetchLike;
+  env: Record<string, string | undefined>;
+  now: () => number;
+  /**
+   * The restaurant's own authorization (Conectar iFood), looked up once per adapter; null or
+   * absent: the app's token.
+   */
+  auth?: () => Promise<IfoodAuth | null>;
+};
+
+/**
+ * One platform call with the 10 s timeout. The body is parsed as JSON (undefined when empty or not
+ * JSON); a network failure or timeout is MARKETPLACE_UNAVAILABLE.
+ */
+export async function ifoodRequest(
+  fetch: FetchLike,
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string },
+): Promise<{ ok: boolean; status: number; body: unknown }> {
+  let r;
+  try {
+    r = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  } catch {
+    throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+  }
+  let parsed: unknown;
+  try {
+    const text = await r.text();
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  return { ok: r.ok, status: r.status, body: parsed };
+}
 
 // code and fullCode are both accepted.
 // CAR (CANCELLATION_REQUESTED) is "you or the customer asked": it has no answer endpoint, so it is
@@ -98,92 +152,104 @@ function platformMessage(body: unknown): string | undefined {
   return str(e.message) || str(b.message) || str(b.error) || undefined;
 }
 
-export function createIfoodAdapter({ fetch, env, now }: Deps): MarketplaceAdapter {
-  async function call(
-    method: string,
-    path: string,
-    opts: { body?: unknown; headers?: Record<string, string>; notFoundUnavailable?: boolean; renewTokenOn403?: boolean } = {},
-  ) {
-    const base = env.IFOOD_API_URL;
+export function createIfoodAdapter({ fetch, env, now, auth }: Deps): MarketplaceAdapter {
+  // The app's own token (client_credentials), shared by every adapter of this server instance.
+  function appAuth(base: string): IfoodAuth | null {
     const clientId = env.IFOOD_CLIENT_ID;
     const clientSecret = env.IFOOD_CLIENT_SECRET;
-    if (!base || !clientId || !clientSecret) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+    if (!clientId || !clientSecret) return null;
     const secretDigest = createHash("sha256").update(clientSecret).digest("hex").slice(0, 16);
     const cacheKey = `${base}|${clientId}|${secretDigest}`;
     const credentials = new URLSearchParams({ grantType: "client_credentials", clientId, clientSecret }).toString();
 
     async function fetchToken(): Promise<string> {
       // Any failure here (including 401/403) means bad credentials or an outage: never "rejected".
-      const r = await send("POST", "/authentication/v1.0/oauth/token", {
-        "Content-Type": "application/x-www-form-urlencoded",
-      }, credentials, true);
+      const r = await ifoodRequest(fetch, base + IFOOD_TOKEN_PATH, {
+        method: "POST",
+        headers: { ...IFOOD_FORM_HEADERS },
+        body: credentials,
+      });
       const j = obj(r.body);
       const value = str(j.accessToken);
-      if (!value) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+      if (!r.ok || !value) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       // iFood criteria: renew the token only once it has expired, never ahead of time. A call that
-      // still meets an expired token gets 401 and is retried once with a new token (below).
+      // still meets an expired token gets 401 and is retried once with a new token (call below).
       const ttl = Number(j.expiresIn) || 0;
       tokens.set(cacheKey, { value, expiresAt: now() + Math.max(ttl, 0) * 1000 });
       return value;
     }
 
-    async function token(): Promise<string> {
-      const hit = tokens.get(cacheKey);
-      if (hit && hit.expiresAt > now()) return hit.value;
-      let p = inflight.get(cacheKey);
-      if (!p) {
-        p = fetchToken().finally(() => inflight.delete(cacheKey));
-        inflight.set(cacheKey, p);
-      }
-      return p;
-    }
+    return {
+      hidden: [clientSecret, clientId],
+      renewsOn403: true,
+      async token(refused) {
+        const hit = tokens.get(cacheKey);
+        if (hit && hit.value !== refused && hit.expiresAt > now()) return hit.value;
+        if (hit && hit.value === refused) tokens.delete(cacheKey);
+        let p = inflight.get(cacheKey);
+        if (!p) {
+          p = fetchToken().finally(() => inflight.delete(cacheKey));
+          inflight.set(cacheKey, p);
+        }
+        return p;
+      },
+    };
+  }
+
+  // One lookup per adapter (a scoped adapter serves one job, event batch or request); a failed
+  // lookup is tried again on the next call.
+  let resolved: Promise<IfoodAuth | null> | undefined;
+  function restaurantAuth(): Promise<IfoodAuth | null> {
+    if (!auth) return Promise.resolve(null);
+    resolved ??= auth().catch((error: unknown) => {
+      resolved = undefined;
+      throw error;
+    });
+    return resolved;
+  }
+
+  async function call(
+    method: string,
+    path: string,
+    opts: { body?: unknown; headers?: Record<string, string>; notFoundUnavailable?: boolean; renewTokenOn403?: boolean } = {},
+  ) {
+    const base = env.IFOOD_API_URL;
+    if (!base) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+    const source = (await restaurantAuth()) ?? appAuth(base);
+    if (!source) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
 
     // The platform text is shown on the board: never let it carry our credentials or token.
-    function scrub(text: string | undefined, headers: Record<string, string>): string | undefined {
+    function scrub(text: string | undefined, bearer: string): string | undefined {
       if (!text) return undefined;
-      const bearer = (headers.Authorization ?? "").replace(/^Bearer /, "");
       let out = text;
-      for (const value of [clientSecret!, clientId!, bearer]) if (value) out = out.split(value).join("[...]");
+      for (const value of [...source!.hidden, bearer]) if (value) out = out.split(value).join("[...]");
       return out;
     }
 
-    async function send(m: string, p: string, headers: Record<string, string>, body?: string, isToken = false, renewOn403 = false) {
-      let r;
-      try {
-        r = await fetch(base + p, { method: m, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-      } catch {
-        throw marketplaceError("MARKETPLACE_UNAVAILABLE");
+    const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    let refused: string | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const bearer = await source.token(refused);
+      const headers: Record<string, string> = { ...(opts.headers ?? {}), Authorization: `Bearer ${bearer}` };
+      if (payload !== undefined) headers["Content-Type"] = "application/json";
+      const r = await ifoodRequest(fetch, base + path, { method, headers, body: payload });
+      if (r.ok) return { status: r.status, body: r.body };
+      // 401: stale or revoked token. 403 (store check, app token only): the token may be older than
+      // the store's approval. Renew once, then give up (a second 403 is rejected below).
+      const renewOn403 = opts.renewTokenOn403 === true && source.renewsOn403 && attempt === 0;
+      if (r.status === 401 || (r.status === 403 && renewOn403)) {
+        refused = bearer;
+        continue;
       }
-      let parsed: unknown;
-      try {
-        const text = await r.text();
-        parsed = text ? JSON.parse(text) : undefined;
-      } catch {
-        parsed = undefined;
-      }
-      if (r.ok) return { status: r.status, body: parsed };
-      if (isToken) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
-      if (r.status === 401 || (r.status === 403 && renewOn403)) return { status: r.status, body: parsed };
       // iFood may answer 404 for an order for a short while right after it is placed: retry later.
       if (r.status === 404 && opts.notFoundUnavailable) throw marketplaceError("MARKETPLACE_UNAVAILABLE");
       if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
-        const rejected = marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(parsed), headers));
+        const rejected = marketplaceError("MARKETPLACE_REJECTED", scrub(platformMessage(r.body), bearer));
         // Some answers mean something precise (verifyDeliveryCode: 400 or 422 = wrong code).
         (rejected as Error & { status?: number }).status = r.status;
         throw rejected;
       }
       throw marketplaceError("MARKETPLACE_UNAVAILABLE");
-    }
-
-    const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const headers: Record<string, string> = { ...(opts.headers ?? {}), Authorization: `Bearer ${await token()}` };
-      if (payload !== undefined) headers["Content-Type"] = "application/json";
-      const r = await send(method, path, headers, payload, false, opts.renewTokenOn403 === true && attempt === 0);
-      if (r.status !== 401 && r.status !== 403) return r;
-      // 401: stale or revoked token. 403 (store check only): the token may be older than the store's
-      // approval. Refresh once, then give up (a second 403 is rejected inside send).
-      tokens.delete(cacheKey);
     }
     throw marketplaceError("MARKETPLACE_UNAVAILABLE");
   }

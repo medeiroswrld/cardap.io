@@ -68,6 +68,8 @@ export const apiErrorMessages: Record<string, string> = {
   PLATFORM_ORDER_ACTION: "Pedidos de plataforma são cancelados pelo botão da plataforma.",
   DELIVERY_CODE_INVALID: "Código de entrega incorreto. Confira com o cliente e tente de novo.",
   DELIVERY_CODE_REQUIRED: "Este pedido do iFood precisa do código de entrega do cliente.",
+  CONNECT_EXPIRED: "O código do iFood expirou. Clique em Conectar iFood e comece de novo.",
+  CONNECT_CODE_INVALID: "O iFood não aceitou este código de autorização. Confira o código e tente de novo.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };

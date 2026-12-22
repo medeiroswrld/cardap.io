@@ -636,7 +636,7 @@ function fakeDb({ links = [{ restaurantId: "r1", channel: "ifood", storeId: "m-1
         .filter((r) => !restaurantId || restaurantOf(r) === restaurantId)
         .slice(0, limit);
       for (const r of due) r.due = false; // backoff: claimed rows wait for the next try
-      return due.map(({ id, channel, action, payload, externalId }) => ({ id, channel, action, payload, externalId }));
+      return due.map((r) => ({ id: r.id, channel: r.channel, action: r.action, payload: r.payload, externalId: r.externalId, restaurantId: restaurantOf(r) }));
     },
     async outboxDone(id, error, rejected = false) {
       const r = outbox.find((x) => x.id === id);
@@ -1228,6 +1228,12 @@ test("marketplace error messages and plan feature", () => {
     "O Fome Play ainda não tem acesso a esta loja. Autorize o Fome Play no portal do parceiro e tente de novo.",
   );
   assert.equal(load("src/lib/plans.ts").FEATURES.marketplace_orders, "profissional");
+  // Conectar iFood.
+  assert.equal(apiErrorMessages.CONNECT_EXPIRED, "O código do iFood expirou. Clique em Conectar iFood e comece de novo.");
+  assert.equal(
+    apiErrorMessages.CONNECT_CODE_INVALID,
+    "O iFood não aceitou este código de autorização. Confira o código e tente de novo.",
+  );
 });
 
 // --- Task 7 fix round 1 ---
@@ -1897,4 +1903,489 @@ test("order info: read defensively, CPF/CNPJ formatted, who pays each discount, 
   assert.equal(info.needsDeliveryCode({ ...coded, fulfillment: "retirada" }), false);
   assert.equal(info.needsDeliveryCode({ ...coded, channel: "propria" }), false);
   assert.equal(info.needsDeliveryCode({ ...coded, delivery_code_required: undefined }), false);
+});
+
+// --- Conectar iFood: each restaurant's own authorization (connect.ts, secret-box.ts) ---
+const box = load("src/lib/marketplaces/secret-box.ts");
+const cx = load("src/lib/marketplaces/connect.ts");
+const TOKEN_ROUTE = "POST /authentication/v1.0/oauth/token";
+const USER_CODE_ROUTE = "POST /authentication/v1.0/oauth/userCode";
+const ORDER_X = "GET /order/v1.0/orders/x";
+const orderX = () => res(200, strip(json(FX + "order-own.raw.json")));
+const formOf = (body) => Object.fromEntries(new URLSearchParams(body));
+const jwtOf = (payload) => `e30.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+// A fresh app client id per test: the app token cache is per instance (module level).
+const connectEnv = () => ({
+  IFOOD_API_URL: "https://api.test",
+  IFOOD_CLIENT_ID: "app-" + Math.random(),
+  IFOOD_CLIENT_SECRET: "app-secret",
+  IFOOD_CONNECT_CLIENT_ID: "dist-id",
+  IFOOD_CONNECT_CLIENT_SECRET: "dist-secret",
+});
+
+function memCredentials(clock) {
+  const creds = new Map();
+  const codes = new Map();
+  const stores = new Map([["m-1", "r1"]]);
+  const broken = [];
+  return {
+    creds, codes, stores, broken,
+    async getCredentials(r) {
+      const c = creds.get(r);
+      return c ? { ...c } : null;
+    },
+    async claimCredentials(r, leaseSeconds) {
+      const c = creds.get(r);
+      if (!c || c.brokenAt !== null || (c.leaseUntil !== null && c.leaseUntil > clock.t)) return null;
+      c.leaseUntil = clock.t + leaseSeconds * 1000;
+      return { ...c };
+    },
+    async connect(r, c) {
+      creds.set(r, { ...c, brokenAt: null, leaseUntil: null });
+      codes.delete(r);
+    },
+    async saveRefreshed(r, c) {
+      const cur = creds.get(r);
+      if (cur && cur.leaseUntil !== null) creds.set(r, { ...cur, ...c, leaseUntil: null });
+    },
+    async releaseLease(r) {
+      const c = creds.get(r);
+      if (c) c.leaseUntil = null;
+    },
+    async markBroken(r, message, refreshToken) {
+      const c = creds.get(r);
+      if (!c || c.refreshToken !== refreshToken) return false;
+      Object.assign(c, { brokenAt: clock.t, leaseUntil: null });
+      broken.push({ restaurantId: r, message });
+      return true;
+    },
+    async saveConnectCode(r, verifier, expiresAt) {
+      codes.set(r, { verifier, expiresAt });
+    },
+    async connectCode(r) {
+      const c = codes.get(r);
+      return c && c.expiresAt > clock.t ? c.verifier : null;
+    },
+    async restaurantOfStore(storeId) {
+      return stores.get(storeId) ?? null;
+    },
+  };
+}
+
+function connectFake(routes = {}, clock = { t: 1_000_000 }) {
+  const calls = [];
+  const sleeps = [];
+  const store = memCredentials(clock);
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const call = { method: init.method ?? "GET", path: u.pathname, headers: init.headers ?? {}, body: init.body };
+    calls.push(call);
+    const r = routes[`${call.method} ${u.pathname}`];
+    if (!r) throw new Error("no route " + call.method + " " + u.pathname);
+    return typeof r === "function" ? r(call, calls) : r;
+  };
+  const deps = { fetch, env: connectEnv(), now: () => clock.t, store, sleep: async (ms) => void sleeps.push(ms) };
+  return { deps, calls, store, clock, sleeps };
+}
+
+// A restaurant that already connected: its tokens sealed as connect.ts keeps them.
+function connected(store, clock, { access = "rtok-1", refresh = "ref-1", ttl = 3 * 3600_000, secret = "dist-secret", restaurantId = "r1" } = {}) {
+  store.creds.set(restaurantId, {
+    accessToken: box.sealSecret(access, secret, `${restaurantId}:access`),
+    accessExpiresAt: clock.t + ttl,
+    refreshToken: box.sealSecret(refresh, secret, `${restaurantId}:refresh`),
+    brokenAt: null,
+    leaseUntil: null,
+  });
+}
+
+const USER_CODE_ANSWER = {
+  userCode: "HJLX-LPSQ",
+  authorizationCodeVerifier: "ver-1",
+  verificationUrl: "https://portal.ifood.com.br/apps/code",
+  verificationUrlComplete: "https://portal.ifood.com.br/apps/code?c=HJLX-LPSQ",
+  expiresIn: 600,
+};
+
+test("secret box: seals and opens; another key, restaurant or field, or one changed byte opens to null", () => {
+  const sealed = box.sealSecret("tok-123", "k1", "r1:access");
+  assert.ok(!sealed.includes("tok-123"));
+  assert.equal(box.openSecret(sealed, "k1", "r1:access"), "tok-123");
+  assert.notEqual(box.sealSecret("tok-123", "k1", "r1:access"), sealed); // random IV
+  assert.equal(box.openSecret(sealed, "k2", "r1:access"), null);
+  assert.equal(box.openSecret(sealed, "k1", "r2:access"), null);
+  assert.equal(box.openSecret(sealed, "k1", "r1:refresh"), null);
+  const parts = sealed.split(".");
+  const bytes = Buffer.from(parts[2], "base64url");
+  bytes[0] ^= 1;
+  assert.equal(box.openSecret([parts[0], parts[1], bytes.toString("base64url")].join("."), "k1", "r1:access"), null);
+  for (const junk of ["", "v1", "v1..", "v2.a.b", "nope", null]) assert.equal(box.openSecret(junk, "k1", "r1:access"), null);
+});
+
+test("connect: start asks iFood for a link code with the Conectar iFood app and keeps the verifier on the server", async () => {
+  const { deps, calls, store, clock } = connectFake({ [USER_CODE_ROUTE]: res(200, USER_CODE_ANSWER) });
+  const out = await cx.startIfoodConnect("r1", deps);
+  assert.deepEqual(out, {
+    userCode: "HJLX-LPSQ",
+    verificationUrlComplete: "https://portal.ifood.com.br/apps/code?c=HJLX-LPSQ",
+    expiresAt: new Date(clock.t + 600_000).toISOString(),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].headers["Content-Type"], "application/x-www-form-urlencoded");
+  assert.deepEqual(formOf(calls[0].body), { clientId: "dist-id" });
+  assert.deepEqual(store.codes.get("r1"), { verifier: "ver-1", expiresAt: clock.t + 600_000 });
+});
+
+test("connect: start needs the Conectar iFood keys; a link off iFood's portal is never shown; a bad answer saves nothing", async () => {
+  const off = connectFake({ [USER_CODE_ROUTE]: res(200, USER_CODE_ANSWER) });
+  delete off.deps.env.IFOOD_CONNECT_CLIENT_ID;
+  assert.equal((await codeOf(cx.startIfoodConnect("r1", off.deps))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(off.calls.length, 0);
+  const odd = connectFake({ [USER_CODE_ROUTE]: res(200, { ...USER_CODE_ANSWER, verificationUrlComplete: "https://evil.test/apps/code?c=HJLX-LPSQ" }) });
+  assert.equal((await cx.startIfoodConnect("r1", odd.deps)).verificationUrlComplete, "https://portal.ifood.com.br/apps/code?c=HJLX-LPSQ");
+  const answers = [
+    res(200, { userCode: "X" }),
+    res(500, {}),
+    () => {
+      throw new Error("down");
+    },
+  ];
+  for (const answer of answers) {
+    const f = connectFake({ [USER_CODE_ROUTE]: answer });
+    assert.equal((await codeOf(cx.startIfoodConnect("r1", f.deps))).code, "MARKETPLACE_UNAVAILABLE");
+    assert.equal(f.store.codes.size, 0);
+  }
+});
+
+test("connect: finish trades the authorization code, keeps the tokens sealed and returns the stores the token covers", async () => {
+  const access = jwtOf({ merchant_scope: ["m-1:order", "m-1:merchant"], merchant_scoped: true });
+  const { deps, calls, store, clock } = connectFake({
+    [TOKEN_ROUTE]: res(200, { accessToken: access, refreshToken: "ref-1", type: "bearer", expiresIn: 10800 }),
+  });
+  store.codes.set("r1", { verifier: "ver-1", expiresAt: clock.t + 60_000 });
+  assert.deepEqual(await cx.finishIfoodConnect("r1", " AUTH-1 ", deps), { merchants: ["m-1"] });
+  assert.deepEqual(formOf(calls[0].body), {
+    grantType: "authorization_code",
+    clientId: "dist-id",
+    clientSecret: "dist-secret",
+    authorizationCode: "AUTH-1",
+    authorizationCodeVerifier: "ver-1",
+  });
+  const saved = store.creds.get("r1");
+  assert.ok(!saved.accessToken.includes(access.split(".")[1]));
+  assert.ok(!saved.refreshToken.includes("ref-1"));
+  assert.equal(box.openSecret(saved.accessToken, "dist-secret", "r1:access"), access);
+  assert.equal(box.openSecret(saved.refreshToken, "dist-secret", "r1:refresh"), "ref-1");
+  assert.equal(saved.accessExpiresAt, clock.t + 10_800_000);
+  assert.equal(store.codes.has("r1"), false); // used once
+});
+
+test("connect: finish without a code in progress is CONNECT_EXPIRED; a refused code is CONNECT_CODE_INVALID and can be typed again", async () => {
+  const none = connectFake({ [TOKEN_ROUTE]: res(200, {}) });
+  assert.equal((await codeOf(cx.finishIfoodConnect("r1", "AUTH-1", none.deps))).message, "CONNECT_EXPIRED");
+  none.store.codes.set("r1", { verifier: "ver-1", expiresAt: none.clock.t - 1 });
+  assert.equal((await codeOf(cx.finishIfoodConnect("r1", "AUTH-1", none.deps))).message, "CONNECT_EXPIRED");
+  assert.equal(none.calls.length, 0);
+
+  const refused = connectFake({ [TOKEN_ROUTE]: res(400, { error: { message: "invalid authorization code" } }) });
+  refused.store.codes.set("r1", { verifier: "ver-1", expiresAt: refused.clock.t + 60_000 });
+  assert.equal((await codeOf(cx.finishIfoodConnect("r1", "AUTH-X", refused.deps))).message, "CONNECT_CODE_INVALID");
+  assert.equal(refused.store.creds.size, 0);
+  assert.ok(refused.store.codes.has("r1"));
+
+  const down = connectFake({ [TOKEN_ROUTE]: res(503, {}) });
+  down.store.codes.set("r1", { verifier: "ver-1", expiresAt: down.clock.t + 60_000 });
+  assert.equal((await codeOf(cx.finishIfoodConnect("r1", "AUTH-1", down.deps))).code, "MARKETPLACE_UNAVAILABLE");
+
+  // An answer without both tokens saves nothing.
+  const partial = connectFake({ [TOKEN_ROUTE]: res(200, { accessToken: "a", expiresIn: 10800 }) });
+  partial.store.codes.set("r1", { verifier: "ver-1", expiresAt: partial.clock.t + 60_000 });
+  assert.equal((await codeOf(cx.finishIfoodConnect("r1", "AUTH-1", partial.deps))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(partial.store.creds.size, 0);
+});
+
+test("connect: merchantsOf reads the stores from the token's merchant_scope; anything else is no store", () => {
+  assert.deepEqual(cx.merchantsOf(jwtOf({ merchant_scope: ["a-1:order", "b-2:order", "a-1:merchant"] })), ["a-1", "b-2"]);
+  const odd = ["nope", "a.b", "a.%%%.c", jwtOf({}), jwtOf({ merchant_scope: "a-1:order" }), jwtOf({ merchant_scope: [1, ":order", "x".repeat(200) + ":order"] })];
+  for (const token of odd) assert.deepEqual(cx.merchantsOf(token), []);
+});
+
+test("connect: a connected restaurant calls iFood with its own token; others keep the app token", async () => {
+  const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(200, { accessToken: "app-tok", expiresIn: 3600 }) });
+  connected(f.store, f.clock);
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  await cx.scopedIfoodAdapter({ storeId: "m-1" }, f.deps).fetchOrder("x");
+  assert.deepEqual(f.calls.map((c) => [c.path, c.headers.Authorization]), [
+    ["/order/v1.0/orders/x", "Bearer rtok-1"],
+    ["/order/v1.0/orders/x", "Bearer rtok-1"],
+  ]);
+  // Not connected (or a store with no link): the app's client_credentials token, as before.
+  await cx.scopedIfoodAdapter({ restaurantId: "r2" }, f.deps).fetchOrder("x");
+  await cx.scopedIfoodAdapter({ storeId: "m-9" }, f.deps).fetchOrder("x");
+  await cx.scopedIfoodAdapter({}, f.deps).fetchOrder("x");
+  const tokenCalls = f.calls.filter((c) => c.path.includes("oauth"));
+  assert.equal(tokenCalls.length, 1);
+  assert.equal(formOf(tokenCalls[0].body).grantType, "client_credentials");
+  assert.equal(formOf(tokenCalls[0].body).clientId, f.deps.env.IFOOD_CLIENT_ID);
+  assert.deepEqual(f.calls.slice(-3).map((c) => c.headers.Authorization), ["Bearer app-tok", "Bearer app-tok", "Bearer app-tok"]);
+});
+
+test("connect: an expired token is refreshed once with the refresh token under the lease, and saved for the next call", async () => {
+  const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(200, { accessToken: "rtok-2", refreshToken: "ref-2", expiresIn: 10800 }) });
+  connected(f.store, f.clock, { ttl: -1 });
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.deepEqual(formOf(f.calls[0].body), { grantType: "refresh_token", clientId: "dist-id", clientSecret: "dist-secret", refreshToken: "ref-1" });
+  assert.equal(f.calls[1].headers.Authorization, "Bearer rtok-2");
+  const saved = f.store.creds.get("r1");
+  assert.equal(box.openSecret(saved.accessToken, "dist-secret", "r1:access"), "rtok-2");
+  assert.equal(box.openSecret(saved.refreshToken, "dist-secret", "r1:refresh"), "ref-2");
+  assert.equal(saved.accessExpiresAt, f.clock.t + 10_800_000);
+  assert.equal(saved.leaseUntil, null);
+  // The next adapter reads the saved token: no refresh before it expires.
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.equal(f.calls.filter((c) => c.path.includes("oauth")).length, 1);
+  assert.equal(f.calls.at(-1).headers.Authorization, "Bearer rtok-2");
+});
+
+test("connect: a refresh answer without a new refresh token keeps the old one", async () => {
+  const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(200, { accessToken: "rtok-2", expiresIn: 10800 }) });
+  connected(f.store, f.clock, { ttl: -1 });
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.equal(box.openSecret(f.store.creds.get("r1").refreshToken, "dist-secret", "r1:refresh"), "ref-1");
+});
+
+test("connect: a 401 on the restaurant's token refreshes it once and retries", async () => {
+  let n = 0;
+  const f = connectFake({
+    [ORDER_X]: () => (++n === 1 ? res(401, {}) : orderX()),
+    [TOKEN_ROUTE]: res(200, { accessToken: "rtok-2", refreshToken: "ref-2", expiresIn: 10800 }),
+  });
+  connected(f.store, f.clock);
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.deepEqual(f.calls.map((c) => c.headers.Authorization ?? "token"), ["Bearer rtok-1", "token", "Bearer rtok-2"]);
+});
+
+test("connect: a refused refresh marks the connection broken and asks the owner to connect again", async () => {
+  const unauthorized = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(401, { error: { message: "unauthorized" } }) });
+  connected(unauthorized.store, unauthorized.clock, { ttl: -1 });
+  assert.equal((await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, unauthorized.deps).fetchOrder("x"))).reconnect, true);
+  assert.equal(unauthorized.store.broken.length, 1);
+  const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(400, { error: { message: "invalid refresh token" } }) });
+  connected(f.store, f.clock, { ttl: -1 });
+  const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+  assert.equal(e.code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(e.reconnect, true);
+  assert.match(e.platformMessage, /Conecte o iFood de novo/);
+  assert.deepEqual(f.store.broken.map((b) => b.restaurantId), ["r1"]);
+  assert.match(f.store.broken[0].message, /Conecte o iFood de novo/);
+  assert.equal(f.calls.filter((c) => c.path.includes("orders")).length, 0);
+  // Broken: no platform call at all, and never the app token instead.
+  const before = f.calls.length;
+  const again = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+  assert.equal(again.reconnect, true);
+  assert.equal(f.calls.length, before);
+});
+
+test("connect: tokens that no longer open (the app's secret changed) ask to connect again", async () => {
+  const f = connectFake({ [ORDER_X]: orderX });
+  connected(f.store, f.clock, { secret: "old-secret" });
+  const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+  assert.equal(e.reconnect, true);
+  assert.equal(f.store.broken.length, 1);
+  assert.equal(f.calls.length, 0);
+  // The keys gone from the server: unavailable, the connection kept for when they are back.
+  const g = connectFake({ [ORDER_X]: orderX });
+  connected(g.store, g.clock);
+  delete g.deps.env.IFOOD_CONNECT_CLIENT_SECRET;
+  assert.equal((await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, g.deps).fetchOrder("x"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(g.store.broken.length, 0);
+  assert.equal(g.calls.length, 0);
+});
+
+test("connect: a refresh that cannot reach iFood releases the lease and is retried later", async () => {
+  const f = connectFake({ [TOKEN_ROUTE]: res(503, {}) });
+  connected(f.store, f.clock, { ttl: -1 });
+  const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+  assert.equal(e.code, "MARKETPLACE_UNAVAILABLE");
+  assert.notEqual(e.reconnect, true);
+  assert.equal(f.store.creds.get("r1").leaseUntil, null);
+  assert.equal(f.store.creds.get("r1").brokenAt, null);
+  assert.equal(f.store.broken.length, 0);
+});
+
+test("connect: while another server refreshes the token, the call waits for the token it saves", async () => {
+  const f = connectFake({ [ORDER_X]: orderX });
+  connected(f.store, f.clock, { ttl: -1 });
+  f.store.creds.get("r1").leaseUntil = f.clock.t + 20_000;
+  f.deps.sleep = async () => connected(f.store, f.clock, { access: "rtok-9", refresh: "ref-9" });
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.deepEqual(f.calls.map((c) => c.headers.Authorization), ["Bearer rtok-9"]);
+  // Still held after every wait: unavailable for now, nothing refreshed here.
+  const g = connectFake({ [ORDER_X]: orderX });
+  connected(g.store, g.clock, { ttl: -1 });
+  g.store.creds.get("r1").leaseUntil = g.clock.t + 20_000;
+  assert.equal((await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, g.deps).fetchOrder("x"))).code, "MARKETPLACE_UNAVAILABLE");
+  assert.equal(g.calls.length, 0);
+  assert.ok(g.sleeps.length >= 1);
+});
+
+test("connect: the store check with a restaurant's token never renews it on 403", async () => {
+  const f = connectFake({ "GET /events/v1.0/events:polling": res(403, { unauthorizedMerchants: ["m-2"] }) });
+  connected(f.store, f.clock);
+  assert.equal(await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).checkStoreAccess("m-2"), false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].headers["x-polling-merchants"], "m-2");
+});
+
+test("webhook: a signature made with the Conectar iFood app's secret is accepted too", async () => {
+  const body = JSON.stringify([{ id: "w-cx", kind: "other", orderId: "A" }]);
+  const two = { secretFor: () => [WEBHOOK_SECRET, "connect-secret"] };
+  assert.equal((await http.handleWebhook("ifood", body, signed(body, "connect-secret"), webhookDeps(two).deps)).status, 202);
+  assert.equal((await http.handleWebhook("ifood", body, signed(body), webhookDeps(two).deps)).status, 202);
+  assert.equal((await http.handleWebhook("ifood", body, signed(body, "other"), webhookDeps(two).deps)).status, 401);
+  const unset = { secretFor: () => [undefined, ""] };
+  assert.equal((await http.handleWebhook("ifood", body, signed(body), webhookDeps(unset).deps)).status, 401);
+});
+
+test("webhook: each event is processed and acknowledged with its own store's adapter", async () => {
+  const { deps, db } = webhookDeps();
+  db.links.push({ restaurantId: "r2", channel: "ifood", storeId: "m-2" });
+  const parse = (body) => body.map((x) => ({ ...ev(x.id, x.kind, x.orderId), storeId: x.store }));
+  const byStore = new Map();
+  deps.adapterFor = (channel, scope) => {
+    const key = scope?.storeId ?? "none";
+    if (!byStore.has(key)) byStore.set(key, Object.assign(fakeAdapter(), { parseWebhook: parse }));
+    return byStore.get(key);
+  };
+  const body = JSON.stringify([
+    { id: "s1", kind: "placed", orderId: "P1", store: "m-1" },
+    { id: "s2", kind: "placed", orderId: "P2", store: "m-2" },
+  ]);
+  const r = await http.handleWebhook("ifood", body, signed(body), deps);
+  assert.equal(r.status, 202);
+  await r.after();
+  assert.deepEqual(byStore.get("m-1").calls.fetch, ["P1"]);
+  assert.deepEqual(byStore.get("m-2").calls.fetch, ["P2"]);
+  assert.deepEqual(byStore.get("m-1").calls.ack, [["s1"]]);
+  assert.deepEqual(byStore.get("m-2").calls.ack, [["s2"]]);
+});
+
+test("process: outbox jobs and reconciles use the adapter of their restaurant", async () => {
+  const db = fakeDb({ links: [{ restaurantId: "r1", channel: "ifood", storeId: "m-1" }] });
+  const adapter = fakeAdapter();
+  const scopes = [];
+  const adapterFor = (channel, scope) => {
+    scopes.push(scope ?? null);
+    return adapter;
+  };
+  db.orders.set("ifood:A", { id: "oA", status: "recebido", channel: "ifood", externalId: "A", syncError: null, restaurantId: "r1" });
+  db.outbox.push({ id: "ob1", orderId: "oA", channel: "ifood", action: "confirm", payload: {}, externalId: "A", done: false, error: null, due: true });
+  await proc.drainOutbox({ db, adapterFor });
+  assert.deepEqual(scopes, [{ restaurantId: "r1" }]);
+  scopes.length = 0;
+  await proc.reconcileRestaurant("r1", { db, adapterFor });
+  assert.deepEqual(scopes, [{ restaurantId: "r1" }]);
+});
+
+test("process: one restaurant's lost iFood authorization does not hold back other stores' new orders", async () => {
+  const db = fakeDb({
+    links: [
+      { restaurantId: "r1", channel: "ifood", storeId: "m-1" },
+      { restaurantId: "r2", channel: "ifood", storeId: "m-2" },
+    ],
+  });
+  const ago = (ms) => new Date(Date.now() - ms);
+  await proc.storeWebhookEvents("ifood", [
+    { ...ev("q1", "placed", "Q1"), storeId: "m-1" },
+    { ...ev("q2", "placed", "Q2"), storeId: "m-1" },
+    { ...ev("q3", "placed", "Q3"), storeId: "m-2" },
+  ], { db });
+  for (const id of ["q1", "q2", "q3"]) db.events.get("ifood:" + id).receivedAt = ago(60_000);
+  const lost = fakeAdapter();
+  lost.fetchOrder = async (id) => {
+    lost.calls.fetch.push(id);
+    throw Object.assign(new Error("MARKETPLACE_UNAVAILABLE"), { code: "MARKETPLACE_UNAVAILABLE", reconnect: true });
+  };
+  const fine = fakeAdapter();
+  const created = await proc.retryPendingPlaced({ db, adapterFor: (channel, scope) => (scope?.storeId === "m-1" ? lost : fine) });
+  assert.equal(created, 1);
+  assert.deepEqual(lost.calls.fetch, ["Q1"]); // its other order waits for the reconnect
+  assert.deepEqual(fine.calls.fetch, ["Q3"]);
+});
+
+test("Conectar iFood: before migration 027 no restaurant has its own authorization (the app's token goes on)", async () => {
+  const answering = (result) => {
+    const chain = { select: () => chain, eq: () => chain, neq: () => chain, maybeSingle: async () => result };
+    return { from: () => chain };
+  };
+  for (const code of ["PGRST205", "42P01"]) {
+    const store = cx.createCredentialStore(answering({ data: null, error: { code, message: "missing" } }));
+    assert.equal(await store.getCredentials("r1"), null, code);
+  }
+  // Any other database failure still fails the call (the job retries), never "not connected".
+  const down = cx.createCredentialStore(answering({ data: null, error: { code: "57014", message: "timeout" } }));
+  await assert.rejects(down.getCredentials("r1"));
+  const row = cx.createCredentialStore(
+    answering({
+      data: { access_token: "a", access_expires_at: "2026-12-22T12:00:00.000Z", refresh_token: "r", broken_at: null },
+      error: null,
+    }),
+  );
+  assert.deepEqual(await row.getCredentials("r1"), {
+    accessToken: "a",
+    accessExpiresAt: Date.parse("2026-12-22T12:00:00.000Z"),
+    refreshToken: "r",
+    brokenAt: null,
+  });
+});
+
+test("connect: a refresh refused with another 4xx (a firewall's 403, a 404) is no proof: kept, retried later", async () => {
+  for (const status of [403, 404, 422]) {
+    const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(status, {}) });
+    connected(f.store, f.clock, { ttl: -1 });
+    const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+    assert.equal(e.code, "MARKETPLACE_UNAVAILABLE", String(status));
+    assert.notEqual(e.reconnect, true, String(status));
+    assert.equal(f.store.broken.length, 0, String(status));
+    assert.equal(f.store.creds.get("r1").brokenAt, null, String(status));
+    assert.equal(f.store.creds.get("r1").leaseUntil, null, String(status));
+  }
+});
+
+test("connect: an owner who connects again while an old refresh is refused keeps the new connection", async () => {
+  const f = connectFake({
+    [ORDER_X]: orderX,
+    [TOKEN_ROUTE]: async () => {
+      // The owner finishes Conectar iFood while this refresh, with the old refresh token, is in flight.
+      await f.store.connect("r1", {
+        accessToken: box.sealSecret("rtok-new", "dist-secret", "r1:access"),
+        accessExpiresAt: f.clock.t + 3 * 3600_000,
+        refreshToken: box.sealSecret("ref-new", "dist-secret", "r1:refresh"),
+      });
+      return res(400, { error: { message: "invalid refresh token" } });
+    },
+  });
+  connected(f.store, f.clock, { ttl: -1 });
+  const e = await codeOf(cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x"));
+  assert.equal(e.code, "MARKETPLACE_UNAVAILABLE");
+  assert.notEqual(e.reconnect, true); // retried, and the retry finds the new connection
+  assert.equal(f.store.broken.length, 0);
+  assert.equal(f.store.creds.get("r1").brokenAt, null);
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.equal(f.calls.at(-1).headers.Authorization, "Bearer rtok-new");
+});
+
+test("connect: a refreshed token whose save fails once is saved on the second try", async () => {
+  const f = connectFake({ [ORDER_X]: orderX, [TOKEN_ROUTE]: res(200, { accessToken: "rtok-2", refreshToken: "ref-2", expiresIn: 10800 }) });
+  connected(f.store, f.clock, { ttl: -1 });
+  const save = f.store.saveRefreshed;
+  let failures = 0;
+  f.store.saveRefreshed = async (...args) => {
+    if (failures++ === 0) throw new Error("database hiccup");
+    return save(...args);
+  };
+  await cx.scopedIfoodAdapter({ restaurantId: "r1" }, f.deps).fetchOrder("x");
+  assert.equal(failures, 2);
+  assert.equal(box.openSecret(f.store.creds.get("r1").refreshToken, "dist-secret", "r1:refresh"), "ref-2");
+  assert.equal(f.calls.filter((c) => c.path.includes("oauth")).length, 1);
 });

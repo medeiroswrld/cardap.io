@@ -116,6 +116,8 @@ export const errorCodes = [
   "PLATFORM_ORDER_ACTION",
   "DELIVERY_CODE_INVALID",
   "DELIVERY_CODE_REQUIRED",
+  "CONNECT_EXPIRED",
+  "CONNECT_CODE_INVALID",
   "PAYLOAD_TOO_LARGE",
   "23505",
   "42501",
@@ -196,6 +198,7 @@ const routes = new Set([
     "courier-settings",
     "period",
     "marketplaces",
+    "marketplaces/connect",
     "orders/[orderId]/platform",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);
@@ -338,6 +341,8 @@ export function errorStatus(code: ErrorCode) {
       "STORE_NOT_AUTHORIZED",
       "DELIVERY_CODE_INVALID",
       "DELIVERY_CODE_REQUIRED",
+      "CONNECT_EXPIRED",
+      "CONNECT_CODE_INVALID",
     ].includes(code)
   )
     return 400;

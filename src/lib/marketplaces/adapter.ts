@@ -54,6 +54,30 @@ export function marketplaceError(code: "MARKETPLACE_REJECTED" | "MARKETPLACE_UNA
   return e;
 }
 
+/**
+ * Whose platform calls an adapter makes: a restaurant, or the restaurant linked to a store. An iFood
+ * restaurant that connected its store itself (Conectar iFood) calls with its own authorization;
+ * without a scope, or for a restaurant that did not connect, the app's token is used.
+ */
+export type AdapterScope = { restaurantId?: string | null; storeId?: string | null };
+
+export const RECONNECT_MESSAGE =
+  "A autorização do iFood expirou ou foi revogada. Conecte o iFood de novo em Configurações.";
+
+/**
+ * The restaurant's own iFood authorization is gone (revoked by the owner or lapsed): its calls
+ * wait, like an outage, until the owner connects again. Other restaurants are not affected.
+ */
+export function reconnectError() {
+  const e = marketplaceError("MARKETPLACE_UNAVAILABLE", RECONNECT_MESSAGE) as ReturnType<typeof marketplaceError> & {
+    reconnect: boolean;
+  };
+  e.reconnect = true;
+  return e;
+}
+
+export const needsReconnect = (error: unknown) => (error as { reconnect?: unknown } | null)?.reconnect === true;
+
 function unavailableAdapter(channel: Channel): MarketplaceAdapter {
   const fail = (): never => {
     throw marketplaceError("MARKETPLACE_UNAVAILABLE");

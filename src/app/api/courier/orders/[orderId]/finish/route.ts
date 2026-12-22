@@ -3,7 +3,7 @@ import { withRequestLogging } from "@/lib/observability/logger";
 import { serviceClient } from "@/lib/supabase/server";
 import { apiError, noStore } from "@/lib/server-security";
 import { courierTokenHash } from "@/lib/courier-auth";
-import { getAdapter } from "@/lib/marketplaces/adapter";
+import { adapterFor } from "@/lib/marketplaces/server";
 import type { Channel } from "@/lib/marketplaces/types";
 
 type Db = ReturnType<typeof serviceClient>;
@@ -12,7 +12,8 @@ type Db = ReturnType<typeof serviceClient>;
 // code. Same checks as courier_finish_order (device, run on the way, this courier's order).
 async function deliveryCodeTarget(db: Db, tokenHash: string, orderId: string) {
   const { data, error } = await db.rpc("courier_delivery_code_target", { p_token_hash: tokenHash, p_order: orderId });
-  if (!error) return data as { channel: Channel; external_id: string; required: boolean };
+  // restaurant_id since 027: the order's iFood calls use its restaurant's own authorization.
+  if (!error) return data as { channel: Channel; external_id: string; restaurant_id?: string; required: boolean };
   // Before migration 026 there is no code to check.
   if (error.code === "PGRST202") return null;
   throw error;
@@ -36,7 +37,7 @@ async function handlePOST(request: Request, { params }: { params: Promise<{ orde
       const target = await deliveryCodeTarget(db, tokenHash, orderId);
       if (target?.required) {
         if (!body.code) throw new Error("DELIVERY_CODE_REQUIRED");
-        if (!(await getAdapter(target.channel).verifyDeliveryCode(target.external_id, body.code))) {
+        if (!(await adapterFor(target.channel, { restaurantId: target.restaurant_id }).verifyDeliveryCode(target.external_id, body.code))) {
           throw new Error("DELIVERY_CODE_INVALID");
         }
         verified = true;

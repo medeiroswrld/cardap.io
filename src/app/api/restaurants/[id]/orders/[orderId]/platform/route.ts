@@ -3,9 +3,8 @@ import { withRequestLogging } from "@/lib/observability/logger";
 import { requireMember, serviceClient } from "@/lib/supabase/server";
 import { apiError, checkOrigin, noStore } from "@/lib/server-security";
 import { platformMessageOf } from "@/lib/marketplaces/http";
-import { getAdapter } from "@/lib/marketplaces/adapter";
 import { drainOutbox } from "@/lib/marketplaces/process";
-import { marketplaceDeps } from "@/lib/marketplaces/server";
+import { adapterFor, marketplaceDeps } from "@/lib/marketplaces/server";
 import type { Channel } from "@/lib/marketplaces/types";
 
 // Board actions on platform orders (iFood, 99Food). Receiving and operating orders never checks
@@ -88,7 +87,7 @@ async function handleGET(_request: Request, { params }: Context) {
     const { id, orderId } = await ids(params);
     const { supabase } = await requireMember(id);
     const order = await platformOrder(supabase, id, orderId);
-    const reasons = await getAdapter(order.channel).cancellationReasons(order.external_id);
+    const reasons = await adapterFor(order.channel, { restaurantId: id }).cancellationReasons(order.external_id);
     return Response.json({ reasons }, { headers: noStore });
   } catch (error) {
     return failure(error);
@@ -125,7 +124,7 @@ async function handlePOST(request: Request, { params }: Context) {
       // The platform decides first (members cannot cancel platform orders through advance_order).
       // A 2xx only means the platform took the request: the order stays open as "Cancelamento
       // solicitado" until the platform's cancelled event (or its refusal) arrives.
-      await getAdapter(order.channel).requestCancel(order.external_id, body.code, body.reason);
+      await adapterFor(order.channel, { restaurantId: id }).requestCancel(order.external_id, body.code, body.reason);
       return Response.json(await applyPlatform(order, "merchant_cancel_requested", body.reason, user.id), { headers: noStore });
     }
 
@@ -137,7 +136,7 @@ async function handlePOST(request: Request, { params }: Context) {
       if (!OPEN.includes(order.status) || !order.cancel_request || order.cancel_request.kind || !disputeId) {
         throw new Error("STALE_ORDER");
       }
-      await getAdapter(order.channel).answerCancelRequest(order.external_id, body.accept, {
+      await adapterFor(order.channel, { restaurantId: id }).answerCancelRequest(order.external_id, body.accept, {
         id: disputeId,
         acceptReason: order.cancel_request.accept_reason ?? null,
       });
@@ -179,7 +178,7 @@ async function handlePOST(request: Request, { params }: Context) {
       ) {
         throw new Error("STALE_ORDER");
       }
-      if (!(await getAdapter(order.channel).verifyDeliveryCode(order.external_id, body.code))) {
+      if (!(await adapterFor(order.channel, { restaurantId: id }).verifyDeliveryCode(order.external_id, body.code))) {
         throw new Error("DELIVERY_CODE_INVALID");
       }
       // iFood accepted the code and concludes the order; its CONCLUDED event may already have
