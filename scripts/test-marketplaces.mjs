@@ -1602,6 +1602,16 @@ test("purgeEventsBestEffort never fails the courier purge", async () => {
   assert.doesNotMatch(route, /if \(events\.error\) throw/);
 });
 
+test("platform route: a stale order says it was updated, and the board reloads on that 409", () => {
+  // Found on the iFood test store: iFood concluded the order while the delivery-code dialog was open.
+  const route = fs.readFileSync("src/app/api/restaurants/[id]/orders/[orderId]/platform/route.ts", "utf8");
+  assert.match(route, /error\.message === "STALE_ORDER"/);
+  assert.match(route, /"Este pedido já foi atualizado pela plataforma ou por outra pessoa\. A lista foi atualizada\."/);
+  assert.doesNotMatch(route, /export const STALE/); // a route file only exports handlers and config
+  const boardSource = fs.readFileSync("src/components/order-board.tsx", "utf8");
+  assert.match(boardSource, /err\.status === 409\) \{[\s\S]{0,400}setNotice\(err\.message\);\s*await onChanged\(\);/);
+});
+
 test("webhook and cron routes export maxDuration 60", () => {
   for (const file of ["src/app/api/marketplaces/[channel]/webhook/route.ts", "src/app/api/cron/marketplaces-reconcile/route.ts"]) {
     assert.match(fs.readFileSync(file, "utf8"), /^export const maxDuration = 60;$/m, file);

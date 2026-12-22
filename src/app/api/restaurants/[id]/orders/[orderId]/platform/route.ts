@@ -28,11 +28,20 @@ type PlatformOrderRow = {
 const OPEN = ["aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"];
 
 // Generic message as `error` (apiError); a platform refusal also carries the platform's own text.
+// STALE_ORDER: the order changed meanwhile, often through the platform itself (iFood concludes a
+// test order about 20 minutes after dispatch, or the customer cancels). It says so, like the board's
+// own status changes, instead of apiError's generic text; the board refreshes the list on a 409.
+const STALE_PLATFORM_ORDER ="Este pedido já foi atualizado pela plataforma ou por outra pessoa. A lista foi atualizada.";
 async function failure(error: unknown) {
   const response = apiError(error);
   const platformMessage = platformMessageOf(error);
-  if (!platformMessage) return response;
-  return Response.json({ ...(await response.json()), platformMessage }, { status: response.status, headers: noStore });
+  const stale = error instanceof Error && error.message === "STALE_ORDER";
+  if (!platformMessage && !stale) return response;
+  const body = await response.json();
+  return Response.json(
+    { ...body, ...(stale ? { error: STALE_PLATFORM_ORDER } : {}), ...(platformMessage ? { platformMessage } : {}) },
+    { status: response.status, headers: noStore },
+  );
 }
 
 // Platform decisions (customer request answered, our cancel request taken) applied by the server,

@@ -771,9 +771,11 @@ export function OrderBoard({
                 setSelected(null);
               } catch (err) {
                 if (err instanceof ApiRequestError && err.status === 409) {
-                  // Stale status: the board was refreshed; the action no longer applies.
+                  // Stale status (e.g. iFood concluded the order meanwhile): the action no longer
+                  // applies; the list is reloaded so the card shows where the order is now.
                   setSelected(null);
                   setNotice(err.message);
+                  await onChanged();
                 } else setError((err as Error).message);
               } finally {
                 setSubmitting(false);
