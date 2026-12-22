@@ -4,7 +4,7 @@ Assistente do Portal do Desenvolvedor do iFood para os módulos **Order** e **Ev
 
 - **Quem faz:** só o dono do app, ou seja, a conta que criou o **Fome Play** no portal.
 - **Tentativas:** uma a cada 4 horas por app. Se reprovar, a próxima tentativa só sai 4 horas depois.
-- **Prints:** cada etapa aceita até 5. No Mac, Cmd+Shift+4 tira o print de uma área da tela.
+- **Prints:** cada etapa aceita até 5. No Mac, Cmd+Shift+4 tira o print de uma área da tela. Além do quadro, o portal tem **Logs da API**: **HTTP Requests** mostra cada chamada do Fome Play com o código de resposta, e **Eventos** mostra cada evento entregue ao webhook. Os dois servem de prova. Se a coluna do código ficar cortada, diminua o zoom da página (Cmd + -).
 - **Duração:** uns 40 minutos.
 
 ## Antes de começar
@@ -46,40 +46,40 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
 - Todos os eventos são confirmados de volta ao iFood automaticamente (acknowledgment).
 - **Prints:**
   - o quadro com os pedidos em **Recebido**;
-  - um cartão com a forma de pagamento (bandeira do cartão), o código de coleta e as observações.
+  - um cartão com a forma de pagamento (bandeira do cartão), o código de coleta e as observações;
+  - em **Logs da API**, as linhas `confirm` (202) de cada pedido;
+  - em **Logs da API → Eventos**, os eventos entregues por webhook.
 
 ### 3. Cancelamento
 
 - No cartão do pedido que o assistente indicar, clique em **Cancelar pedido**.
 - Escolha um motivo da lista (os motivos vêm do próprio iFood) e clique em **Cancelar no iFood**.
-- O cartão mostra "Cancelamento solicitado ao iFood". Em segundos o pedido vai para **Cancelado**, que aparece em **Ver entregues, recusados e cancelados**.
+- Em segundos o iFood aceita, e o quadro mostra o aviso "Pedido #… do iFood cancelado: <motivo>". O pedido vai para **Cancelado**, que aparece em **Ver entregues, recusados e cancelados**. Se o iFood demorar, o cartão mostra "Cancelamento solicitado ao iFood" enquanto isso.
 - **Prints:**
   - a janela com a lista de motivos;
-  - o cartão com "Cancelamento solicitado ao iFood";
-  - o pedido na coluna **Cancelado**.
+  - o aviso de pedido cancelado;
+  - o pedido na coluna **Cancelado**;
+  - em **Logs da API**, as linhas `cancellationReasons` (200) e `requestCancellation` (202).
 
 ### 4. Despachar
 
-- No pedido indicado, clique em **Iniciar preparo**, depois **Marcar pronto**, depois **Saiu para entrega**.
+- No pedido indicado, clique em **Iniciar preparo**, depois **Marcar pronto**, depois **Saiu para entrega**. Cada botão abre uma janela de confirmação: clique em **Confirmar atualização**. A estimativa de preparo é opcional.
 - Se aparecer a janela **Despachar pedido**, escolha um entregador e confirme.
-- **Marcar pronto** avisa o iFood que o pedido está pronto (readyToPickup). **Saiu para entrega** avisa que o pedido saiu (dispatch), e o iFood muda o status para DISPATCHED.
+- **Iniciar preparo** avisa o iFood (startPreparation), **Marcar pronto** avisa que o pedido está pronto (readyToPickup) e **Saiu para entrega** avisa que o pedido saiu (dispatch). O iFood muda o status para DISPATCHED.
 - **Prints:**
-  - o cartão em **Pronto**;
-  - o cartão em **Saiu para entrega**.
+  - o cartão em **Saiu para entrega**;
+  - em **Logs da API**, as linhas `startPreparation`, `readyToPickup` e `dispatch`, todas 202;
+  - em **Logs da API → Eventos**, filtrando pelo Order Id, a sequência até DISPATCHED.
 
-### 5. Conclusão
+### 5. Validar pedidos
 
-- No pedido indicado, clique em **Confirmar entrega**.
-- Digite o **código de entrega do cliente** e clique em **Confirmar atualização**. O iFood confere o código e conclui o pedido, e o quadro passa o pedido para **Entregue**.
-- **De onde vem o código:**
-  - Por padrão, o código são os 4 últimos dígitos do telefone cadastrado na conta iFood do cliente, que pode trocar o código no app.
-  - No pedido de teste, o cliente é o "Usuário de testes" do portal, em **Pedidos de teste**, ou seja, você. Tente os 4 últimos dígitos do telefone dessa conta.
-  - O código não vem no pedido. O código de coleta e o número "ID" do telefone não servem: já testei os dois.
-- **Código errado:** o quadro mostra "Código de entrega incorreto. Confira com o cliente e tente de novo." e deixa digitar de novo.
-- **Sem o código:** o iFood conclui o pedido de teste sozinho, cerca de 20 minutos depois do despacho (foi o que aconteceu hoje com o #298), e o quadro acompanha. Não sei se o assistente aceita essa conclusão automática, então tente o código primeiro. Se precisar esperar, só valide a etapa depois que o pedido estiver em **Entregue**.
+- O assistente usa o mesmo pedido da etapa 4. Ele diz que o pedido é de envio imediato e que o iFood muda o status sozinho para CONCLUDED. O que ele quer ver: o Fome Play mostrando o pedido como concluído.
+- **Não clique em Confirmar entrega e não precisa de código.** Espere o iFood concluir o pedido, cerca de 20 minutos depois do despacho. O quadro recebe o evento CONCLUDED e passa o pedido para **Entregue**, que aparece em **Ver entregues, recusados e cancelados**.
+- O Fome Play chama esse status de **Entregue**; o iFood chama de **Concluído**.
 - **Prints:**
-  - a janela de **Confirmar entrega** com o campo do código;
-  - o pedido em **Entregue**.
+  - o pedido na coluna **Entregue**;
+  - em **Logs da API → Eventos**, filtrando pelo Order Id, a linha CONCLUDED entregue ao webhook.
+- **Código de entrega**, para pedidos reais em que o cliente informa o código: clique em **Confirmar entrega**, digite os 4 dígitos e confirme. Por padrão são os 4 últimos dígitos do telefone da conta iFood do cliente. Código errado: o quadro mostra "Código de entrega incorreto. Confira com o cliente e tente de novo." e deixa digitar de novo.
 
 ## Depois do resultado
 
@@ -96,4 +96,5 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
 | Pedido completo de entrega própria | #298 | Confirmar (202), iniciar preparo (202), pronto (202) e despacho (202). Os eventos PLACED, CONFIRMED, DELIVERY_DROP_CODE_REQUESTED, PREPARATION_STARTED, READY_TO_PICKUP e DISPATCHED foram entregues ao webhook. O pedido foi concluído pelo iFood cerca de 20 minutos depois do despacho. |
 | Cancelamento | #299 | Motivos carregados do iFood. O iFood aceitou o pedido de cancelamento (com `cancellationCode`) e mandou CANCELLATION_REQUESTED e CANCELLED às 10:16. O pedido foi para Cancelado. |
 | Código errado | #298 | O iFood respondeu 400, e o quadro fechava a janela com "A plataforma recusou a operação". Corrigido em 2afdd1e: agora o quadro avisa "Código de entrega incorreto" e deixa digitar de novo. Os testes cobrem a correção, mas ela ainda não foi repetida ao vivo, porque o iFood concluiu o #298 antes. |
+| Assistente de homologação (Webhook, Order + Events) | #300 a #303 | Finalizado em 22/12 às 11:10: **100% de sucesso, 6 de 6 itens**. Cancelado o 7260 (#302), despachado o 7364 (#301); o iFood concluiu o 7364 às 10:46, 3 minutos depois do despacho. O quadro aberto em segundo plano só mostrou o #301 em Entregue depois de recarregar: falta investigar. |
 | Pedido desatualizado | #298 | O iFood concluiu o pedido enquanto a janela do código estava aberta. A rota recusou a ação, o que está certo, mas mostrou uma mensagem genérica. Corrigido em 8bc79dd: agora avisa "Este pedido já foi atualizado pela plataforma ou por outra pessoa. A lista foi atualizada." e recarrega a lista. Ainda não foi repetido ao vivo. |
