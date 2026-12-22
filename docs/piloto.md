@@ -129,6 +129,8 @@ O quadro aberto também confirma e sincroniza os pedidos do próprio restaurante
 
 **Antes de liberar para um segundo restaurante: exigir prova de que a loja é do restaurante (CNPJ ou código do portal).** Hoje basta a loja estar autorizada para o app no iFood; no piloto só a loja do próprio restaurante é vinculada.
 
+**Também antes do segundo restaurante: o token do iFood precisa enxergar a loja nova.** O token só inclui as lojas que já tinham autorizado o app quando foi emitido, e cada instância do servidor guarda o seu até expirar. Com uma loja já vinculada, a instância do cron (chamada todo minuto) pode passar horas sem enxergar a loja nova, e as chamadas para essa loja falham ali. Guardar um token só, compartilhado entre as instâncias, e pedir outro quando uma loja nova for vinculada. Na primeira loja isso não pesa, desde que nada peça token entre o Redeploy com as chaves novas e a aprovação da loja (roteiro em `docs/homologacao-ifood.md`, "Depois do resultado").
+
 O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro e o sandbox.
 
 ### Migração 026 (homologação iFood)

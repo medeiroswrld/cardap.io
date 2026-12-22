@@ -84,10 +84,12 @@ O Fome Play recebe os eventos por webhook e, como reserva, consulta o iFood peri
 ## Depois do resultado
 
 - **Reprovado:** o relatório diz o que falhou em cada etapa. Me mande o relatório (print ou texto) para eu corrigir. A próxima tentativa só sai 4 horas depois.
-- **Aprovado:** a homologação ainda passa pela análise dos especialistas do iFood. Depois disso, o iFood libera as chaves do app de produção. Aí:
-  1. Na Vercel, troque `IFOOD_CLIENT_ID` e `IFOOD_CLIENT_SECRET` pelas chaves do **Fome Play**. Você cola os valores; eu não vejo nem digito chaves.
-  2. No portal, confirme no app **Fome Play** o webhook `https://fomeplay.com.br/api/marketplaces/ifood/webhook`.
-  3. Vincule as lojas reais em **Configurações → iFood e 99Food**.
+- **Aprovado:** a homologação ainda passa pela análise dos especialistas do iFood, e a aprovação chega por e-mail ("Homologação aprovada": o app pode ser usado em produção). A do Fome Play saiu em 22/12/2026. Aí, nesta ordem:
+  1. Desvincule a loja de teste do Brasa Burger em **Configurações → iFood e 99Food**. Com as chaves novas ela deixa de funcionar, e o próximo passo explica por que nada deve pedir token antes da loja real autorizar.
+  2. Na Vercel, troque `IFOOD_CLIENT_ID` e `IFOOD_CLIENT_SECRET` pelas chaves do **Fome Play** e faça o Redeploy. Você cola os valores; eu não vejo nem digito chaves. O `IFOOD_API_URL` não muda. O token do iFood só enxerga as lojas que já tinham autorizado o app quando ele foi emitido, e o Fome Play guarda o token até expirar.
+  3. No portal, confirme no app **Fome Play** o webhook `https://fomeplay.com.br/api/marketplaces/ifood/webhook`.
+  4. Peça o acesso à loja real: no portal, em **Meus aplicativos → Fome Play → Permissões**, busque a loja pelo ID ou CNPJ e envie a solicitação. No Portal do Parceiro, um usuário com perfil de Dono aprova. Se esse usuário for desativado ou excluído, a integração para e a solicitação precisa ser enviada de novo.
+  5. Só depois da aprovação, vincule a loja real em **Configurações → iFood e 99Food**, com o ID longo da loja (tela da loja no Portal do Parceiro). Se o Fome Play disser que ainda não tem acesso mesmo depois da aprovação, faça um Redeploy e tente de novo.
 
 ## O que já foi conferido na loja de teste (22/12)
 
