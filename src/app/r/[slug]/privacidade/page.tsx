@@ -44,10 +44,11 @@ export default async function Page({
         ficam com o banco e com essa conta, conforme as regras deles.
       </p>
       <p>
-        No cartão pelo cardápio, você paga na página do Mercado Pago, que recebe
-        também seu nome, telefone e e-mail, exigidos para processar o cartão. Os
-        dados do cartão são digitados somente lá: nem o Fome Play nem o
-        restaurante os recebem. O e-mail é usado apenas para esse pagamento.
+        Quando o restaurante aceita cartão pelo cardápio, você paga na página do
+        Mercado Pago, que recebe também seu nome, telefone e e-mail, exigidos
+        para processar o cartão. Os dados do cartão são digitados somente lá:
+        nem o Fome Play nem o restaurante os recebem. O e-mail é usado apenas
+        para esse pagamento.
       </p>
       <h2>Ofertas são opcionais</h2>
       <p>

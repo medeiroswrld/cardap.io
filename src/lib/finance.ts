@@ -83,8 +83,9 @@ export type Bills = {
   due_this_week: number;
   recently_paid: PaidBill[];
 };
-// online_card_fee_percent: the card paid on the menu; absent before migration 031.
-export type PaymentFees = { card_fee_percent: number; pix_fee_percent: number; online_card_fee_percent?: number };
+// online_card_fee_percent: the card paid on the menu; absent before migration 031, null while the machine's fee
+// is the one used for it.
+export type PaymentFees = { card_fee_percent: number; pix_fee_percent: number; online_card_fee_percent?: number | null };
 
 export function methodFeeCents(m: FinanceMethod): number {
   return m.fee_cents && m.fee_cents > 0 ? m.fee_cents : 0;

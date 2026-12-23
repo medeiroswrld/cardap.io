@@ -744,12 +744,16 @@ await ok("another card or Pix takes the place of the closed charge, within the s
 
 await ok("past the time to pay, an open screen does not use up the tries of a payment under review", async () => {
   const late = await cardCharged();
-  const failed = (minutes) =>
-    db.query("update order_payments set expires_at=now()-interval '1 minute',attempts=8,lease_until=null,checked_at=now()-make_interval(mins=>$2) where order_id=$1", [late.id, minutes]);
-  await failed(50);
-  assert.equal((await claim({ order: late.id, age: 15 })).length, 0, "after so many failures, once an hour");
-  await failed(61);
-  assert.equal((await claim({ order: late.id, age: 15 })).length, 1);
+  const claimed = async (over, checked) => {
+    await root();
+    await db.query("update order_payments set expires_at=now()-make_interval(mins=>$2),attempts=12,lease_until=null,checked_at=now()-make_interval(mins=>$3) where order_id=$1", [late.id, over, checked]);
+    return (await claim({ order: late.id, age: 15 })).length;
+  };
+  assert.deepEqual([await claimed(1, 1), await claimed(1, 3)], [0, 1], "right after the time, still every two minutes: the order has to end");
+  assert.deepEqual([await claimed(120, 15), await claimed(120, 21)], [0, 1]);
+  assert.deepEqual([await claimed(5000, 55), await claimed(5000, 61)], [0, 1], "at most once an hour, so that the tries last for days");
+  await advance(staff, late.id, "aguardando_pagamento", "cancelado", "Sem resposta");
+  assert.deepEqual([await claimed(120, 15), await claimed(120, 21)], [0, 1], "cancelled, it may still be approved");
   await close(late.id);
 });
 

@@ -132,7 +132,7 @@ function cardBody(input: NewCharge, card: CardOrder, appUrl: string | undefined)
     config: {
       ...(bill ? { statement_descriptor: bill } : {}),
       // The order's screen never believes these addresses: it asks what really happened.
-      online: { success_url: `${page}?pagamento=feito`, pending_url: `${page}?pagamento=feito`, failure_url: page, auto_return: "approved" },
+      online: { success_url: `${page}?pagamento=feito`, pending_url: `${page}?pagamento=feito`, failure_url: `${page}?pagamento=voltou`, auto_return: "approved" },
       payment_method: { max_installments: 1, not_allowed_types: ["ticket", "bank_transfer", "digital_currency"] },
     },
   };

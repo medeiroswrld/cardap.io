@@ -28,13 +28,13 @@ O cliente já conhece a página do Mercado Pago, que cuida de cartão salvo e da
 
 ## Como funciona
 
-**Dono, em Configurações → Mercado Pago.** Uma chave "Aceitar cartão pelo cardápio", desligada por padrão, só com a conta conectada e no plano Profissional. O texto diz antes de ligar: há taxa por venda e uma compra contestada no banco pode ser descontada da conta do restaurante.
+**Dono, em Configurações → Mercado Pago.** Uma chave "Aceitar cartão pelo cardápio", desligada por padrão, só com a conta conectada e no plano Profissional. O texto diz antes de ligar: há taxa por venda, uma compra contestada no banco pode ser descontada da conta do restaurante, e as telas da equipe abertas desde antes do cartão precisam ser recarregadas (elas não conhecem esse pagamento).
 
-**Cliente.** Escolhe "Cartão de crédito agora, pelo cardápio" e informa o e-mail (o Mercado Pago exige). A tela do pedido mostra "Pagar com cartão", que abre a página do Mercado Pago na mesma aba. Pago, ele volta para a tela do pedido, que se atualiza sozinha. Recusado, a tela oferece "Tentar outro cartão" e "Pagar com Pix" no mesmo pedido. "Pagar com Pix" também aparece antes, para quem mudou de ideia.
+**Cliente.** Escolhe "Cartão de crédito agora, pelo cardápio" e informa o e-mail (o Mercado Pago exige). A tela do pedido mostra "Pagar com cartão", que abre a página do Mercado Pago na mesma aba. Pago, ele volta para a tela do pedido, que se atualiza sozinha. Recusado, a tela oferece "Tentar outro cartão" e "Pagar com Pix" no mesmo pedido. "Pagar com Pix" também aparece antes, para quem mudou de ideia. Se a volta cair em outro navegador (o app do Mercado Pago abre o padrão do celular), que não pode ler o pedido, a tela diz onde continuar.
 
 **Equipe.** Igual ao Pix automático: o pedido espera em "Aguardando pagamento" sem tocar; pago, entra em "Recebido", toca e imprime. Cancelar um pedido pago devolve o dinheiro ao cartão. O entregador lê "Cartão: já pago".
 
-**Caixa.** As vendas aparecem em "Cartão pelo cardápio", com taxa estimada própria (enquanto o dono não informar, vale a da maquininha).
+**Caixa.** As vendas aparecem em "Cartão pelo cardápio", com taxa estimada própria (enquanto o dono não informar, vale a da maquininha, e é ela que o campo mostra).
 
 ## Regras do dinheiro
 

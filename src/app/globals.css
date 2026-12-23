@@ -5322,6 +5322,10 @@ body:has(.immersive-shell) .toast {
 .pix-payment .form-label {
   width: 100%;
 }
+.pix-payment .button {
+  max-width: 100%;
+  white-space: normal;
+}
 .pix-payment textarea {
   width: 100%;
   font-family: ui-monospace, monospace;

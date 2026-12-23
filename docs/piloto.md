@@ -190,6 +190,8 @@ Usa a mesma conta conectada, as mesmas chaves e o mesmo aviso do Pix automático
    - responder às duas dúvidas do desenho. A aplicação, criada como Checkout Transparente, pode abrir essa página? Se a tela disser "Não deu para abrir o pagamento", trocar o produto da aplicação para Checkout Pro com a API de Orders e tentar de novo. O cartão sai aprovado ou recusado na hora? Se ficar em análise, o pedido espera e entra sozinho quando for aprovado.
 3. **Primeiro restaurante real:** o dono confere no app do Mercado Pago a taxa do cartão e o prazo para receber, escreve a taxa em Configurações, "Taxas de cartão e Pix" (é dela que o financeiro calcula quanto sobra), e só então liga o cartão. Fazer um pedido barato, pagar, conferir o extrato e devolver.
 
+**Antes de ligar o cartão em cada restaurante (o de teste também):** recarregar a página em todo aparelho da equipe que ficou aberto desde antes desta versão: quadro de pedidos, computador da cozinha (impressão automática) e tela do entregador. A tela antiga não conhece o cartão. Quando o pedido pago entra, o painel para com "Não foi possível carregar agora", o cupom não sai e o entregador lê "Pagamento: no local" num pedido já pago. Recarregada uma vez, não precisa de novo.
+
 **Débito:** pela internet, o Mercado Pago só aceita o cartão de débito virtual da Caixa. Os outros continuam na maquininha.
 
 **Compra contestada:** o cliente pode contestar a compra no banco dele, e o valor pode sair da conta do restaurante. O aviso e a defesa ficam no app do Mercado Pago; o quadro do Fome Play não mostra. Vale guardar o comprovante da entrega.

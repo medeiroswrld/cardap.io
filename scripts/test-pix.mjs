@@ -274,6 +274,13 @@ test("paying by card: the page, what to do when it does not go through, and only
   }
 });
 
+test("back from the card's page in another browser: never an order at the table", () => {
+  const { ConnectedTracking } = loader({ "./map/live-map": {}, "./product-feedback": { ProductFeedbackModal: () => null, GoogleReviewInvite: () => null }, "./order-choices": {} })("src/components/connected-tracking.tsx");
+  const top = (returned) => renderToStaticMarkup(createElement(ConnectedTracking, { restaurantId: uuid(1), slug: "casa", id: uuid(2), returned }));
+  for (const returned of ["feito", "voltou"]) assert.doesNotMatch(top(returned), /mesa|Pagamento no local/, returned);
+  assert.match(top(null), /Pagamento no local/);
+});
+
 test("checkout: the card and its e-mail only appear where the restaurant takes it", () => {
   const { FulfillmentFields, FulfillmentTotals } = load("src/components/fulfillment-fields.tsx");
   const draftLib = load("src/lib/fulfillment-draft.ts");
@@ -313,6 +320,15 @@ test("the owner only finds the card's switch where it can work", () => {
   assert.match(screen({ card: false }), /taxa[\s\S]*contestar/);
   for (const html of [screen({}), screen({ card: true, broken: true }), screen({ card: true, available: false }), screen({ card: true }, { inPlan: false }), screen({ connected: false, card: false })])
     assert.doesNotMatch(html, SWITCH);
+  // A screen open since before the card existed does not know what to do with such an order.
+  assert.match(screen({ card: false }), /Antes de ligar, recarregue/);
+  assert.doesNotMatch(screen({ card: true }), /Antes de ligar/);
+  // Whoever took cards is told when they stop, and only them.
+  const stopped = [(card) => screen({ card, available: false }), (card) => screen({ card }, { inPlan: false })];
+  for (const html of stopped) {
+    assert.match(html(true), /O cartão saiu do cardápio\./);
+    assert.doesNotMatch(html(false), /O cartão saiu/);
+  }
   // Before migration 031 nothing on this screen speaks of the card.
   assert.doesNotMatch(screen({}) + screen({ connected: false }) + screen({ broken: true }), /cart[ãa]o/i);
   assert.match(screen({ connected: false, card: false }), /cartão de crédito/);

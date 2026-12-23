@@ -13,8 +13,8 @@ import {
   statusTone,
 } from "@/lib/order-flow";
 import { money } from "@/lib/utils";
-import { ApiRequestError, requestJson } from "@/lib/client-api";
-import { loadGuestOrders } from "@/lib/guest-orders";
+import { requestJson } from "@/lib/client-api";
+import { loadGuestOrders, trackingError, type CardReturn } from "@/lib/guest-orders";
 import { GoogleReviewInvite, ProductFeedbackModal } from "./product-feedback";
 import { CardPayment } from "./card-payment";
 import { PixPayment } from "./pix-payment";
@@ -100,14 +100,14 @@ export function ConnectedTracking({
   slug,
   id,
   theme,
-  returned = false,
+  returned = null,
 }: {
   restaurantId: string;
   slug: string;
   id?: string;
   theme?: MenuTheme;
-  // Back from Mercado Pago's page, after paying by card.
-  returned?: boolean;
+  // Back from Mercado Pago's page, where the card is paid.
+  returned?: CardReturn | null;
 }) {
   useMenuTheme(theme);
   const [orders, setOrders] = useState<RealOrder[]>([]);
@@ -141,12 +141,7 @@ export function ConnectedTracking({
           JSON.stringify(stored().filter((orderId) => !gone.includes(orderId))),
         );
     } catch (err) {
-      setError(
-        // Mercado Pago's app opens the phone's own browser to come back, which may not be the one of the order.
-        returned && err instanceof ApiRequestError && err.status === 401
-          ? "Se o pagamento foi aprovado, o restaurante já recebeu o seu pedido. Para acompanhar, volte ao navegador ou aplicativo em que você fez o pedido."
-          : (err as Error).message,
-      );
+      setError(trackingError(err, returned));
     } finally {
       setLoading(false);
     }
@@ -165,8 +160,8 @@ export function ConnectedTracking({
       document.removeEventListener("visibilitychange", visible);
     };
   }, [refresh]);
-  // Whoever comes back from paying is not at a table, even when the order cannot be shown here.
-  const away = returned || orders.some((o) => o.fulfillment !== "mesa");
+  // Whoever comes back from the card's page is not at a table, even when the order cannot be shown here.
+  const away = returned !== null || orders.some((o) => o.fulfillment !== "mesa");
   return (
     <main className="standalone connected-tracking">
       <div className="tracking-top">
@@ -241,7 +236,7 @@ export function ConnectedTracking({
           {order.status === "saiu_para_entrega" && <DeliveryProgress order={order} />}
           {order.status === "aguardando_pagamento" &&
             (paidByCard(order) ? (
-              <CardPayment order={order} restaurantId={restaurantId} returned={returned} onChange={refresh} />
+              <CardPayment order={order} restaurantId={restaurantId} returned={returned === "feito"} onChange={refresh} />
             ) : (
               <PixPayment order={order} />
             ))}

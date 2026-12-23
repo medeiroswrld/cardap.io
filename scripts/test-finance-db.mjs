@@ -140,10 +140,12 @@ await order({ kind: "retirada", method: "cartao_online", total: 10000, at: "2026
 await login(ownerA);
 await ok("card paid on the menu: a line of its own, with the machine's fee until it has one", async () => {
   const day = () => rpc("cash_day", a, "2026-04-10");
-  const online = async () => Number((await rpc("get_payment_fees", a)).online_card_fee_percent);
+  const online = async () => (await rpc("get_payment_fees", a)).online_card_fee_percent;
   const first = await day();
   assert.deepEqual(first.methods, [{ method: "cartao_online", orders: 1, total_cents: 10000 }]);
-  assert.deepEqual([first.machine_fee_cents, await online()], [350, 3.5]);
+  assert.deepEqual([first.machine_fee_cents, await online()], [350, null], "the screen has to know that it is not a fee of its own");
+  await rpc("save_payment_fees", a, 4, 1);
+  assert.deepEqual([(await day()).machine_fee_cents, await online()], [400, null], "it goes on following the machine's");
   await rpc("save_payment_fees", a, 3.5, 1, 4.98);
   const own = await day();
   assert.deepEqual([own.machine_fee_cents, own.net_cents, await online()], [498, 9502, 4.98]);

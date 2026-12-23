@@ -118,3 +118,13 @@ test("platform commission input accepts 0-60 or empty", () => {
   assert.deepEqual(f.parseCommission("  "), { value: null });
   for (const bad of ["60,01", "61", "-1", "abc", "1,234", "1,2,3"]) assert.equal(f.parseCommission(bad), null, bad);
 });
+
+test("fees form: the card on the menu follows the machine's fee until the owner gives it one", () => {
+  const { feesToSave } = loader({ "@/lib/client-api": {} })("src/components/payment-fees-settings.tsx");
+  const fees = { card_fee_percent: 3.49, pix_fee_percent: 0.99 };
+  // Before migration 031 the field does not exist (undefined); after it, null while it has no fee of its own.
+  for (const none of [undefined, null]) assert.deepEqual(feesToSave("3,49", "0,99", none), fees);
+  assert.deepEqual(feesToSave("3,49", "0,99", "4,98"), { ...fees, online_card_fee_percent: 4.98 });
+  assert.deepEqual(feesToSave("", " ", ""), { card_fee_percent: 0, pix_fee_percent: 0, online_card_fee_percent: 0 });
+  for (const wrong of [["15,01", "0", null], ["0", "x", null], ["0", "0", "-1"]]) assert.equal(feesToSave(...wrong), null);
+});

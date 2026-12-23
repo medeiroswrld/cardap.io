@@ -819,7 +819,7 @@ test("by card, the customer gets Mercado Pago's page, which gets only what it as
     items: [{ title: `Pedido ${o.number} - Pizzaria São João & Filhos`, quantity: 1, unit_price: "50.00" }],
     config: {
       statement_descriptor: "PIZZARIA SAO",
-      online: { success_url: `${page}?pagamento=feito`, pending_url: `${page}?pagamento=feito`, failure_url: page, auto_return: "approved" },
+      online: { success_url: `${page}?pagamento=feito`, pending_url: `${page}?pagamento=feito`, failure_url: `${page}?pagamento=voltou`, auto_return: "approved" },
       payment_method: { max_installments: 1, not_allowed_types: ["ticket", "bank_transfer", "digital_currency"] },
     },
   });

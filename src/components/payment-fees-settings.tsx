@@ -15,6 +15,15 @@ export function parsePercent(value: string): number | null {
 }
 const show = (n: number) => String(n).replace(".", ",");
 
+/** What the form sends; null when some fee is not valid. `online` null or undefined is not sent, nor changed. */
+export function feesToSave(card: string, pix: string, online: string | null | undefined) {
+  const [card_fee_percent, pix_fee_percent, online_card_fee_percent] = [card, pix, online ?? ""].map((fee) =>
+    parsePercent(fee.trim() === "" ? "0" : fee),
+  );
+  if (card_fee_percent === null || pix_fee_percent === null || online_card_fee_percent === null) return null;
+  return { card_fee_percent, pix_fee_percent, ...(online == null ? {} : { online_card_fee_percent }) };
+}
+
 export function PaymentFeesSettings({
   restaurantId,
   save,
@@ -26,8 +35,9 @@ export function PaymentFeesSettings({
 }) {
   const [card, setCard] = useState("");
   const [pix, setPix] = useState("");
-  // The card paid on the menu; null before migration 031, when there is none.
-  const [online, setOnline] = useState<string | null>(null);
+  // The card paid on the menu: undefined before migration 031, when there is none, and null until the owner
+  // gives it a fee of its own. Until then the machine's fee is the one used, and the one shown.
+  const [online, setOnline] = useState<string | null | undefined>(undefined);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
@@ -40,7 +50,8 @@ export function PaymentFeesSettings({
         if (!active) return;
         setCard(show(Number(fees.card_fee_percent)));
         setPix(show(Number(fees.pix_fee_percent)));
-        setOnline(fees.online_card_fee_percent === undefined ? null : show(Number(fees.online_card_fee_percent)));
+        const own = fees.online_card_fee_percent;
+        setOnline(own == null ? own : show(Number(own)));
         setLoadFailed(false);
         setError("");
         setReady(true);
@@ -58,19 +69,10 @@ export function PaymentFeesSettings({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
-    const cardFee = parsePercent(card.trim() === "" ? "0" : card);
-    const pixFee = parsePercent(pix.trim() === "" ? "0" : pix);
-    const onlineFee = online === null ? undefined : parsePercent(online.trim() === "" ? "0" : online);
-    if (cardFee === null || pixFee === null || onlineFee === null) {
-      return setError("Informe taxas de 0 a 15%, com até 2 casas, ex.: 2,99.");
-    }
+    const fees = feesToSave(card, pix, online);
+    if (!fees) return setError("Informe taxas de 0 a 15%, com até 2 casas, ex.: 2,99.");
     try {
-      await save({
-        action: "save_payment_fees",
-        card_fee_percent: cardFee,
-        pix_fee_percent: pixFee,
-        online_card_fee_percent: onlineFee,
-      });
+      await save({ action: "save_payment_fees", ...fees });
     } catch (err) {
       setError((err as Error).message);
     }
@@ -81,13 +83,14 @@ export function PaymentFeesSettings({
       <h2>Taxas de cartão e Pix</h2>
       <p className="field-help">Usamos só para estimar quanto sobra no caixa. Não muda o preço dos pedidos.</p>
       <label className="form-label">
-        {online === null ? "Taxa do cartão (%)" : "Taxa do cartão na maquininha (%)"}
+        {online === undefined ? "Taxa do cartão (%)" : "Taxa do cartão na maquininha (%)"}
         <input inputMode="decimal" value={card} placeholder="0" onChange={(e) => setCard(e.target.value)} />
       </label>
-      {online !== null && (
+      {online !== undefined && (
         <label className="form-label">
           Taxa do cartão pelo cardápio (%)
-          <input inputMode="decimal" value={online} placeholder="0" onChange={(e) => setOnline(e.target.value)} />
+          <input inputMode="decimal" value={online ?? card} placeholder="0" onChange={(e) => setOnline(e.target.value)} />
+          {online === null && <small>Enquanto você não mudar, vale a da maquininha.</small>}
         </label>
       )}
       <label className="form-label">

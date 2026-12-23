@@ -32,6 +32,19 @@ test("any other failure still reaches the customer", async () => {
   );
 });
 
+test("back from the card's page in a browser that is not the order's: where to go, never 'not found'", () => {
+  const { trackingError } = load("src/lib/guest-orders.ts");
+  const refusal = (status) => new ApiRequestError("Pedido não encontrado.", status, "abc");
+  // 401: no session in that browser. 404: it has one, of another visit.
+  for (const status of [401, 404]) {
+    assert.match(trackingError(refusal(status), "feito"), /já recebeu o seu pedido\..*volte ao navegador/);
+    assert.match(trackingError(refusal(status), "voltou"), /não foi concluído\..*volte ao navegador/);
+    assert.equal(trackingError(refusal(status), null), "Pedido não encontrado. Referência: abc");
+  }
+  assert.equal(trackingError(refusal(503), "feito"), "Pedido não encontrado. Referência: abc");
+  assert.equal(trackingError(new TypeError("Failed to fetch"), "voltou"), "Failed to fetch");
+});
+
 // Runs copyText with a fake browser; returns the answer and what happened to the visible field.
 async function copyIn({ clipboard, execCommand }) {
   const steps = [];

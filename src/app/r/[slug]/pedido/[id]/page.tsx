@@ -23,9 +23,10 @@ export default async function Page({
   if (!isCatalogSlug(slug)) notFound();
   const catalog = await readCatalog(slug);
   if (!catalog) notFound();
-  // Back from Mercado Pago's page (success_url and pending_url, payments/mercadopago.ts). It only changes
-  // what the screen says while it waits: whatever else comes in the address is never read.
-  const returned = [(await searchParams).pagamento].flat().includes("feito");
+  // Back from Mercado Pago's page (the addresses of payments/mercadopago.ts). It only changes what the
+  // screen says while it waits: whatever else comes in the address is never read.
+  const came = [(await searchParams).pagamento].flat();
+  const returned = (["feito", "voltou"] as const).find((way) => came.includes(way)) ?? null;
   return (
     <>
       <OwnThemeFlag theme={catalog.restaurant.menu_theme} />

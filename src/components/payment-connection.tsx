@@ -99,6 +99,7 @@ export function PaymentConnection({
               {hasKey
                 ? "Os pedidos novos usam a chave Pix abaixo e a equipe confirma cada um."
                 : "Cadastre a chave Pix abaixo para continuar recebendo, com a equipe confirmando cada pagamento."}
+              {payments.card && " O cartão saiu do cardápio."}
             </p>
           ) : payments.broken ? (
             <p role="alert" className="form-error">
@@ -113,7 +114,7 @@ export function PaymentConnection({
           ) : (
             <p className="notice">
               O Pix que se confirma sozinho faz parte do plano Profissional. No plano atual, os pedidos usam a chave Pix
-              abaixo.
+              abaixo.{payments.card && " O cartão saiu do cardápio."}
             </p>
           )}
           {/* Absent before migration 031. */}
@@ -137,6 +138,12 @@ export function PaymentConnection({
                   A taxa do cartão é maior que a do Pix e depende do prazo para receber: confira no app do Mercado Pago.
                   Se o cliente contestar a compra no banco dele, o valor pode sair da conta do restaurante.
                 </p>
+                {!payments.card && (
+                  <p>
+                    Antes de ligar, recarregue a página nos aparelhos da equipe: quadro, cozinha e entregador. Uma tela
+                    aberta há dias pode não reconhecer o pedido pago com cartão.
+                  </p>
+                )}
               </div>
             </>
           )}

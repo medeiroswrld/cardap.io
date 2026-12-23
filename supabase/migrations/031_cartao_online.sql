@@ -108,8 +108,9 @@ language sql security definer set search_path=public as $$
    and (p.checked_at is null or p.checked_at<=now()-make_interval(secs=>greatest(coalesce(p_min_age_seconds,0),
      case when p.attempts=0 or (p_order is not null and coalesce(p_min_age_seconds,0)=0) then 0
       -- Sooner while the customer is on the screen waiting for the code or for the answer. Past the time to
-      -- pay, a card under review can take days: its tries must last as long.
-      when p_order is not null and p.expires_at>now() then least(120,case when o.pix_state='criando' then 5 else 15 end*p.attempts)
+      -- pay, a card under review can take days: the open screen asks less and less, so that its tries last.
+      when p_order is not null then greatest(least(120,case when o.pix_state='criando' then 5 else 15 end*p.attempts),
+       case when o.pix_state in ('pendente','cancelar') then least(3600,(extract(epoch from now()-p.expires_at)/6)::integer) else 0 end)
       else least(3600,(15*power(2,least(p.attempts,8)))::integer) end)))
   order by p.checked_at nulls first
   limit greatest(coalesce(p_limit,1),1)
@@ -398,6 +399,7 @@ end $$;
 revoke all on function public.save_payment_fees(uuid,numeric,numeric,numeric) from public,anon;
 grant execute on function public.save_payment_fees(uuid,numeric,numeric,numeric) to authenticated;
 
+-- online_card_fee_percent null: it has no fee of its own, so the machine's is the one used.
 create or replace function public.get_payment_fees(p_restaurant uuid) returns jsonb
 language plpgsql stable security definer set search_path=public as $$
 declare f restaurant_finance_settings;
@@ -405,7 +407,7 @@ begin
  if not is_member(p_restaurant,true) then raise exception 'FORBIDDEN'; end if;
  select * into f from restaurant_finance_settings where restaurant_id=p_restaurant;
  return jsonb_build_object('card_fee_percent',coalesce(f.card_fee_percent,0),'pix_fee_percent',coalesce(f.pix_fee_percent,0),
-  'online_card_fee_percent',coalesce(f.online_card_fee_percent,f.card_fee_percent,0));
+  'online_card_fee_percent',f.online_card_fee_percent);
 end $$;
 revoke all on function public.get_payment_fees(uuid) from public,anon;
 grant execute on function public.get_payment_fees(uuid) to authenticated;
