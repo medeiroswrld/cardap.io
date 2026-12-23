@@ -39,12 +39,13 @@
 | `manual` | o provedor falhou; usa a chave fixa e o clique | `pago` |
 | `pago` | dinheiro na conta do restaurante | `devolver`, `devolvido` |
 | `divergente` | pagou valor diferente | `devolver`, `devolvido` |
-| `pago_cancelado` | pagou depois de cancelado | `devolver`, `devolvido` |
+| `pago_cancelado` | pagou depois de cancelado | `devolver`, `devolvido`, `resolvido` |
 | `cancelar` | falta cancelar a cobrança no provedor | `cancelado`, `pago_cancelado` |
 | `cancelado` | cobrança encerrada sem pagamento | `pago`, `pago_cancelado` |
 | `devolver` | falta devolver | `devolvido`, `devolucao_recusada` |
 | `devolvido` | devolvido | fim |
-| `devolucao_recusada` | o provedor recusou devolver | `devolver`, `devolvido` |
+| `devolucao_recusada` | o provedor recusou devolver | `devolver`, `devolvido`, `resolvido` |
+| `resolvido` | a equipe acertou com o cliente por fora | fim |
 
 ---
 
@@ -55,16 +56,16 @@
 **Produces (só `service_role`, salvo indicado):**
 - `start_payment_connect(p_restaurant uuid, p_user uuid, p_provider text, p_state_hash text, p_verifier text, p_expires timestamptz)`
 - `take_payment_connect(p_state_hash text, p_user uuid) returns setof payment_connect_states`
-- `save_payment_connection(p_restaurant uuid, p_provider text, p_account text, p_live boolean, p_access text, p_access_expires timestamptz, p_refresh text)`; erro `PAYMENT_PENDING`
+- `save_payment_connection(p_restaurant uuid, p_provider text, p_account text, p_live boolean, p_access text, p_access_expires timestamptz, p_refresh text, p_renew_after timestamptz)`; erro `PAYMENT_PENDING`
 - `disconnect_payments(p_restaurant uuid)` (dono logado); erro `PAYMENT_PENDING`
 - `payment_status(p_restaurant uuid) returns jsonb` (membro logado): `{connected, provider, live, broken, connected_at}`
 - `payment_account(p_provider, p_account)`, `claim_payment_account(..., p_lease_seconds)`, `save_payment_tokens(...)`, `release_payment_account(..., p_renew_after)`, `break_payment_account(..., p_refresh) returns boolean`, `payment_accounts_to_renew(p_limit)`
 - `claim_order_payments(p_limit, p_lease_seconds, p_min_age_seconds, p_restaurant, p_order)`, `find_order_payment(p_provider, p_external_id, p_order)`
-- `record_order_charge(p_order, p_external_id, p_qr, p_expires) returns text`, `fail_order_payment(p_order, p_error)`, `release_order_payment(p_order)`
+- `record_order_charge(p_order, p_external_id, p_qr) returns text`, `fail_order_payment(p_order, p_error, p_refused) returns integer`, `release_order_payment(p_order)`
 - `settle_order_payment(p_order, p_external_id, p_paid_cents) returns text`: `confirmado | pago | divergente | pago_cancelado | repetido`
 - `close_order_payment(p_order, p_reason) returns text`, `use_manual_pix(p_order) returns boolean`
 - `finish_order_refund(p_order, p_ok boolean, p_error text) returns text`
-- `request_order_refund(p_restaurant, p_order)` (membro logado)
+- `resolve_order_pix(p_restaurant, p_order, p_refund)` (membro logado): devolver ou marcar como resolvido
 
 - [ ] Testes: cada linha da tabela do dinheiro no nível do banco; permissões fechadas; contas irmãs dividem token; CRM e cupom ignoram pedido não pago; restaurante sem conexão igual a hoje.
 - [ ] `node scripts/test-payments-db.mjs` e os 12 scripts de `test:database` passam.
@@ -76,8 +77,9 @@
 
 **Produces:**
 - `PaymentProvider`: `authorizeUrl`, `exchange`, `refresh`, `create`, `read`, `cancel`, `refund`
-- `accessToken(account, deps)`, `startConnect`, `finishConnect`
-- `runOrder(orderId, minAge, deps)`, `sweep({restaurant?, deadline}, deps)`, `handleNotice(...)`
+- `startPaymentConnect`, `takePaymentConnect`, `finishPaymentConnect`, `withToken(account, deps, work)`, `renewAccounts(deps)`
+- `syncOrder(orderId, minAgeSeconds, deps)`, `sweepPayments({restaurantId?, minAgeSeconds, budgetMs}, deps)`, `handleNotice(...)`
+- `server.ts`, para as rotas: `syncPayment`, `startCharge`, `sweepOpenPix`
 - `handlePaymentWebhook(url, rawBody, headers, deps): HandlerResult`
 
 - [ ] Testes com o Mercado Pago simulado sobre o banco real em memória (PGlite): pago no prazo, aviso repetido, dois avisos juntos, assinatura inválida, valor diferente, vencido, cancelado antes, pago no instante do cancelamento, devolução, devolução recusada, resposta perdida, 401 com renovação, 401 definitivo, 429 e 5xx, chave fixa de reserva.
