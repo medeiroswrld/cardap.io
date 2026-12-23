@@ -11,7 +11,7 @@ export function PixSettings({ data, save, busy }: { data: Workspace; save: Save;
   const [error, setError] = useState("");
   const pix = data.pix;
   const account = data.payments;
-  const automatic = !!account?.connected && !account.broken && allows(data.plan ?? "profissional", "pix_auto");
+  const automatic = !!account?.available && account.connected && !account.broken && allows(data.plan ?? "profissional", "pix_auto");
   async function submit(values: { pix_key: string; key_type?: PixKeyType; merchant_name: string; merchant_city: string }) {
     try {
       setError("");

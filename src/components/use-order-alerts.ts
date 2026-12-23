@@ -109,7 +109,7 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
   useEffect(() => {
     latest.current = orders;
     if (!orders) return;
-    const ids = newsIds(orders);
+    const ids = newsIds(orders, Date.now());
     if (seen.current === null) {
       seen.current = new Set(ids); // first load is not "new"
       return;

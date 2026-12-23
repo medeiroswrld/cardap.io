@@ -63,7 +63,6 @@ function chargeOf(raw: Obj): Charge {
   return {
     id,
     reference: text(raw.external_reference),
-    account: text(raw.user_id) || null,
     status,
     // A Pix charge is paid whole: its own amount stands in for an answer without the paid one.
     paidCents: status === "paga" || status === "devolvida" ? centsOf(raw.total_paid_amount) ?? centsOf(raw.total_amount) : null,

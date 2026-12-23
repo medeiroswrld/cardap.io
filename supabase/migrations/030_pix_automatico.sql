@@ -93,6 +93,8 @@ do $$ declare t text; begin
   execute format('alter table public.%I enable row level security', t);
   execute format('revoke all on public.%I from public, anon, authenticated', t);
  end loop;
+ -- The customer's screen reads its charge directly; the rest goes through the functions below.
+ execute 'grant select on public.order_payments to service_role';
 end $$;
 
 -- ---------------------------------------------------------------------------
@@ -239,7 +241,9 @@ language sql security definer set search_path=public as $$
  with due as (
   select p.order_id from order_payments p join orders o on o.id=p.order_id
   where o.pix_state in ('criando','pendente','cancelar','devolver')
-   and p.created_at>now()-interval '7 days'
+   -- An unpaid charge is dropped after a week. A cancellation or a refund is owed however old the order
+   -- is, until it has failed for about as long.
+   and (o.pix_state in ('cancelar','devolver') or p.created_at>now()-interval '7 days') and p.attempts<200
    and (p_order is null or p.order_id=p_order)
    and (p_restaurant is null or p.restaurant_id=p_restaurant)
    and (p.lease_until is null or p.lease_until<now())

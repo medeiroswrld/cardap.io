@@ -20,9 +20,10 @@ type PixOrder = { id: string; number: number; status: string; payment_method: st
 // with the fixed key the code is made here and the customer sends the receipt.
 async function pixForCustomer(client: Client, restaurantId: string, order: PixOrder) {
   if (order.payment_method !== "pix") return null;
-  // Read apart from the order: the column only exists after migration 030 (42703 until then).
+  // Read apart from the order: the column only exists after migration 030 (42703 until then). Any other
+  // failure ends the answer: taken for "no automatic Pix", it would show the fixed key next to a live QR.
   const { data: row, error } = await client.from("orders").select("pix_state").eq("id", order.id).maybeSingle();
-  if (error && error.code !== "42703") logFailure(error, "supabase.orders");
+  if (error && error.code !== "42703") throw error;
   const pix_state: PixState | null = row?.pix_state ?? null;
   const waiting = order.status === "aguardando_pagamento";
   if (!waiting && !pixCustomerNote({ status: order.status, pix_state }, "")?.help) return { pix_state };
@@ -56,8 +57,8 @@ async function pixForCustomer(client: Client, restaurantId: string, order: PixOr
             txid: orderTxid(order.number),
           })
         : null,
-    // Counted here: the phone's clock may be wrong.
-    pix_seconds_left: charge.data ? Math.max(0, Math.round((Date.parse(charge.data.expires_at) - Date.now()) / 1000)) : null,
+    // Counted here: the phone's clock may be wrong. Negative: how long ago the time ended.
+    pix_seconds_left: charge.data ? Math.round((Date.parse(charge.data.expires_at) - Date.now()) / 1000) : null,
     pix_whatsapp: !phone ? null : automatic ? pixHelpLink(message) : pixReceiptLink(message),
   };
 }

@@ -26,8 +26,6 @@ export type Charge = {
   id: string;
   /** Our order id, sent when the charge was created. */
   reference: string;
-  /** The account that receives; null when the answer does not say. */
-  account: string | null;
   status: ChargeStatus;
   /** What was paid, in cents; null while nothing was or when the answer does not say. */
   paidCents: number | null;

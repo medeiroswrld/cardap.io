@@ -419,6 +419,18 @@ test("a refused refund goes to the team, which can try again", async () => {
   assert.equal(new Set(keys).size, 2, "a new request after the refusal");
 });
 
+test("a forgotten order cancelled weeks later is still refunded", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  await deliver(o.charge);
+  await db.query("update order_payments set created_at=now()-interval '40 days',expires_at=now()-interval '40 days' where order_id=$1", [o.id]);
+  await cancel(h, o);
+  await sweepPayments({ minAgeSeconds: 45, budgetMs: 30_000 }, deps);
+  assert.deepEqual(await state(o), ["cancelado", "devolvido"]);
+  assert.equal(callsOf("POST", REFUND, o.charge).length, 1);
+});
+
 test("a refund that never gets through is handed to the team after about an hour", async () => {
   const h = await house();
   const o = await charged(h);
@@ -643,7 +655,7 @@ test("confirmed by hand while the QR is open: nobody can pay it twice", async ()
   assert.deepEqual(await history(paid), ["aguardando_pagamento", "recebido"]);
 });
 
-test("an answer about another order or another account is never used", async () => {
+test("an answer about another order is never used", async () => {
   const h = await house();
   const o = await charged(h);
   const other = await charged(h);
@@ -651,9 +663,11 @@ test("an answer about another order or another account is never used", async () 
   mp.next("GET", READ, { status: 200, body: { ...mp.orders.get(other.charge), id: o.charge } });
   assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
   assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  // user_id may be the owner of the application instead of the restaurant (the reference says both), so
+  // it decides nothing: the restaurant's own authorization only reads the restaurant's charges.
   mp.next("GET", READ, { status: 200, body: { ...mp.orders.get(o.charge), status: "processed", status_detail: "accredited", total_paid_amount: "50.00", user_id: "999" } });
-  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
-  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
 });
 
 test("a dispute or a status we do not know concludes nothing", async () => {

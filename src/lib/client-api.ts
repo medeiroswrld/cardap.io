@@ -72,7 +72,7 @@ export const apiErrorMessages: Record<string, string> = {
   CONNECT_CODE_INVALID:
     "O iFood não aceitou este código de autorização. Ele vale 5 minutos e só funciona com o código mais recente, porque cada clique em Conectar iFood cria um novo. Clique em Cancelar e em Conectar iFood para começar de novo.",
   PAYMENT_PENDING:
-    "Há pedidos esperando o Pix agora. Espere terminar (até 30 minutos) e tente de novo.",
+    "Há pedidos esperando o Pix agora. Espere esses pedidos terminarem e tente de novo. Se não param de chegar, pause os pedidos antes.",
   PAYMENT_UNAVAILABLE: "O Mercado Pago não respondeu. Tente de novo em instantes.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",

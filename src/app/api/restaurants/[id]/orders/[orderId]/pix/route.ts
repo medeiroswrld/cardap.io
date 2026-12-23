@@ -45,9 +45,15 @@ async function handlePOST(request: Request, { params }: Context) {
         );
       }
     }
-    const result = action === "resolved" ? "ok" : await syncPayment(orderId, 0);
-    const order = await current();
-    if (action === "check" && result === "unavailable" && pixOpen(order.pix_state)) throw new Error("PAYMENT_UNAVAILABLE");
+    let result = action === "resolved" ? "ok" : await syncPayment(orderId, 0);
+    let order = await current();
+    if (action === "check" && result === "skipped" && pixOpen(order.pix_state)) {
+      // Another server is asking right now (the customer's screen does it too): its answer takes a moment.
+      await new Promise((done) => setTimeout(done, 1500));
+      result = await syncPayment(orderId, 0);
+      order = await current();
+    }
+    if (action === "check" && result !== "ok" && pixOpen(order.pix_state)) throw new Error("PAYMENT_UNAVAILABLE");
     return Response.json(order, { headers: noStore });
   } catch (error) {
     return apiError(error);

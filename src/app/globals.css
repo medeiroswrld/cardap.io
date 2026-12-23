@@ -6558,6 +6558,9 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .board-alerts { display: flex; flex-wrap: wrap; gap: 6px; }
 .delivery-issue { display: grid; gap: 8px; }
 .delivery-issue p { margin: 0; }
+/* How long a Pix has been waiting: the pill wraps inside the card, and the note below does not touch it. */
+.connected-kanban .order-card p.status-pill { white-space: normal; }
+.connected-kanban .order-card p.status-pill + .notice { margin-top: 10px; }
 .dispatch-couriers, .dispatch-others { border: 0; padding: 0; margin: 0; }
 .dispatch-couriers .checkbox-label, .dispatch-others .checkbox-label { min-height: 44px; }
 /* Platform orders (iFood, 99Food) on the board. */

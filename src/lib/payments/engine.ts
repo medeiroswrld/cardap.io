@@ -38,9 +38,10 @@ async function read(provider: PaymentProvider, token: string, p: Recorded): Prom
   return checked(p, await provider.read(token, p.externalId));
 }
 
-// An answer about another order, or received by another account, is never applied.
+// An answer about another order is never applied. (The restaurant's own authorization only reaches the
+// charges of its account, so whose they are needs no check.)
 function checked(p: OrderPayment, charge: Charge): Charge {
-  if (charge.reference !== p.orderId || (charge.account !== null && charge.account !== p.accountId) || (p.externalId !== null && charge.id !== p.externalId))
+  if (charge.reference !== p.orderId || (p.externalId !== null && charge.id !== p.externalId))
     throw new PaymentError("refused", "charge_mismatch");
   return charge;
 }

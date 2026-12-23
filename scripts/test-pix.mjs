@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { loader } from "./lib/ts-loader.mjs";
 
 const pix = loader()("src/lib/pix.ts");
@@ -66,7 +68,14 @@ const { boardNextAction } = load("src/lib/order-board.ts");
 const { newsIds } = load("src/lib/order-alerts.ts");
 const online = load("src/lib/online-order.ts");
 const ALL = ["criando", "pendente", "manual", "pago", "divergente", "pago_cancelado", "cancelar", "cancelado", "devolver", "devolvido", "devolucao_recusada", "resolvido"];
-const order = (status, pix_state) => ({ id: `${status}/${pix_state}`, status, pix_state, fulfillment: "retirada" });
+const NOW = Date.parse("2026-12-23T20:00:00Z");
+const order = (status, pix_state, minutes = 5) => ({
+  id: `${status}/${pix_state}`,
+  status,
+  pix_state,
+  fulfillment: "retirada",
+  created_at: new Date(NOW - minutes * 60_000).toISOString(),
+});
 
 test("an order waiting for its automatic Pix is not news: it chimes when paid or when someone is needed", () => {
   const news = newsIds([
@@ -82,7 +91,7 @@ test("an order waiting for its automatic Pix is not news: it chimes when paid or
     order("recebido", "cancelado"),
     order("cancelado", "pago_cancelado"),
     order("aguardando_aceite", null),
-  ]);
+  ], NOW);
   assert.deepEqual(news, [
     "aguardando_pagamento/null",
     "aguardando_pagamento/undefined",
@@ -154,9 +163,121 @@ test("money that has to come back is always explained, to the team and to the cu
 });
 
 test("a code that never comes is said on the card, with the usual cause", () => {
-  assert.equal(states.pixWaitingNote("pendente", 12), "Confirma sozinho assim que o cliente pagar.");
-  assert.equal(states.pixWaitingNote("criando", 0), "Gerando o código do Pix…");
-  assert.match(states.pixWaitingNote("criando", 1), /chave Pix cadastrada/);
+  const note = (state, minutes) => states.pixWaitingNote(order("aguardando_pagamento", state, minutes), NOW);
+  assert.equal(note("pendente", 12), "Confirma sozinho assim que o cliente pagar.");
+  assert.equal(note("criando", 0), "Gerando o código do Pix…");
+  assert.match(note("criando", 1), /chave Pix cadastrada/);
+});
+
+test("nobody could tell whether it was paid: past its time, the order calls the team", () => {
+  // The routine closes an unpaid order within a minute or two of its 30; later than that, Mercado Pago
+  // stopped answering (or the authorization was lost).
+  const news = (minutes) => newsIds([order("aguardando_pagamento", "pendente", minutes)], NOW).length;
+  assert.deepEqual([0, 29, 32, 33, 600].map(news), [0, 0, 0, 1, 1]);
+  assert.equal(newsIds([order("cancelado", "cancelado", 600)], NOW).length, 0);
+  assert.match(states.pixWaitingNote(order("aguardando_pagamento", "pendente", 33), NOW), /não respondeu.*confirme à mão.*cancele/);
+  assert.match(card({ pix_seconds_left: 0 }), /a confirmação chega em instantes/);
+  assert.match(card({ pix_seconds_left: -181 }), /fale com o restaurante/);
+  for (const left of [0, -181]) assert.doesNotMatch(card({ pix_seconds_left: left }), /Copiar código Pix|Pague R/);
+});
+
+// The card of the customer's page, as the browser first draws it.
+const { PixPayment } = loader({ "@/lib/copy-text": {} })("src/components/pix-payment.tsx");
+const card = (over) =>
+  renderToStaticMarkup(
+    createElement(PixPayment, {
+      order: { ...order("aguardando_pagamento", "pendente"), total_cents: 5000, pix_code: "QR-DO-PEDIDO", pix_seconds_left: 1200, ...over },
+    }),
+  );
+
+test("the customer only reads that it was paid when it was", () => {
+  assert.match(card({}), /Copiar código Pix[\s\S]*QR-DO-PEDIDO/);
+  assert.match(card({ status: "recebido", pix_state: "pago" }), /Pagamento recebido/);
+  // The order was closed between the two reads of the route.
+  for (const pix_state of ["cancelar", "cancelado"]) assert.doesNotMatch(card({ pix_state }), /recebido|cozinha|QR-DO-PEDIDO/, pix_state);
+});
+
+// The real routes over a stand-in database.
+const uuid = (n) => `1a000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const context = { params: Promise.resolve({ id: uuid(1), orderId: uuid(2) }) };
+function database(rows) {
+  const from = (table) => {
+    let columns = "";
+    const chain = { select: (list) => ((columns = list), chain), eq: () => chain, gt: () => chain, maybeSingle: async () => rows[table](columns), single: async () => rows[table](columns) };
+    return chain;
+  };
+  return { from };
+}
+process.env.NEXT_PUBLIC_APP_URL = "https://fomeplay.com.br"; // checkOrigin
+const logger = { logFailure: () => {}, withRequestLogging: (_route, handler) => handler };
+const quiet = { "@/lib/observability/logger": logger, "./observability/logger": logger };
+const found = (data) => ({ data, error: null });
+
+test("a failed read never shows the fixed key on an order with its own QR", async () => {
+  let pixRead;
+  const client = database({
+    guest_sessions: () => found({ id: "s" }),
+    orders: (columns) =>
+      columns === "pix_state"
+        ? pixRead
+        : found({ id: uuid(2), number: 7, status: "aguardando_pagamento", payment_method: "pix", total_cents: 5000, run_id: null, dining_tables: null, order_addresses: null, order_items: [], order_status_events: [] }),
+    order_payments: () => found({ qr_code: "QR-DO-PEDIDO", expires_at: new Date(Date.now() + 600_000).toISOString() }),
+    restaurant_pix: () => found({ pix_key: "chave@casa.com", merchant_name: "Casa", merchant_city: "Curitiba" }),
+    restaurants: () => found({ name: "Casa", phone: "41991314989" }),
+  });
+  const { GET } = loader({
+    "next/headers": { cookies: async () => ({ get: () => ({ value: "guest" }) }) },
+    ...quiet,
+    "@/lib/supabase/server": { serviceClient: () => client },
+    "@/lib/billing-server": {},
+    "@/lib/payments/server": { syncPayment: async () => "ok" },
+    "@/lib/marketplaces/process": {},
+    "@/lib/marketplaces/server": { afterResponse: () => {} },
+  })("src/app/api/restaurants/[id]/orders/[orderId]/route.ts");
+  const ask = async (read) => {
+    pixRead = read;
+    const answer = await GET(new Request("https://fomeplay.com.br/"), context);
+    return { http: answer.status, ...(await answer.json()) };
+  };
+  assert.equal((await ask(found({ pix_state: "pendente" }))).pix_code, "QR-DO-PEDIDO");
+  for (const error of [{ code: "57014", message: "canceling statement due to statement timeout" }, { code: "", message: "TypeError: fetch failed" }]) {
+    const answer = await ask({ data: null, error });
+    assert.ok(answer.http >= 500, "the screen keeps what it has and asks again");
+    assert.equal(answer.pix_code, undefined);
+  }
+  // Before migration 030 the column does not exist, and the fixed key is right.
+  const before = await ask({ data: null, error: { code: "42703", message: "column orders.pix_state does not exist" } });
+  assert.equal(before.http, 200);
+  assert.match(before.pix_code, /chave@casa\.com/);
+});
+
+test("Conferir Pix only says what Mercado Pago answered", async (t) => {
+  t.mock.method(globalThis, "setTimeout", (done) => setImmediate(done));
+  let results = [];
+  let state = "pendente";
+  const { POST } = loader({
+    ...quiet,
+    "@/lib/supabase/server": { requireMember: async () => ({ supabase: database({ orders: () => found({ status: "aguardando_pagamento", pix_state: state }) }) }) },
+    "@/lib/payments/server": {
+      syncPayment: async () => {
+        const result = results.shift();
+        if (result === "paid") state = "pago";
+        return result === "paid" ? "ok" : result;
+      },
+    },
+  })("src/app/api/restaurants/[id]/orders/[orderId]/pix/route.ts");
+  const check = async (...answers) => {
+    results = answers;
+    state = "pendente";
+    const request = new Request("https://fomeplay.com.br/", { method: "POST", headers: { origin: "https://fomeplay.com.br", host: "fomeplay.com.br" }, body: JSON.stringify({ action: "check" }) });
+    return (await POST(request, context)).status;
+  };
+  assert.equal(await check("ok"), 200);
+  assert.equal(await check("unavailable"), 503);
+  // Another server has it (the customer's screen asks too): its answer is a moment away.
+  assert.equal(await check("skipped", "paid"), 200);
+  assert.equal(await check("skipped", "ok"), 200);
+  assert.equal(await check("skipped", "skipped"), 503);
 });
 
 test("help link opens WhatsApp about the order, without asking for a receipt", () => {

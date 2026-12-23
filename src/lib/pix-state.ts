@@ -44,10 +44,21 @@ export function pixUnpaid(order: PixOrder) {
 /** Cancelling an order that was paid returns the money (order_pix_on_close). */
 export const cancelRefunds = (state: Maybe) => state === "pago" || state === "divergente";
 
-/** What the card says while the order waits for its automatic Pix, `minutes` after it was placed. */
-export function pixWaitingNote(state: Maybe, minutes: number) {
-  if (state !== "criando") return "Confirma sozinho assim que o cliente pagar.";
-  return minutes < 1
+type WaitingOrder = PixOrder & { created_at: string };
+const minutesSince = (order: WaitingOrder, now: number) => (now - Date.parse(order.created_at)) / 60_000;
+
+/**
+ * Its 30 minutes are over, and so are the few the routine takes to close it: Mercado Pago stopped
+ * answering or the authorization was lost. It may have been paid, so a person has to look.
+ */
+export const pixStuck = (order: WaitingOrder, now: number) => waitsForPix(order) && minutesSince(order, now) >= 33;
+
+/** What the card says while the order waits for its automatic Pix. */
+export function pixWaitingNote(order: WaitingOrder, now: number) {
+  if (pixStuck(order, now))
+    return "O prazo acabou e o Mercado Pago não respondeu. Veja no app dele se este Pix caiu: se caiu, confirme à mão; se não, cancele o pedido.";
+  if (order.pix_state !== "criando") return "Confirma sozinho assim que o cliente pagar.";
+  return minutesSince(order, now) < 1
     ? "Gerando o código do Pix…"
     : "O Mercado Pago ainda não gerou o código deste Pix. Se repetir, veja se a conta tem uma chave Pix cadastrada.";
 }

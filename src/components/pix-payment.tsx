@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { copyText } from "@/lib/copy-text";
 import { money } from "@/lib/utils";
-import { pixCustomerNote, waitsForPix } from "@/lib/pix-state";
+import { pixCustomerNote, pixPaid, waitsForPix } from "@/lib/pix-state";
 import type { RealOrder } from "@/lib/connected-types";
 
 // Whoever orders on the phone pays on it: the copy button comes first, the QR is for a second device.
@@ -43,6 +43,8 @@ function PixCode({ code }: { code: string }) {
 // The provider usually answers before this screen opens; after this long, something went wrong.
 const SLOW_SECONDS = 20;
 const PIX_SECONDS = 30 * 60;
+// A last payment is confirmed (or the order closed) within a minute or two of the end of its time.
+const LATE_SECONDS = 180;
 
 function timeLeft(seconds: number) {
   return seconds < 60 ? "menos de 1 minuto" : `${Math.floor(seconds / 60)} min`;
@@ -53,10 +55,21 @@ function AutomaticPix({ order }: { order: RealOrder }) {
   const left = order.pix_seconds_left ?? null;
   const note = pixCustomerNote(order, money(order.total_cents));
   if (note) return <p role="status">{note.text}</p>;
-  if (!waitsForPix(order)) return <p role="status">Pagamento recebido. Seu pedido já vai para a cozinha.</p>;
-  if (left === 0)
+  // The order changed while this answer was being made: the next one, seconds from now, says it all.
+  if (!waitsForPix(order))
     return (
-      <p role="status">O tempo para pagar acabou. Se você já pagou, aguarde: a confirmação chega em instantes.</p>
+      <p role="status">
+        {pixPaid(order.pix_state) ? "Pagamento recebido. Seu pedido já vai para a cozinha." : "Atualizando o seu pedido…"}
+      </p>
+    );
+  if (left !== null && left <= 0)
+    return (
+      <p role="status">
+        O tempo para pagar acabou. Se você já pagou,{" "}
+        {left > -LATE_SECONDS
+          ? "aguarde: a confirmação chega em instantes."
+          : "fale com o restaurante: ele confere o Pix e libera o pedido."}
+      </p>
     );
   if (!order.pix_code)
     return (
@@ -79,14 +92,15 @@ function AutomaticPix({ order }: { order: RealOrder }) {
 }
 
 export function PixPayment({ order }: { order: RealOrder }) {
+  // Nothing to pay any more once it was paid (with another amount) or the time is over.
+  const payable = waitsForPix(order) && (order.pix_seconds_left ?? 1) > 0;
   if (order.pix_state && order.pix_state !== "manual")
     return (
       <section className="pix-payment" aria-label="Pagamento por Pix">
-        {/* Nothing to pay any more once it was paid (with another amount) or the time is over. */}
         <h3>
-          {waitsForPix(order) && order.pix_seconds_left !== 0 ? "Pague " : "Pix de "}
+          {payable ? "Pague " : "Pix de "}
           {money(order.total_cents)}
-          {waitsForPix(order) && order.pix_seconds_left !== 0 && " no Pix"}
+          {payable && " no Pix"}
         </h3>
         <AutomaticPix order={order} />
         {order.pix_whatsapp && (

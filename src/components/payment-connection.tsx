@@ -9,7 +9,8 @@ import { Button } from "./ui/button";
 const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", string> = {
   conectado: "Mercado Pago conectado. Faça um pedido pequeno no Pix para conferir: ele se confirma sozinho.",
   recusado: "O Mercado Pago não aceitou a autorização. Conecte de novo.",
-  andamento: "Há pedidos esperando o Pix na conta atual. Espere terminar (até 30 minutos) e conecte a outra conta.",
+  andamento:
+    "Há pedidos esperando o Pix na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
   teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
   cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
   expirado: "O prazo para conectar acabou. Comece de novo.",
@@ -63,7 +64,7 @@ export function PaymentConnection({
   const disconnect = () => {
     const after = hasKey
       ? "Os próximos pedidos com Pix usam a sua chave e a equipe confirma cada um."
-      : "O cardápio deixa de oferecer o Pix.";
+      : "No cardápio, o Pix volta a ser pago na entrega ou na retirada.";
     if (!window.confirm(`Desconectar o Mercado Pago? ${after}`)) return;
     void run(async () => {
       await requestJson(endpoint, {}, "DELETE");
@@ -81,7 +82,14 @@ export function PaymentConnection({
             <strong>Mercado Pago</strong> · {payments.broken ? "Desconectado" : "Conectado"}
             {payments.live === false && " (conta de teste)"}
           </p>
-          {payments.broken ? (
+          {!payments.available ? (
+            <p className="notice">
+              O Pix que se confirma sozinho está desligado no momento.{" "}
+              {hasKey
+                ? "Os pedidos novos usam a chave Pix abaixo e a equipe confirma cada um."
+                : "Cadastre a chave Pix abaixo para continuar recebendo, com a equipe confirmando cada pagamento."}
+            </p>
+          ) : payments.broken ? (
             <p role="alert" className="form-error">
               O Mercado Pago não aceita mais a autorização do restaurante. Conecte de novo para o Pix voltar a se
               confirmar sozinho.

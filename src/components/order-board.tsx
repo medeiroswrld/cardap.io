@@ -42,7 +42,7 @@ import {
   type PlatformNotice,
 } from "@/lib/order-board";
 import type { Plan } from "@/lib/plans";
-import { cancelRefunds, pixTeamNote, pixWaitingNote, waitsForPix, type PixState } from "@/lib/pix-state";
+import { cancelRefunds, pixStuck, pixTeamNote, pixWaitingNote, waitsForPix, type PixState } from "@/lib/pix-state";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
 import { benefitLine, changeToBring, documentLabel, needsDeliveryCode, readOrderInfo } from "@/lib/marketplaces/info";
@@ -354,6 +354,7 @@ export function OrderBoard({
                         ? staffPaymentLabel(order.payment_method, order.order_status_events, order.pix_state)
                         : "";
                   const autoPix = waitsForPix(order);
+                  const stuckPix = pixStuck(order, Date.now());
                   const pixNote = pixTeamNote(order, money(order.total_cents));
                   const toBring = changeToBring(order.change_for_cents, info?.cashDueCents ?? order.total_cents);
                   return (
@@ -417,8 +418,8 @@ export function OrderBoard({
                         </p>
                       )}
                       {autoPix && (
-                        <p role="status">
-                          {pixAnswers[order.id] || pixWaitingNote(order.pix_state, minutesWaiting(order.created_at, Date.now()))}
+                        <p role="status" className={stuckPix ? "notice" : undefined}>
+                          {pixAnswers[order.id] || pixWaitingNote(order, Date.now())}
                         </p>
                       )}
                       {pixNote && (
@@ -723,7 +724,7 @@ export function OrderBoard({
                               {acting === `pix:${order.id}` ? "Conferindo…" : "Conferir Pix"}
                             </Button>
                           )}
-                          {autoPix && pixAnswers[order.id] && (
+                          {autoPix && (pixAnswers[order.id] || stuckPix) && (
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}

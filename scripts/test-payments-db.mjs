@@ -447,6 +447,35 @@ await ok("work is taken once at a time, with waits that grow after failures", as
   await close(order.id);
 });
 
+await ok("a refund or a cancellation is owed however old the order is, an unpaid charge only for a week", async () => {
+  const aged = async (id, days) => {
+    await root();
+    await db.query("update order_payments set created_at=now()-make_interval(days=>$2) where order_id=$1", [id, days]);
+  };
+  const claimed = async (id) => (await claim({ order: id })).map((row) => row.pix_state);
+  const paid = await charged();
+  await settle(paid.id, paid.charge);
+  await aged(paid.id, 40);
+  await advance(staff, paid.id, "recebido", "cancelado", "Pedido esquecido");
+  assert.deepEqual(await claimed(paid.id), ["devolver"]);
+  await refunded(paid.id, true);
+  const waiting = await charged();
+  await aged(waiting.id, 6);
+  assert.deepEqual(await claimed(waiting.id), ["pendente"]);
+  await aged(waiting.id, 8);
+  await root();
+  await db.query("update order_payments set lease_until=null,checked_at=null where order_id=$1", [waiting.id]);
+  assert.deepEqual(await claimed(waiting.id), []);
+  await advance(staff, waiting.id, "aguardando_pagamento", "cancelado", "Cliente sumiu");
+  await root();
+  await db.query("update order_payments set attempts=200 where order_id=$1", [waiting.id]);
+  assert.deepEqual(await claimed(waiting.id), [], "not for ever: about a week of failures");
+  await root();
+  await db.query("update order_payments set attempts=199 where order_id=$1", [waiting.id]);
+  assert.deepEqual(await claimed(waiting.id), ["cancelar"]);
+  await close(waiting.id);
+});
+
 await ok("while the customer has no code yet, the next try comes sooner", async () => {
   const order = await place();
   assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);
