@@ -18,7 +18,7 @@ export const FOUNDER_SLOTS = 10;
 
 export type Feature =
   | "crm" | "reviews" | "coupons" | "lapsed" | "results" | "metrics" | "origin"
-  | "finance" | "upsell" | "theme_full" | "courier_tracking" | "marketplace_orders";
+  | "finance" | "upsell" | "theme_full" | "courier_tracking" | "marketplace_orders" | "pix_auto";
 
 // Minimum plan for each feature. Everything else is available from Essencial.
 export const FEATURES: Record<Feature, SellablePlan> = {
@@ -34,6 +34,7 @@ export const FEATURES: Record<Feature, SellablePlan> = {
   theme_full: "profissional",
   courier_tracking: "profissional",
   marketplace_orders: "profissional",
+  pix_auto: "profissional", // also enforced by restaurant_pix_enabled and place_guest_order (030)
 };
 const PAGE_FEATURE: Partial<Record<PageKey, Feature>> = {
   contatos: "crm",

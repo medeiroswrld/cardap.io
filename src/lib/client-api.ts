@@ -71,6 +71,9 @@ export const apiErrorMessages: Record<string, string> = {
   CONNECT_EXPIRED: "O código do iFood expirou. Clique em Conectar iFood e comece de novo.",
   CONNECT_CODE_INVALID:
     "O iFood não aceitou este código de autorização. Ele vale 5 minutos e só funciona com o código mais recente, porque cada clique em Conectar iFood cria um novo. Clique em Cancelar e em Conectar iFood para começar de novo.",
+  PAYMENT_PENDING:
+    "Há pedidos esperando o Pix agora. Espere terminar (até 30 minutos) e tente de novo.",
+  PAYMENT_UNAVAILABLE: "O Mercado Pago não respondeu. Tente de novo em instantes.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",
 };

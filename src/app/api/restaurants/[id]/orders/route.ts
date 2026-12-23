@@ -7,6 +7,7 @@ import { serviceClient } from "@/lib/supabase/server";
 import { readBilling } from "@/lib/billing-server";
 import { gateOrder } from "@/lib/plans";
 import { orderPayload } from "@/lib/order-payload";
+import { startCharge } from "@/lib/payments/server";
 import { apiError, checkOrigin, hash, noStore } from "@/lib/server-security";
 async function handlePOST(
   request: Request,
@@ -50,6 +51,8 @@ async function handlePOST(
         },
       );
     }
+    // Automatic Pix (migration 030): the order is placed whatever the provider answers.
+    if (data?.pix_auto) await startCharge(data.id);
     return Response.json({ order: data }, { status: 201, headers: noStore });
   } catch (error) {
     return apiError(error);
@@ -60,3 +63,6 @@ export const POST = withRequestLogging(
   "/api/restaurants/[id]/orders",
   handlePOST,
 );
+
+// The charge goes on being created after the response.
+export const maxDuration = 60;

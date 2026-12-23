@@ -315,6 +315,7 @@ await ok("cancelled before the payment: the charge is still to be cancelled at t
   assert.deepEqual(await state(order.id), ["cancelado", "cancelar"]);
   const [claimed] = await claim({ order: order.id });
   assert.deepEqual([claimed.pix_state, claimed.order_status, claimed.external_id], ["cancelar", "cancelado", order.charge]);
+  assert.equal(claimed.order_number, order.number);
   assert.equal(await close(order.id), "cancelado");
   assert.deepEqual(await state(order.id), ["cancelado", "cancelado"]);
   assert.equal((await one("select cancellation_reason from orders where id=$1", [order.id])).cancellation_reason, "Acabou o pão");
@@ -433,6 +434,8 @@ await ok("work is taken once at a time, with waits that grow after failures", as
   assert.equal((await server("select fail_order_payment($1,'timeout') as r", [order.id])).r, 1);
   assert.equal((await payment(order.id)).key_round, 0, "same key after a lost answer");
   assert.equal((await claim({ restaurant: a })).length, 0, "waits after a failure");
+  await db.query("update order_payments set checked_at=now()-interval '10 seconds' where order_id=$1", [order.id]);
+  assert.equal((await claim({ order: order.id, age: 5 })).length, 0, "the customer's screen waits too");
   await db.query("update order_payments set checked_at=now()-interval '31 seconds' where order_id=$1", [order.id]);
   assert.equal((await claim({ restaurant: b })).length, 0);
   assert.equal((await claim({ restaurant: a })).length, 1);

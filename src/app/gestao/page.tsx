@@ -5,7 +5,7 @@ export const dynamic = "force-dynamic";
 export default async function Page({
   searchParams,
 }: {
-  searchParams: Promise<{ pagamento?: string | string[] }>;
+  searchParams: Promise<{ pagamento?: string | string[]; pix?: string | string[] }>;
 }) {
   if (!isConfigured()) redirect("/login");
   const client = await serverClient();
@@ -30,12 +30,11 @@ export default async function Page({
         </Link>
       </main>
     );
-  // Keep the "?pagamento=documento" notice that the subscription form sends along.
-  const { pagamento } = await searchParams;
-  if (members?.length)
-    redirect(
-      `/gestao/${members[0].restaurant_id}${pagamento === "documento" ? "?pagamento=documento" : ""}`,
-    );
+  // Keep the notice that the subscription form or the payment account's callback sends along.
+  const { pagamento, pix } = await searchParams;
+  const notice =
+    pagamento === "documento" ? "?pagamento=documento" : pix === "expirado" || pix === "erro" ? `?pix=${pix}` : "";
+  if (members?.length) redirect(`/gestao/${members[0].restaurant_id}${notice}`);
   // No restaurant yet: accounts are created by the subscription form.
   redirect("/assinar");
 }

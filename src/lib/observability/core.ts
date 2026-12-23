@@ -37,6 +37,7 @@ export const operations = [
   "cloudflare.status",
   "video.sync",
   "marketplace.sync",
+  "payments.sync",
   "next.render",
   "next.proxy",
   "next.startup",
@@ -118,6 +119,8 @@ export const errorCodes = [
   "DELIVERY_CODE_REQUIRED",
   "CONNECT_EXPIRED",
   "CONNECT_CODE_INVALID",
+  "PAYMENT_PENDING",
+  "PAYMENT_UNAVAILABLE",
   "PAYLOAD_TOO_LARGE",
   "23505",
   "42501",
@@ -161,6 +164,8 @@ const routes = new Set([
   "/api/cron/marketplaces-reconcile",
   "/api/cron/marketplaces-poll",
   "/api/marketplaces/[channel]/webhook",
+  "/api/payments/mercadopago/callback",
+  "/api/payments/mercadopago/webhook",
   ...[
     "catalog",
     "workspace",
@@ -201,6 +206,8 @@ const routes = new Set([
     "marketplaces",
     "marketplaces/connect",
     "orders/[orderId]/platform",
+    "orders/[orderId]/pix",
+    "payments",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);
 export function safeAction(method: string, route: string) {
@@ -282,12 +289,13 @@ export function errorStatus(code: ErrorCode) {
       "STORE_IN_USE",
       "MARKETPLACE_REJECTED",
       "PLATFORM_ORDER_ACTION",
+      "PAYMENT_PENDING",
     ].includes(code)
   )
     return 409;
   if (code === "PAYLOAD_TOO_LARGE") return 413;
   if (code === "ASAAS_REJECTED") return 502;
-  if (code === "MARKETPLACE_UNAVAILABLE") return 503;
+  if (code === "MARKETPLACE_UNAVAILABLE" || code === "PAYMENT_UNAVAILABLE") return 503;
   if (["UNAUTHORIZED", "GUEST_SESSION_EXPIRED", "COURIER_TOKEN_INVALID"].includes(code))
     return 401;
   if (

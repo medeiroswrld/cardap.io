@@ -1,4 +1,5 @@
 // Order lifecycle per fulfillment. Mirrors advance_order in migration 014.
+import { pixPaid, type PixState } from "./pix-state";
 export type Fulfillment = "mesa" | "retirada" | "entrega";
 export type OrderStatus =
   | "aguardando_pagamento"
@@ -69,11 +70,11 @@ export function paymentLabel(method: PaymentMethod, pixOnline: boolean) {
 }
 
 // What the team reads on the board, the ticket and WhatsApp. Pix through the menu is only paid once
-// it was confirmed: the order left aguardando_pagamento for recebido.
-export function staffPaymentLabel(method: PaymentMethod, events: { status: string }[] = []) {
+// it was confirmed: the order left aguardando_pagamento for recebido, or its automatic Pix (pix) says so.
+export function staffPaymentLabel(method: PaymentMethod, events: { status: string }[] = [], pix?: PixState | null) {
   const reached = (status: OrderStatus) => events.some((e) => e.status === status);
   if (method !== "pix" || !reached("aguardando_pagamento")) return paymentNames[method];
-  if (reached("recebido")) return "Pix (pago pelo cardápio)";
+  if (reached("recebido") || pixPaid(pix)) return "Pix (pago pelo cardápio)";
   return reached("cancelado") ? "Pix (não pago)" : "Pix (aguardando pagamento)";
 }
 

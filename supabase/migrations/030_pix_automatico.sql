@@ -30,9 +30,9 @@ alter table public.orders add constraint orders_pix_state_check check (pix_state
  'devolucao_recusada', -- the provider refused the refund
  'resolvido'           -- the team settled it with the customer outside the system
 ));
--- What the server still has to do or check.
+-- What the server still has to do or check, and the money the restaurant still has to settle.
 create index if not exists orders_pix_open on public.orders(restaurant_id)
- where pix_state in ('criando','pendente','cancelar','devolver');
+ where pix_state in ('criando','pendente','cancelar','devolver','pago_cancelado','devolucao_recusada');
 
 create table if not exists public.payment_connections (
  restaurant_id uuid primary key references public.restaurants(id) on delete cascade,
@@ -231,9 +231,10 @@ create trigger order_pix_on_close before update of status on public.orders
  for each row when (new.pix_state is not null) execute function public.order_pix_on_close();
 
 -- Takes the charges that need a call to the provider, one server at a time (lease). p_order: just that
--- one; p_restaurant: an open board; neither: every restaurant (failed ones wait longer each time).
+-- one (p_min_age_seconds 0: now); p_restaurant: an open board; neither: every restaurant. A charge whose
+-- last calls failed waits longer each time.
 create or replace function public.claim_order_payments(p_limit integer,p_lease_seconds integer,p_min_age_seconds integer,p_restaurant uuid default null,p_order uuid default null)
-returns table(order_id uuid,restaurant_id uuid,provider text,account_id text,external_id text,amount_cents integer,expires_at timestamptz,key_round integer,attempts integer,pix_state text,order_status text)
+returns table(order_id uuid,order_number bigint,restaurant_id uuid,provider text,account_id text,external_id text,amount_cents integer,expires_at timestamptz,key_round integer,attempts integer,pix_state text,order_status text)
 language sql security definer set search_path=public as $$
  with due as (
   select p.order_id from order_payments p join orders o on o.id=p.order_id
@@ -243,22 +244,24 @@ language sql security definer set search_path=public as $$
    and (p_restaurant is null or p.restaurant_id=p_restaurant)
    and (p.lease_until is null or p.lease_until<now())
    and (p.checked_at is null or p.checked_at<=now()-make_interval(secs=>greatest(coalesce(p_min_age_seconds,0),
-     case when p_order is null and p.attempts>0 then least(3600,(15*power(2,least(p.attempts,8)))::integer) else 0 end)))
+     case when p.attempts=0 or (p_order is not null and coalesce(p_min_age_seconds,0)=0) then 0
+      when p_order is not null then least(120,15*p.attempts)
+      else least(3600,(15*power(2,least(p.attempts,8)))::integer) end)))
   order by p.checked_at nulls first
   limit greatest(coalesce(p_limit,1),1)
   for update of p skip locked
  )
  update order_payments p set lease_until=now()+make_interval(secs=>greatest(coalesce(p_lease_seconds,30),1)),checked_at=now()
  from due,orders o where p.order_id=due.order_id and o.id=p.order_id
- returning p.order_id,p.restaurant_id,p.provider,p.account_id,p.external_id,p.amount_cents,p.expires_at,p.key_round,p.attempts,o.pix_state,o.status
+ returning p.order_id,o.number,p.restaurant_id,p.provider,p.account_id,p.external_id,p.amount_cents,p.expires_at,p.key_round,p.attempts,o.pix_state,o.status
 $$;
 
 -- The charge a notice talks about: by its id at the provider or, when the notice outran our own record
 -- of the new charge, by the order it carries. Any state: a late payment still counts.
 create or replace function public.find_order_payment(p_provider text,p_external_id text,p_order uuid default null)
-returns table(order_id uuid,restaurant_id uuid,provider text,account_id text,external_id text,amount_cents integer,expires_at timestamptz,key_round integer,attempts integer,pix_state text,order_status text)
+returns table(order_id uuid,order_number bigint,restaurant_id uuid,provider text,account_id text,external_id text,amount_cents integer,expires_at timestamptz,key_round integer,attempts integer,pix_state text,order_status text)
 language sql stable security definer set search_path=public as $$
- select p.order_id,p.restaurant_id,p.provider,p.account_id,p.external_id,p.amount_cents,p.expires_at,p.key_round,p.attempts,o.pix_state,o.status
+ select p.order_id,o.number,p.restaurant_id,p.provider,p.account_id,p.external_id,p.amount_cents,p.expires_at,p.key_round,p.attempts,o.pix_state,o.status
  from order_payments p join orders o on o.id=p.order_id
  where p.provider=p_provider and (p.external_id=p_external_id or (p.order_id=p_order and p.external_id is null))
  limit 1

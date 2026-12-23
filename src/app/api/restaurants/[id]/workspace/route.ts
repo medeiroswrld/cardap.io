@@ -10,12 +10,18 @@ import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
 import { syncRestaurant } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
+import { mercadoPagoAvailable } from "@/lib/payments/mercadopago";
+import { sweepOpenPix } from "@/lib/payments/server";
+import { PIX_PROBLEMS, pixOpen } from "@/lib/pix-state";
 // external_payload holds only { orderType } (024); kept narrow here too, for rows stored before that.
 function withPlatformType<T extends object>(order: T): T {
   const raw = (order as { external_payload?: unknown }).external_payload as { orderType?: unknown } | null | undefined;
   if (!raw) return order;
   return { ...order, external_payload: typeof raw.orderType === "string" ? { orderType: raw.orderType } : null };
 }
+
+// Migration 030 not applied yet: payment_status or orders.pix_state is missing.
+const beforePix = (error: { code?: string }) => ["PGRST202", "42703"].includes(error.code ?? "");
 
 async function handleGET(
   _request: Request,
@@ -39,6 +45,8 @@ async function handleGET(
       optionLinks,
       zones,
       marketplaceStatus,
+      paymentStatus,
+      pixProblems,
     ] = await Promise.all([
       supabase.from("restaurants").select("*").eq("id", id).single(),
       supabase
@@ -86,6 +94,16 @@ async function handleGET(
         .order("position"),
       // iFood/99Food links for the board notices ([] without a link).
       supabase.rpc("marketplace_status", { p_restaurant: id }),
+      // The restaurant's payment account and the Pix still to be settled with a customer, whatever the
+      // age of the order: its card may no longer be among the 200 above.
+      supabase.rpc("payment_status", { p_restaurant: id }),
+      supabase
+        .from("orders")
+        .select("id,number,total_cents,pix_state")
+        .eq("restaurant_id", id)
+        .in("pix_state", PIX_PROBLEMS)
+        .order("created_at")
+        .limit(20),
     ]);
     if (
       [
@@ -122,7 +140,7 @@ async function handleGET(
           .select("id", { count: "exact", head: true })
           .eq("restaurant_id", id)
           .eq("customer_phone", order.customer_phone)
-          .not("status", "in", "(recusado,cancelado)")
+          .not("status", "in", "(recusado,cancelado,aguardando_pagamento)")
           .lt("created_at", order.created_at);
         if (error) throw new Error("DATABASE_ERROR");
         order.first_order = count === 0;
@@ -228,6 +246,13 @@ async function handleGET(
     // The link status is optional here: a failed read must not break the board.
     if (marketplaceStatus.error)
       logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
+    // The automatic Pix is optional here too, and does not exist before migration 030.
+    for (const { error } of [paymentStatus, pixProblems])
+      if (error && !beforePix(error))
+        logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
+    // Same reason as for the platforms, below: an open Pix never depends on the cron alone.
+    if ((orders.data || []).some((o) => pixOpen(o.pix_state)))
+      afterResponse(() => sweepOpenPix({ restaurantId: id, minAgeSeconds: 30, budgetMs: 10_000 }));
     // An open board doubles as the sync trigger for its own restaurant, after the response, so
     // confirming platform orders never depends on the Supabase cron alone: due auto-accepts, due
     // outbound actions, then the reconcile. SQL claims keep it cheap and idempotent across boards
@@ -251,6 +276,8 @@ async function handleGET(
         zones: zones.data,
         orders: (orders.data || []).map((order) => withPlatformType(withCourierRun(order))),
         marketplace_status: marketplaceStatus.error ? [] : (marketplaceStatus.data ?? []),
+        ...(paymentStatus.error ? {} : { payments: { available: mercadoPagoAvailable(process.env), ...paymentStatus.data } }),
+        pix_problems: pixProblems.data ?? [],
         metrics,
         photoMetrics,
         feedback,
@@ -269,3 +296,6 @@ export const GET = withRequestLogging(
   "/api/restaurants/[id]/workspace",
   handleGET,
 );
+
+// The platform and Pix syncs run after the response.
+export const maxDuration = 60;

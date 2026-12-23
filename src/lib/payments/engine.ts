@@ -1,0 +1,215 @@
+/**
+ * What happens to the money of an automatic Pix. The situation lives in orders.pix_state and changes
+ * only in the functions of migration 030, which lock the order; here the provider is asked and its
+ * answer applied. The new order, the customer's screen, the board, the one-minute routine and the
+ * provider's notices all come through here: whichever is first wins, the others find nothing to do.
+ * - Amount and status come from a read made with the restaurant's own authorization, never from a notice.
+ * - An unpaid order is only closed once the provider says nobody can pay its charge any more, so money
+ *   that lands at the last second is never lost.
+ * - When the provider does not create the charge, the order goes on with the fixed key, if there is one.
+ */
+import { isTestRestaurant, renewAccounts, withToken } from "./connection";
+import { PaymentError } from "./types";
+import type { Charge, OrderPayment, PaymentDeps, PaymentErrorKind, PaymentProvider } from "./types";
+
+// Longer than any single step: up to five provider calls of 6 s and a wait for a renewal.
+const LEASE_SECONDS = 45;
+// The customer is looking at the screen: after three failures the fixed key takes over.
+const CREATE_ATTEMPTS = 3;
+// About an hour of growing waits (claim_order_payments); then the team is asked to settle it.
+const REFUND_ATTEMPTS = 8;
+const BATCH = 5;
+const MAX_ROUNDS = 10;
+
+// Shown to the customer and on the board as the reason of the cancelled order.
+const UNPAID = "Pix não pago em 30 minutos";
+const NOT_CREATED = "O Pix não pôde ser gerado";
+const ENDED = "O Pix foi encerrado antes do pagamento";
+const RETURNED = "O Pix foi devolvido";
+
+/** skipped: nothing to do now, or another server is on it. unavailable: the call failed and will be tried again. */
+export type SyncResult = "ok" | "unavailable" | "skipped";
+
+type Recorded = OrderPayment & { externalId: string };
+
+const is = (error: unknown, ...kinds: PaymentErrorKind[]): error is PaymentError => error instanceof PaymentError && kinds.includes(error.kind);
+
+async function read(provider: PaymentProvider, token: string, p: Recorded): Promise<Charge> {
+  return checked(p, await provider.read(token, p.externalId));
+}
+
+// An answer about another order, or received by another account, is never applied.
+function checked(p: OrderPayment, charge: Charge): Charge {
+  if (charge.reference !== p.orderId || (charge.account !== null && charge.account !== p.accountId) || (p.externalId !== null && charge.id !== p.externalId))
+    throw new PaymentError("refused", "charge_mismatch");
+  return charge;
+}
+
+// Nobody should pay it any more: the time is over, or the order was cancelled or confirmed by hand.
+const over = (p: OrderPayment, deps: PaymentDeps) =>
+  p.state === "cancelar" || p.orderStatus !== "aguardando_pagamento" || deps.now() >= p.expiresAt;
+
+const open = (charge: Charge) => charge.status === "aberta" || charge.status === "indefinida";
+
+async function apply(p: OrderPayment, charge: Charge, deps: PaymentDeps): Promise<void> {
+  const { store } = deps;
+  if (charge.status === "paga") {
+    if (charge.paidCents === null) throw new PaymentError("temporary", "amount_missing");
+    await store.settle(p.orderId, charge.id, charge.paidCents);
+  } else if (charge.status === "devolvida") {
+    // Returned before we ever saw it paid (the restaurant did it in its own app): the order stops here.
+    if (p.state === "criando" || p.state === "pendente") await store.close(p.orderId, RETURNED);
+    await store.settle(p.orderId, charge.id, charge.paidCents || p.amountCents);
+    await store.finishRefund(p.orderId, true);
+  } else if (charge.status === "encerrada") {
+    await store.close(p.orderId, deps.now() >= p.expiresAt ? UNPAID : ENDED);
+  }
+}
+
+// Closes the charge at the provider first. If it was paid, expired or cancelled at that very moment, what
+// the provider says now decides.
+async function cancelCharge(p: Recorded, charge: Charge, deps: PaymentDeps): Promise<Charge> {
+  return withToken(p, deps, async (provider, token) => {
+    try {
+      await provider.cancel(token, p.externalId, `${p.orderId}-cancelar-${p.keyRound}-${p.attempts}`);
+      return { ...charge, status: "encerrada" as const };
+    } catch (error) {
+      if (!is(error, "conflict", "refused")) throw error;
+      const now = await read(provider, token, p);
+      if (open(now)) throw new PaymentError("temporary", error.reason);
+      return now;
+    }
+  });
+}
+
+async function conclude(p: Recorded, charge: Charge, deps: PaymentDeps): Promise<void> {
+  if (!open(charge)) return apply(p, charge, deps);
+  if (over(p, deps)) return apply(p, await cancelCharge(p, charge, deps), deps);
+}
+
+async function create(p: OrderPayment, deps: PaymentDeps): Promise<void> {
+  const charge = checked(
+    p,
+    await withToken(p, deps, (provider, token) =>
+      provider.create(token, {
+        orderId: p.orderId,
+        orderNumber: p.orderNumber,
+        amountCents: p.amountCents,
+        key: `${p.orderId}-criar-${p.keyRound}`,
+        test: isTestRestaurant(p.restaurantId, deps.env),
+      }),
+    ),
+  );
+  await recorded(p, charge, deps);
+}
+
+async function recorded(p: OrderPayment, charge: Charge, deps: PaymentDeps): Promise<void> {
+  const state = await deps.store.record(p.orderId, charge.id, charge.qr);
+  // A notice may already have settled it, or the team cancelled the order meanwhile.
+  if (state === "criando" || state === "pendente" || state === "cancelar") await conclude({ ...p, externalId: charge.id, state }, charge, deps);
+}
+
+async function refund(p: Recorded, deps: PaymentDeps): Promise<void> {
+  await withToken(p, deps, async (provider, token) => {
+    if ((await read(provider, token, p)).status === "devolvida") return;
+    try {
+      await provider.refund(token, p.externalId, `${p.orderId}-devolver-${p.keyRound}`);
+    } catch (error) {
+      if (!is(error, "conflict", "refused")) throw error;
+      // Returned meanwhile, by hand or by a call whose answer was lost?
+      if ((await read(provider, token, p)).status === "devolvida") return;
+      const underway = error.reason === "order_refund_already_in_process" || error.reason === "idempotency_key_already_used";
+      throw new PaymentError(underway ? "temporary" : "refused", error.reason);
+    }
+  });
+  await deps.store.finishRefund(p.orderId, true);
+}
+
+async function step(p: OrderPayment, deps: PaymentDeps): Promise<void> {
+  if (p.externalId === null) {
+    // The charge does not exist (or we never heard of it, so the customer never saw its QR).
+    if (p.state === "criando" && !over(p, deps)) return create(p, deps);
+    return deps.store.close(p.orderId, NOT_CREATED);
+  }
+  const charge = { ...p, externalId: p.externalId };
+  if (p.state === "devolver") return refund(charge, deps);
+  const now = await withToken(p, deps, (provider, token) => read(provider, token, charge));
+  if (p.state === "criando" && now.qr) return recorded(p, now, deps);
+  return conclude(charge, now, deps);
+}
+
+async function failed(p: OrderPayment, error: PaymentError, deps: PaymentDeps): Promise<void> {
+  const { store } = deps;
+  const lost = error.kind === "auth";
+  const refused = error.kind === "refused";
+  // A creation the provider answered is asked again as a new request: a second charge would be harmless,
+  // since only the recorded one is ever shown. An unanswered one repeats the same request.
+  const attempts = await store.fail(p.orderId, error.reason, p.state === "criando" ? error.reason !== "no_answer" : refused);
+  if (p.state === "criando" && (lost || refused || attempts >= CREATE_ATTEMPTS)) await store.useFixedKey(p.orderId);
+  // Nobody can check it any more, and its time is over: the QR no longer works.
+  if (p.state === "cancelar" && lost && deps.now() >= p.expiresAt) await store.close(p.orderId, UNPAID);
+  if (p.state === "devolver" && (lost || refused || attempts >= REFUND_ATTEMPTS)) await store.finishRefund(p.orderId, false, error.reason);
+}
+
+async function run(p: OrderPayment, deps: PaymentDeps): Promise<"ok" | "unavailable"> {
+  try {
+    await step(p, deps);
+  } catch (error) {
+    await failed(p, error instanceof PaymentError ? error : new PaymentError("temporary", "internal"), deps);
+    if (!(error instanceof PaymentError)) throw error;
+    return "unavailable";
+  }
+  await deps.store.release(p.orderId);
+  return "ok";
+}
+
+/** Takes one order's Pix a step further. `minAgeSeconds`: not if it was checked more recently than that. */
+export async function syncOrder(orderId: string, minAgeSeconds: number, deps: PaymentDeps): Promise<SyncResult> {
+  const [payment] = await deps.store.claim({ limit: 1, leaseSeconds: LEASE_SECONDS, minAgeSeconds, orderId });
+  return payment ? run(payment, deps) : "skipped";
+}
+
+/**
+ * Every open Pix (of one restaurant, or of all) not checked in the last `minAgeSeconds`: the safety net
+ * for lost notices and for calls that failed. Without a restaurant it also renews authorizations.
+ */
+export async function sweepPayments(
+  input: { restaurantId?: string; minAgeSeconds: number; budgetMs: number },
+  deps: PaymentDeps,
+): Promise<{ checked: number; failed: number }> {
+  const deadline = deps.now() + input.budgetMs;
+  const total = { checked: 0, failed: 0 };
+  const errors: unknown[] = [];
+  for (let round = 0; round < MAX_ROUNDS && deps.now() < deadline; round++) {
+    const batch = await deps.store.claim({
+      limit: BATCH,
+      leaseSeconds: LEASE_SECONDS,
+      minAgeSeconds: Math.max(input.minAgeSeconds, 10),
+      restaurantId: input.restaurantId,
+    });
+    if (batch.length === 0) break;
+    const results = await Promise.allSettled(batch.map((p) => run(p, deps)));
+    total.checked += results.length;
+    for (const result of results) {
+      if (result.status === "fulfilled" && result.value === "ok") continue;
+      total.failed++;
+      if (result.status === "rejected") errors.push(result.reason);
+    }
+  }
+  if (!input.restaurantId && deps.now() < deadline) await renewAccounts(deps);
+  // One order's own fault never stops the others; it is still reported.
+  if (errors.length > 0) throw errors[0];
+  return total;
+}
+
+/**
+ * The provider says something changed in a charge. `orderHint` (from the unsigned part of the notice)
+ * only helps to find a charge we have not recorded yet; the read confirms whose it is.
+ */
+export async function handleNotice(externalId: string, orderHint: string | undefined, deps: PaymentDeps): Promise<void> {
+  const p = await deps.store.find("mercadopago", externalId, orderHint);
+  if (!p || p.state === "devolvido") return;
+  const charge = await withToken(p, deps, (provider, token) => read(provider, token, { ...p, externalId: p.externalId ?? externalId }));
+  if (p.externalId === null) await deps.store.record(p.orderId, charge.id, charge.qr);
+  if (!open(charge)) await apply(p, charge, deps);
+}

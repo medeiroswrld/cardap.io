@@ -54,18 +54,23 @@ export function pixPayload(input: {
 const brl = (cents: number) =>
   (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
-export function pixReceiptLink(input: {
-  phone: string;
-  number: number;
-  totalCents: number;
-  restaurantName: string;
-}) {
-  let digits = input.phone.replace(/\D/g, "");
+function whatsappLink(phone: string, text: string) {
+  let digits = phone.replace(/\D/g, "");
   if (digits.length === 10 || digits.length === 11) digits = "55" + digits;
   else if (!(digits.startsWith("55") && (digits.length === 12 || digits.length === 13)))
     return null;
-  const text = `Olá! Pedido #${input.number} no ${input.restaurantName}. Segue o comprovante do Pix de ${brl(input.totalCents)}.`;
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
+}
+
+type PixMessage = { phone: string; number: number; totalCents: number; restaurantName: string };
+
+export function pixReceiptLink({ phone, number, totalCents, restaurantName }: PixMessage) {
+  return whatsappLink(phone, `Olá! Pedido #${number} no ${restaurantName}. Segue o comprovante do Pix de ${brl(totalCents)}.`);
+}
+
+// An automatic Pix needs no receipt: the customer only writes when something went wrong.
+export function pixHelpLink({ phone, number, totalCents, restaurantName }: PixMessage) {
+  return whatsappLink(phone, `Olá! Preciso de ajuda com o Pix de ${brl(totalCents)} do pedido #${number} no ${restaurantName}.`);
 }
 
 export type PixKeyType = "cpf" | "cnpj" | "telefone" | "email" | "aleatoria";

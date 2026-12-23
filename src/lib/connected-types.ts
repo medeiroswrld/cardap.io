@@ -2,6 +2,7 @@ import type { Category, Product, Settings } from "./types";
 import type { MenuTheme } from "./menu-theme";
 import { isRestaurantOpen, openingMessage, weeklyHours } from "./opening-hours";
 import type { Fulfillment, OrderStatus, PaymentMethod } from "./order-flow";
+import type { PixState } from "./pix-state";
 export type RestaurantRow = {
   id: string;
   name: string;
@@ -162,7 +163,11 @@ export type RealOrder = {
   } | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
+  // Automatic Pix (migration 030); null or absent: none.
+  pix_state?: PixState | null;
+  // Customer tracking only: what to pay, how long the automatic Pix still lasts and who to call.
   pix_code?: string | null;
+  pix_seconds_left?: number | null;
   pix_whatsapp?: string | null;
   restaurant_name?: string;
   dining_tables: { number: number } | null;
@@ -217,6 +222,16 @@ export type Workspace = {
   tables: TableRow[];
   zones: DeliveryZone[];
   orders: RealOrder[];
+  // The restaurant's payment account (automatic Pix). available: this server can connect one.
+  payments?: {
+    available: boolean;
+    connected: boolean;
+    broken?: boolean;
+    live?: boolean;
+    connected_at?: string;
+  };
+  // Pix paid after the order was cancelled, or whose refund was refused: settled by the team.
+  pix_problems?: { id: string; number: number; total_cents: number; pix_state: PixState }[];
   // iFood/99Food links of the restaurant (empty without a link).
   marketplace_status?: import("./order-board").MarketplaceLink[];
   // Owner only; empty for operations staff.

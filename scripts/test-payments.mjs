@@ -1,0 +1,731 @@
+// The automatic Pix on the server, end to end: the real TypeScript (src/lib/payments) over the real SQL
+// (migration 030, in memory) with a stand-in for Mercado Pago. Nothing here calls a real service.
+// Each row of the money table of docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md is here.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { loader } from "./lib/ts-loader.mjs";
+import { createTestDatabase } from "./lib/test-db.mjs";
+import { rpcClient } from "./lib/pglite-rpc.mjs";
+import { fakeMercadoPago } from "./lib/fake-mercadopago.mjs";
+
+const load = loader();
+const { startPaymentConnect, takePaymentConnect, finishPaymentConnect } = load("src/lib/payments/connection.ts");
+const { syncOrder, sweepPayments } = load("src/lib/payments/engine.ts");
+const { handlePaymentWebhook } = load("src/lib/payments/http.ts");
+const { createPaymentStore } = load("src/lib/payments/store.ts");
+const { mercadoPagoAvailable } = load("src/lib/payments/mercadopago.ts");
+
+const db = await createTestDatabase();
+const mp = fakeMercadoPago();
+const deps = {
+  fetch: mp.fetch,
+  env: { ...mp.keys, NEXT_PUBLIC_APP_URL: "https://fomeplay.com.br" },
+  now: () => Date.now(),
+  store: createPaymentStore(rpcClient(db)),
+  sleep: () => new Promise((resolve) => setTimeout(resolve, 40)),
+};
+
+const one = async (sql, params) => (await db.query(sql, params)).rows[0];
+const allDay = JSON.stringify(Array.from({ length: 7 }, (_, day) => ({ day, open: "00:00", close: "23:59:59" })));
+let serial = 0;
+
+// A restaurant of its own for each test, so accounts and charges never mix.
+async function house({ key = true, connected = true } = {}) {
+  const n = String(++serial).padStart(12, "0");
+  const h = {
+    id: `1a000000-0000-4000-8000-${n}`,
+    owner: `2a000000-0000-4000-8000-${n}`,
+    product: `4a000000-0000-4000-8000-${n}`,
+    account: String(700000 + serial),
+  };
+  const category = `3a000000-0000-4000-8000-${n}`;
+  await db.query("insert into auth.users values($1)", [h.owner]);
+  await db.query(
+    "insert into restaurants(id,name,slug,accepting_orders,opening_hours,pickup_enabled,delivery_enabled,auto_accept_orders) values($1,'Casa',$2,true,$3,true,true,false)",
+    [h.id, "casa-" + serial, allDay],
+  );
+  await db.query("insert into restaurant_members values($1,$2,'owner')", [h.id, h.owner]);
+  await db.query("update restaurant_billing set plan='profissional',status='ativo' where restaurant_id=$1", [h.id]);
+  await db.query("insert into categories(id,restaurant_id,name) values($1,$2,'Lanches')", [category, h.id]);
+  await db.query("insert into products(id,restaurant_id,category_id,name,price_cents,published) values($1,$2,$3,'Burger',2500,true)", [h.product, h.id, category]);
+  if (key) await db.query("insert into restaurant_pix(restaurant_id,pix_key,merchant_name,merchant_city) values($1,'chave@casa.com','Casa','Curitiba')", [h.id]);
+  if (connected) assert.equal(await connect(h), "conectado");
+  return h;
+}
+async function connect(h, { account = h.account, code } = {}) {
+  const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
+  const pending = await takePaymentConnect(new URL(url).searchParams.get("state"), h.owner, deps);
+  return finishPaymentConnect(pending, code ?? mp.authorize(account, url), deps);
+}
+// A pickup order of R$ 50,00 paid by Pix on the menu.
+async function order(h) {
+  const token = String(++serial + 50000).padStart(64, "0");
+  await db.query("insert into guest_sessions(restaurant_id,token_hash,expires_at) values($1,$2,now()+interval '1 hour')", [h.id, token]);
+  const payload = {
+    name: "Cliente Teste",
+    phone: "11988887777",
+    marketing_consent: false,
+    fulfillment: "retirada",
+    payment_method: "pix",
+    items: [{ product_id: h.product, quantity: 2, expected_price: 2500, note: "" }],
+  };
+  return (await one("select place_guest_order($1,$2,$3,$4) as r", [h.id, token, crypto.randomUUID(), JSON.stringify(payload)])).r;
+}
+// An order whose QR is already on the customer's screen.
+async function charged(h) {
+  const o = await order(h);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  const [charge] = mp.chargeOf(o.id);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  return { ...o, charge: charge.id };
+}
+async function state(o) {
+  const row = await one("select status,pix_state from orders where id=$1", [o.id]);
+  return [row.status, row.pix_state];
+}
+const payment = (o) => one("select * from order_payments where order_id=$1", [o.id]);
+const reason = async (o) => (await one("select cancellation_reason from orders where id=$1", [o.id])).cancellation_reason;
+const history = async (o) => (await db.query("select status from order_status_events where order_id=$1 order by created_at", [o.id])).rows.map((r) => r.status);
+const overdue = (o) => db.query("update order_payments set expires_at=now()-interval '1 second' where order_id=$1", [o.id]);
+// The team, on the board.
+async function team(h, sql, params) {
+  await db.query("select set_config('request.jwt.claim.sub',$1,false)", [h.owner]);
+  await db.exec("set role authenticated");
+  try {
+    return await one(sql, params);
+  } finally {
+    await db.exec("reset role");
+  }
+}
+const advance = (h, o, from, to, why = null) => team(h, "select advance_order($1,$2,$3,$4,$5,null) as r", [h.id, o.id, from, to, why]);
+const cancel = async (h, o) => advance(h, o, (await state(o))[0], "cancelado", "Acabou o pão");
+const resolve = (h, o, refund) => team(h, "select resolve_order_pix($1,$2,$3)", [h.id, o.id, refund]);
+const status = async (h) => (await team(h, "select payment_status($1) as r", [h.id])).r;
+
+async function deliver(id, options) {
+  const n = mp.notice(id, options);
+  return handlePaymentWebhook(n.url, n.body, n.headers, deps);
+}
+const CREATE = /^\/v1\/orders$/;
+const READ = /^\/v1\/orders\/ORD/;
+const CANCEL = /\/cancel$/;
+const REFUND = /\/refund$/;
+const callsOf = (method, path, id = "") => mp.calls.filter((c) => c.method === method && path.test(c.path) && c.path.includes(id));
+
+test("the owner connects on Mercado Pago's own page: one use, only that person, tokens sealed", async () => {
+  const h = await house({ connected: false });
+  const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
+  const link = new URL(url);
+  const query = Object.fromEntries(link.searchParams);
+  assert.equal(link.origin + link.pathname, "https://auth.mercadopago.com/authorization");
+  assert.equal(query.client_id, "app-1");
+  assert.equal(query.response_type, "code");
+  assert.equal(query.platform_id, "mp");
+  assert.equal(query.redirect_uri, "https://fomeplay.com.br/api/payments/mercadopago/callback");
+  assert.equal(query.code_challenge_method, "S256");
+  assert.match(query.state, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(query.code_challenge, /^[A-Za-z0-9_-]{43}$/);
+  const kept = await one("select * from payment_connect_states where restaurant_id=$1", [h.id]);
+  assert.ok(!JSON.stringify(kept).includes(query.state), "the database keeps only the state's hash");
+  assert.match(kept.verifier, /^[A-Za-z0-9_-]{43,128}$/);
+
+  const stranger = "2a000000-0000-4000-8000-00000000dead";
+  assert.equal(await takePaymentConnect(query.state, stranger, deps), null);
+  const pending = await takePaymentConnect(query.state, h.owner, deps);
+  assert.equal(pending.restaurantId, h.id);
+  assert.equal(await takePaymentConnect(query.state, h.owner, deps), null, "single use");
+  assert.equal(await finishPaymentConnect(pending, mp.authorize(h.account, url), deps), "conectado");
+  const saved = await one("select * from payment_connections where restaurant_id=$1", [h.id]);
+  assert.equal(saved.account_id, h.account);
+  assert.equal(saved.live_mode, true);
+  assert.ok(saved.access_token.startsWith("v1.") && saved.refresh_token.startsWith("v1."));
+  assert.ok(!/APP_USR|TG-/.test(saved.access_token + saved.refresh_token));
+  const days = (date) => Math.round((date - Date.now()) / 86400000);
+  assert.deepEqual([days(saved.access_expires_at), days(saved.renew_after)], [180, 150]);
+  assert.deepEqual([(await status(h)).connected, (await status(h)).broken], [true, false]);
+});
+
+test("a refused code, a denied authorization and an unknown return never connect", async () => {
+  const h = await house({ connected: false });
+  assert.equal(await connect(h, { code: "TG-made-up" }), "recusado");
+  assert.equal(await takePaymentConnect("x".repeat(43), h.owner, deps), null);
+  assert.equal(await takePaymentConnect("", h.owner, deps), null);
+  assert.equal((await status(h)).connected, false);
+  mp.next("POST", /oauth/, "timeout");
+  await assert.rejects(() => connect(h), /PAYMENT_UNAVAILABLE/);
+  assert.equal((await status(h)).connected, false);
+});
+
+test("only the test restaurant connects a test account, and it tests with the documented data", async () => {
+  const h = await house({ connected: false });
+  // A real restaurant whose authorization came back in test mode.
+  const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
+  const pending = await takePaymentConnect(new URL(url).searchParams.get("state"), h.owner, deps);
+  mp.next("POST", /oauth/, { status: 200, body: mp.grant(h.account, false).body });
+  assert.equal(await finishPaymentConnect(pending, "TG-any", deps), "teste");
+  assert.equal((await status(h)).connected, false);
+
+  deps.env.MERCADOPAGO_TEST_RESTAURANT = h.id;
+  try {
+    assert.equal(await connect(h), "conectado");
+    assert.equal(mp.calls.at(-1).body.test_token, "true");
+    assert.equal((await status(h)).live, false);
+    const o = await charged(h);
+    const sent = callsOf("POST", CREATE).at(-1).body;
+    assert.match(sent.payer.email, /@testuser\.com$/);
+    assert.equal(sent.payer.first_name, "APRO");
+    assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  } finally {
+    delete deps.env.MERCADOPAGO_TEST_RESTAURANT;
+  }
+});
+
+test("paid in time: the order confirms itself, and a repeated notice changes nothing", async () => {
+  const h = await house();
+  const o = await order(h);
+  assert.equal(o.pix_auto, true);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "criando"]);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+
+  const sent = callsOf("POST", CREATE).at(-1);
+  assert.deepEqual(sent.body, {
+    type: "online",
+    processing_mode: "automatic",
+    external_reference: o.id,
+    total_amount: "50.00",
+    description: `Pedido ${o.number}`,
+    payer: { email: `pedido-${o.id.slice(0, 8)}@fomeplay.com.br` },
+    transactions: { payments: [{ amount: "50.00", payment_method: { id: "pix", type: "bank_transfer" }, expiration_time: "PT31M" }] },
+  });
+  assert.ok(sent.key.startsWith(o.id));
+  const [charge] = mp.chargeOf(o.id);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal((await payment(o)).qr_code, charge.qr);
+
+  // Checking while nobody paid concludes nothing.
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  mp.pay(charge.id);
+  for (let i = 0; i < 3; i++) assert.equal((await deliver(charge.id)).status, 200);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+  assert.deepEqual(await history(o), ["aguardando_pagamento", "recebido"]);
+  // The amount comes from the provider's own record (50.00), never from the notice (0.01).
+  assert.equal((await payment(o)).paid_cents, 5000);
+  assert.equal(await syncOrder(o.id, 0, deps), "skipped");
+});
+
+test("two notices and a check at the same time confirm once", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  const results = await Promise.all([deliver(o.charge), deliver(o.charge), syncOrder(o.id, 0, deps)]);
+  assert.deepEqual([results[0].status, results[1].status], [200, 200]);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+  assert.deepEqual(await history(o), ["aguardando_pagamento", "recebido"]);
+});
+
+test("without any notice, the check finds the payment", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  await sweepPayments({ restaurantId: h.id, minAgeSeconds: 45, budgetMs: 30_000 }, deps);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"], "checked a moment ago");
+  await db.query("update order_payments set checked_at=now()-interval '1 minute' where order_id=$1", [o.id]);
+  assert.deepEqual(await sweepPayments({ restaurantId: h.id, minAgeSeconds: 45, budgetMs: 30_000 }, deps), { checked: 1, failed: 0 });
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+});
+
+test("a notice with a bad signature is refused before anything is read", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  const before = mp.calls.length;
+  assert.equal((await deliver(o.charge, { secret: "someone-else" })).status, 401);
+  const good = mp.notice(o.charge);
+  const other = await charged(h);
+  const seen = mp.calls.length;
+  // A valid signature does not serve another charge, another moment or another request.
+  assert.equal((await handlePaymentWebhook(good.url.replace(o.charge, other.charge), good.body, good.headers, deps)).status, 401);
+  for (const broken of [
+    {},
+    { "x-signature": "ts=1,v1=" },
+    { "x-signature": "v1=" + "a".repeat(64) },
+    { "x-signature": "ts=1,v1=zz" },
+    { "x-signature": good.headers.get("x-signature").replace("ts=", "ts=9"), "x-request-id": good.headers.get("x-request-id") },
+    { "x-signature": good.headers.get("x-signature"), "x-request-id": "another" },
+  ])
+    assert.equal((await handlePaymentWebhook(good.url, good.body, new Headers(broken), deps)).status, 401, JSON.stringify(broken));
+  assert.equal((await handlePaymentWebhook(good.url.split("?")[0], good.body, good.headers, deps)).status, 401);
+  // Without the secret on the server, nothing passes.
+  assert.equal((await handlePaymentWebhook(good.url, good.body, good.headers, { ...deps, env: { ...deps.env, MERCADOPAGO_WEBHOOK_SECRET: "" } })).status, 401);
+  assert.equal(mp.calls.length, seen);
+  assert.ok(seen > before);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal((await handlePaymentWebhook(good.url, good.body, good.headers, deps)).status, 200);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+});
+
+test("notices about other things are acknowledged and ignored; an oversized one is refused", async () => {
+  const h = await house();
+  const o = await charged(h);
+  const before = mp.calls.length;
+  assert.equal((await deliver(o.charge, { type: "payment" })).status, 200);
+  assert.equal((await deliver("ORD01NOTOURS")).status, 200);
+  assert.equal(mp.calls.length, before);
+  const n = mp.notice(o.charge);
+  assert.equal((await handlePaymentWebhook(n.url, "x".repeat(300_000), n.headers, deps)).status, 413);
+  // The body is only a hint: without a readable one, the signed id is enough.
+  mp.pay(o.charge);
+  assert.equal((await handlePaymentWebhook(n.url, "not json", n.headers, deps)).status, 200);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+});
+
+test("a notice that cannot be checked now is asked again", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  mp.next("GET", READ, "timeout");
+  await assert.rejects(() => deliver(o.charge), /PAYMENT_UNAVAILABLE/);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal((await deliver(o.charge)).status, 200);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+});
+
+test("another amount is never confirmed: it waits for a person", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge, "49.99");
+  assert.equal((await deliver(o.charge)).status, 200);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "divergente"]);
+  assert.equal((await payment(o)).paid_cents, 4999);
+  // The team cancels: the money goes back.
+  await cancel(h, o);
+  assert.deepEqual(await state(o), ["cancelado", "devolver"]);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "devolvido"]);
+  assert.equal(mp.orders.get(o.charge).status, "refunded");
+});
+
+test("nobody paid in 30 minutes: the charge is closed there first, then the order here", async () => {
+  const h = await house();
+  const o = await charged(h);
+  await overdue(o);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(mp.orders.get(o.charge).status, "canceled");
+  assert.deepEqual(await state(o), ["cancelado", "cancelado"]);
+  assert.equal(await reason(o), "Pix não pago em 30 minutos");
+
+  const expired = await charged(h);
+  mp.expire(expired.charge);
+  assert.equal((await deliver(expired.charge)).status, 200);
+  assert.deepEqual(await state(expired), ["cancelado", "cancelado"]);
+});
+
+test("paid in the very last second: the payment wins over the deadline", async () => {
+  const h = await house();
+  const o = await charged(h);
+  await overdue(o);
+  mp.next("GET", READ, "then", () => mp.pay(o.charge));
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(callsOf("POST", CANCEL, o.charge).length, 1);
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+});
+
+test("cancelled before paying: the QR stops working", async () => {
+  const h = await house();
+  const o = await charged(h);
+  await cancel(h, o);
+  assert.deepEqual(await state(o), ["cancelado", "cancelar"]);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(mp.orders.get(o.charge).status, "canceled");
+  assert.deepEqual(await state(o), ["cancelado", "cancelado"]);
+  assert.equal(await reason(o), "Acabou o pão");
+
+  // Cancelled before the charge existed: nothing is created.
+  const early = await order(h);
+  await cancel(h, early);
+  assert.equal(await syncOrder(early.id, 0, deps), "ok");
+  assert.deepEqual(await state(early), ["cancelado", "cancelado"]);
+  assert.equal(mp.chargeOf(early.id).length, 0);
+});
+
+test("cancelled while the charge was being created: it is closed there too", async () => {
+  const h = await house();
+  const o = await order(h);
+  mp.next("POST", CREATE, "then", () => cancel(h, o));
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(mp.chargeOf(o.id)[0].status, "canceled");
+  assert.deepEqual(await state(o), ["cancelado", "cancelado"]);
+});
+
+test("paid at the instant of the cancellation: the money stays on the board and can go back", async () => {
+  const h = await house();
+  const o = await charged(h);
+  await cancel(h, o);
+  mp.next("GET", READ, "then", () => mp.pay(o.charge));
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "pago_cancelado"]);
+  await resolve(h, o, true);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "devolvido"]);
+
+  // A payment that lands after everything was closed.
+  const late = await charged(h);
+  await overdue(late);
+  await syncOrder(late.id, 0, deps);
+  mp.set(late.charge, "processed", "accredited");
+  mp.pay(late.charge);
+  assert.equal((await deliver(late.charge)).status, 200);
+  assert.deepEqual(await state(late), ["cancelado", "pago_cancelado"]);
+  await resolve(h, late, false);
+  assert.deepEqual(await state(late), ["cancelado", "resolvido"]);
+});
+
+test("cancelled after paying: refunded once, even when the answer is lost", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  await deliver(o.charge);
+  await cancel(h, o);
+  assert.deepEqual(await state(o), ["cancelado", "devolver"]);
+  mp.next("POST", REFUND, "timeout");
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["cancelado", "devolver"]);
+  mp.next("POST", REFUND, "lost");
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "devolvido"]);
+  const keys = callsOf("POST", REFUND, o.charge).map((c) => c.key);
+  assert.equal(keys.length, 2, "once refunded, it is not asked again");
+  assert.equal(new Set(keys).size, 1, "the same request, never a second refund");
+  assert.ok((await payment(o)).refunded_at);
+});
+
+test("a refused refund goes to the team, which can try again", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  await deliver(o.charge);
+  await cancel(h, o);
+  mp.next("POST", REFUND, mp.refusal(400, "insufficient_balance"));
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["cancelado", "devolucao_recusada"]);
+  assert.equal((await payment(o)).last_error, "insufficient_balance");
+  await resolve(h, o, true);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "devolvido"]);
+  const keys = callsOf("POST", REFUND, o.charge).map((c) => c.key);
+  assert.equal(new Set(keys).size, 2, "a new request after the refusal");
+});
+
+test("a refund that never gets through is handed to the team after about an hour", async () => {
+  const h = await house();
+  const o = await charged(h);
+  mp.pay(o.charge);
+  await deliver(o.charge);
+  await cancel(h, o);
+  let tries = 0;
+  while ((await state(o))[1] === "devolver" && tries < 20) {
+    mp.next("POST", REFUND, mp.refusal(500, "internal_error"));
+    await syncOrder(o.id, 0, deps);
+    tries++;
+  }
+  assert.equal(tries, 8);
+  assert.deepEqual(await state(o), ["cancelado", "devolucao_recusada"]);
+});
+
+test("refunded by the restaurant in Mercado Pago's own app", async () => {
+  const h = await house();
+  const paid = await charged(h);
+  mp.pay(paid.charge);
+  await deliver(paid.charge);
+  mp.refundOutside(paid.charge);
+  assert.equal((await deliver(paid.charge)).status, 200);
+  assert.deepEqual(await state(paid), ["recebido", "devolvido"], "the order in progress is the restaurant's call");
+  assert.equal((await deliver(paid.charge)).status, 200);
+
+  // Cancelled here and refunded there by hand: no second refund.
+  const both = await charged(h);
+  mp.pay(both.charge);
+  await deliver(both.charge);
+  await cancel(h, both);
+  mp.refundOutside(both.charge);
+  assert.equal(await syncOrder(both.id, 0, deps), "ok");
+  assert.deepEqual(await state(both), ["cancelado", "devolvido"]);
+  assert.equal(callsOf("POST", REFUND, both.charge).length, 0);
+
+  // Paid and returned before we heard of either: that order does not go to the kitchen.
+  const unseen = await charged(h);
+  mp.pay(unseen.charge);
+  mp.refundOutside(unseen.charge);
+  assert.equal((await deliver(unseen.charge)).status, 200);
+  assert.deepEqual(await state(unseen), ["cancelado", "devolvido"]);
+});
+
+test("a lost answer when creating never makes a second charge", async () => {
+  const h = await house();
+  const o = await order(h);
+  mp.next("POST", CREATE, "lost");
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "criando"]);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(mp.chargeOf(o.id).length, 1);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  // The same key was used with another request (a deploy in between): the charge is found by the order.
+  const again = await order(h);
+  mp.next("POST", CREATE, "lost");
+  await syncOrder(again.id, 0, deps);
+  mp.next("POST", CREATE, mp.refusal(409, "idempotency_key_already_used"));
+  assert.equal(await syncOrder(again.id, 0, deps), "ok");
+  assert.equal(mp.chargeOf(again.id).length, 1);
+  assert.equal((await payment(again)).external_id, mp.chargeOf(again.id)[0].id);
+});
+
+test("a charge created without its QR gets it on the next check", async () => {
+  const h = await house();
+  const o = await order(h);
+  mp.lag();
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  const [charge] = mp.chargeOf(o.id);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "criando"]);
+  assert.equal((await payment(o)).external_id, charge.id);
+  mp.ready(charge.id);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal((await payment(o)).qr_code, mp.orders.get(charge.id).qr);
+  assert.equal(callsOf("POST", CREATE).filter((c) => c.body.external_reference === o.id).length, 1);
+});
+
+test("a notice that arrives before we recorded the charge still counts", async () => {
+  const h = await house();
+  const o = await order(h);
+  mp.next("POST", CREATE, "then", async () => {
+    const [charge] = mp.chargeOf(o.id);
+    mp.pay(charge.id);
+    assert.equal((await deliver(charge.id)).status, 200);
+    assert.deepEqual(await state(o), ["recebido", "pago"]);
+  });
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["recebido", "pago"]);
+  assert.equal(callsOf("POST", CANCEL, mp.chargeOf(o.id)[0].id).length, 0);
+});
+
+test("when Mercado Pago fails, the customer pays with the fixed key and the restaurant confirms", async () => {
+  const h = await house();
+  const refused = await order(h);
+  mp.next("POST", CREATE, mp.refusal(400, "invalid_profile_status"));
+  assert.equal(await syncOrder(refused.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(refused), ["aguardando_pagamento", "manual"], "a refusal does not wait");
+
+  for (const failure of ["timeout", mp.refusal(429, "local_rate_limited"), mp.refusal(500, "internal_error"), mp.refusal(423, "locked")]) {
+    const o = await order(h);
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(await state(o), ["aguardando_pagamento", "criando"]);
+      mp.next("POST", CREATE, failure);
+      assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+    }
+    assert.deepEqual(await state(o), ["aguardando_pagamento", "manual"]);
+    await advance(h, o, "aguardando_pagamento", "recebido");
+    assert.deepEqual(await state(o), ["recebido", "manual"]);
+  }
+});
+
+test("without a fixed key it keeps trying until the 30 minutes end", async () => {
+  const h = await house({ key: false });
+  const o = await order(h);
+  for (let i = 0; i < 4; i++) {
+    mp.next("POST", CREATE, mp.refusal(500, "internal_error"));
+    assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  }
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "criando"]);
+  assert.equal((await payment(o)).last_error, "internal_error");
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  const never = await order(h);
+  mp.next("POST", CREATE, mp.refusal(400, "pix_key_missing"));
+  await syncOrder(never.id, 0, deps);
+  await overdue(never);
+  const before = mp.calls.length;
+  assert.equal(await syncOrder(never.id, 0, deps), "ok");
+  assert.equal(mp.calls.length, before);
+  assert.deepEqual(await state(never), ["cancelado", "cancelado"]);
+  assert.equal(await reason(never), "O Pix não pôde ser gerado");
+});
+
+test("an expired authorization is renewed once and the call goes on", async () => {
+  const h = await house();
+  const orders = [await order(h), await order(h), await order(h)];
+  mp.expireAccess(h.account);
+  const renewals = () => mp.calls.filter((c) => c.path === "/oauth/token" && c.body.grant_type === "refresh_token").length;
+  const before = renewals();
+  assert.deepEqual(await Promise.all(orders.map((o) => syncOrder(o.id, 0, deps))), ["ok", "ok", "ok"]);
+  assert.equal(renewals() - before, 1);
+  for (const o of orders) assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  // Past its own date it is renewed before the call, not after a refusal.
+  await db.query("update payment_connections set access_expires_at=now()-interval '1 minute' where account_id=$1", [h.account]);
+  const o = await order(h);
+  const from = mp.calls.length;
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(mp.calls.slice(from).map((c) => c.path), ["/oauth/token", "/v1/orders"]);
+});
+
+test("an authorization taken back stops the automatic Pix and asks to connect again", async () => {
+  const h = await house();
+  const open = await charged(h);
+  const fresh = await order(h);
+  const paid = await charged(h);
+  mp.pay(paid.charge);
+  await deliver(paid.charge);
+  await cancel(h, paid);
+  mp.revoke(h.account);
+  assert.equal(await syncOrder(fresh.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(fresh), ["aguardando_pagamento", "manual"], "the fixed key takes over");
+  assert.equal((await status(h)).broken, true);
+  // A new order goes straight to the fixed key.
+  const next = await order(h);
+  assert.equal(next.pix_auto, false);
+  // The refund cannot be made by us any more: the team sees it.
+  assert.equal(await syncOrder(paid.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(paid), ["cancelado", "devolucao_recusada"]);
+  // An open charge nobody can check stays for a person to decide, even past its time.
+  await overdue(open);
+  assert.equal(await syncOrder(open.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(open), ["aguardando_pagamento", "pendente"]);
+  // Cancelled: with its time over nobody can pay it any more.
+  await cancel(h, open);
+  assert.equal(await syncOrder(open.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(open), ["cancelado", "cancelado"]);
+
+  assert.equal(await connect(h), "conectado");
+  assert.equal((await status(h)).broken, false);
+  assert.equal((await order(h)).pix_auto, true);
+});
+
+test("our own keys failing never disconnects a restaurant", async () => {
+  const h = await house();
+  mp.expireAccess(h.account);
+  const o = await order(h);
+  const wrong = { ...deps, env: { ...deps.env, MERCADOPAGO_CLIENT_ID: "someone-else" } };
+  assert.equal(await syncOrder(o.id, 0, wrong), "unavailable");
+  assert.equal((await status(h)).broken, false);
+  const none = { ...deps, env: { ...deps.env, MERCADOPAGO_CLIENT_SECRET: "" } };
+  assert.equal(mercadoPagoAvailable(none.env), false);
+  assert.equal(await syncOrder(o.id, 0, none), "unavailable");
+  assert.equal((await status(h)).broken, false);
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+});
+
+test("confirmed by hand while the QR is open: nobody can pay it twice", async () => {
+  const h = await house();
+  const o = await charged(h);
+  await advance(h, o, "aguardando_pagamento", "recebido");
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.equal(mp.orders.get(o.charge).status, "canceled");
+  assert.deepEqual(await state(o), ["recebido", "cancelado"]);
+
+  // The customer had really paid: it is only marked as paid.
+  const paid = await charged(h);
+  await advance(h, paid, "aguardando_pagamento", "recebido");
+  mp.pay(paid.charge);
+  assert.equal(await syncOrder(paid.id, 0, deps), "ok");
+  assert.deepEqual(await state(paid), ["recebido", "pago"]);
+  assert.deepEqual(await history(paid), ["aguardando_pagamento", "recebido"]);
+});
+
+test("an answer about another order or another account is never used", async () => {
+  const h = await house();
+  const o = await charged(h);
+  const other = await charged(h);
+  mp.pay(other.charge);
+  mp.next("GET", READ, { status: 200, body: { ...mp.orders.get(other.charge), id: o.charge } });
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  mp.next("GET", READ, { status: 200, body: { ...mp.orders.get(o.charge), status: "processed", status_detail: "accredited", total_paid_amount: "50.00", user_id: "999" } });
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+});
+
+test("a dispute or a status we do not know concludes nothing", async () => {
+  const h = await house();
+  const o = await charged(h);
+  for (const [status, detail] of [["charged_back", "in_process"], ["charged_back", "settled"], ["something_new", "whatever"]]) {
+    mp.set(o.charge, status, detail);
+    assert.equal(await syncOrder(o.id, 0, deps), "ok");
+    assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  }
+  await overdue(o);
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"], "a person decides");
+});
+
+test("the routine goes on when one order fails, and stops when its time is over", async () => {
+  const h = await house();
+  const orders = [];
+  for (let i = 0; i < 7; i++) orders.push(await order(h));
+  mp.next("POST", CREATE, "timeout");
+  assert.deepEqual(await sweepPayments({ restaurantId: h.id, minAgeSeconds: 45, budgetMs: 30_000 }, deps), { checked: 7, failed: 1 });
+  const states = (await Promise.all(orders.map(state))).map(([, pix]) => pix).sort();
+  assert.deepEqual(states, ["criando", ...Array(6).fill("pendente")]);
+  const late = await order(h);
+  assert.deepEqual(await sweepPayments({ restaurantId: h.id, minAgeSeconds: 45, budgetMs: 0 }, deps), { checked: 0, failed: 0 });
+  assert.deepEqual(await state(late), ["aguardando_pagamento", "criando"]);
+});
+
+test("authorizations are renewed a month ahead by the routine", async () => {
+  const h = await house();
+  await db.query("update payment_connections set renew_after=now()+interval '1 day'");
+  await db.query("update payment_connections set renew_after=now()-interval '1 minute' where restaurant_id=$1", [h.id]);
+  const before = await one("select access_token from payment_connections where restaurant_id=$1", [h.id]);
+  mp.next("POST", /oauth/, "timeout");
+  await sweepPayments({ minAgeSeconds: 45, budgetMs: 30_000 }, deps);
+  let row = await one("select * from payment_connections where restaurant_id=$1", [h.id]);
+  assert.equal(row.access_token, before.access_token);
+  assert.equal(row.broken_at, null);
+  assert.ok(row.renew_after > new Date(Date.now() + 30 * 60_000), "tries again later, not every minute");
+  await db.query("update payment_connections set renew_after=now()-interval '1 minute' where restaurant_id=$1", [h.id]);
+  await sweepPayments({ minAgeSeconds: 45, budgetMs: 30_000 }, deps);
+  row = await one("select * from payment_connections where restaurant_id=$1", [h.id]);
+  assert.notEqual(row.access_token, before.access_token);
+  assert.ok(row.renew_after > new Date(Date.now() + 100 * 86400000));
+  assert.equal(row.refreshing_until, null);
+  assert.ok((await charged(h)).charge);
+});
+
+test("a new account waits for the open Pix of the previous one", async () => {
+  const h = await house();
+  const o = await charged(h);
+  assert.equal(await connect(h, { account: "999001" }), "andamento");
+  assert.equal(await connect(h), "conectado", "the same account may always connect again");
+  mp.pay(o.charge);
+  await deliver(o.charge);
+  assert.equal(await connect(h, { account: "999001" }), "conectado");
+  // A charge of the old account cannot be checked with the new one.
+  await cancel(h, o);
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  assert.deepEqual(await state(o), ["cancelado", "devolucao_recusada"]);
+});
+
+test("before migration 030 nothing breaks", async () => {
+  const missing = { rpc: async () => ({ data: null, error: { code: "PGRST202", message: "Could not find the function" } }) };
+  const old = { ...deps, store: createPaymentStore(missing) };
+  assert.deepEqual(await sweepPayments({ minAgeSeconds: 45, budgetMs: 30_000 }, old), { checked: 0, failed: 0 });
+  assert.equal(await syncOrder(crypto.randomUUID(), 0, old), "skipped");
+});
+
+test("no error, answer or stored failure carries a token or a key", async () => {
+  const h = await house();
+  const o = await order(h);
+  const leak = "APP_USR-secret-in-the-answer";
+  mp.next("POST", CREATE, { status: 400, body: { errors: [{ code: `bad ${leak}`, message: leak }] } });
+  await syncOrder(o.id, 0, deps);
+  assert.equal((await payment(o)).last_error, "http_400");
+  mp.next("POST", /oauth/, { status: 400, body: { message: leak } });
+  const error = await connect(h).catch((e) => e);
+  const shown = JSON.stringify([error.message, error.reason, error.stack, Object.values(error)]);
+  assert.ok(!shown.includes(leak) && !shown.includes("app-secret"));
+});
