@@ -134,29 +134,6 @@ O quadro aberto também confirma e sincroniza os pedidos do próprio restaurante
 
 O 99Food aparece como "em breve" até a 99 liberar a documentação de parceiro e o sandbox.
 
-## Publicação do Pix automático (subprojeto S)
-
-O código pode ir ao ar antes de tudo isto: sem as chaves e sem a 030, nada muda e o Pix com chave fixa continua igual. Desenho: `docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md`.
-
-1. **Aplicar `supabase/migrations/030_pix_automatico.sql` no Supabase de produção** (SQL Editor, depois da 029; pode ser rodada de novo). Conferir: `select count(*) from information_schema.tables where table_name in ('payment_connections','payment_connect_states','order_payments')` deve dar `3`.
-2. **Criar a aplicação "Fome Play" no Mercado Pago** (Suas integrações), na conta de quem responde pelo Fome Play. Só essa pessoa entra e aceita os termos. Na aplicação:
-   - pagamento online, Checkout Transparente com a API de **Orders**;
-   - URL de redirecionamento, exatamente `https://fomeplay.com.br/api/payments/mercadopago/callback`;
-   - fluxo de autorização com **PKCE** ligado;
-   - Webhooks, evento **Order (Mercado Pago)**, com a URL `https://fomeplay.com.br/api/payments/mercadopago/webhook` em Teste e em Produção. Salvar gera a assinatura secreta;
-   - ativar as credenciais de produção.
-3. **Configurar na Vercel** `MERCADOPAGO_CLIENT_ID`, `MERCADOPAGO_CLIENT_SECRET` e `MERCADOPAGO_WEBHOOK_SECRET` (a assinatura secreta do passo 2), como Sensitive, e fazer o Redeploy. Trocar o Client Secret depois obriga todos os restaurantes a conectar de novo, porque é ele que lacra os tokens no banco. "Redefinir assinatura secreta" no Mercado Pago pede a mesma troca na Vercel: até lá os avisos são recusados e só a conferência periódica confirma os pedidos.
-4. **Testar com dinheiro de mentira**, antes de qualquer restaurante real:
-   - criar no Mercado Pago um vendedor de teste e pôr na Vercel `MERCADOPAGO_TEST_RESTAURANT` com o id do restaurante de teste (o código no endereço `/gestao/<id>`), seguido de Redeploy. Só esse restaurante liga uma conta de teste; os outros continuam recusando contas de teste;
-   - em Configurações, **Conectar Mercado Pago** com o vendedor de teste e fazer um pedido com Pix. O próprio Mercado Pago aprova o Pix de teste;
-   - conferir que o pedido sai sozinho de "Aguardando pagamento", toca e entra em "Recebido", e que "Cancelar e devolver o Pix" devolve;
-   - responder às três dúvidas do desenho ("A confirmar no ambiente de teste"): a API de Orders aceita a conta conectada; o aviso da conta conectada chega (nos logs da Vercel, `POST /api/payments/mercadopago/webhook` com `200`); o e-mail técnico do pagador é aceito.
-5. **Primeiro restaurante real:** apagar `MERCADOPAGO_TEST_RESTAURANT` e fazer o Redeploy. O dono cadastra uma chave Pix na conta do Mercado Pago (sem ela o código não é gerado) e clica em **Conectar Mercado Pago**. Fazer um pedido barato, pagar, conferir o valor no extrato do Mercado Pago e devolver.
-
-**Se algo der errado:** "Desconectar", em Configurações, volta na hora para a chave fixa (só não deixa enquanto houver Pix em aberto). Para desligar em todos de uma vez, apagar `MERCADOPAGO_CLIENT_ID` na Vercel e fazer o Redeploy: os pedidos novos passam para a chave fixa. Restaurante sem chave fixa precisa se desconectar, senão o pedido dele espera 30 minutos e é cancelado. Sem as chaves o sistema também não confere nem devolve os Pix que estavam em aberto: esses se resolvem no app do Mercado Pago.
-
-**No dia a dia:** quando o quadro avisar que o Mercado Pago foi desconectado (senha trocada, aplicação removida), o dono reconecta em Configurações. Desconectar no Fome Play não apaga a permissão dentro do Mercado Pago: o dono a remove por lá, se quiser.
-
 ### Migração 026 (homologação iFood)
 
 O teste de 22/12/2026 na loja de teste (pedido #8634, entrega própria) mostrou que o "Marcar pronto" não avisava o iFood. A 026 corrige isso e acrescenta o que os critérios de homologação pedem. Pode ser aplicada antes ou depois do deploy: o código novo funciona sem ela, só sem os itens abaixo. Rodar o arquivo inteiro no editor SQL do Supabase de produção (pode ser rodado de novo) e conferir: `select count(*) from information_schema.columns where table_name='orders' and column_name in ('external_info','delivery_code_required')` deve dar `2`.
@@ -179,3 +156,25 @@ O teste de 22/12/2026 na loja de teste (pedido #8634, entrega própria) mostrou 
 - [x] Depois da 026, repetir na loja de teste um pedido completo de entrega própria (confirmar → preparo → pronto → despachar → concluir com o código de entrega) e um cancelamento, e conferir nos Logs de Eventos do portal que todos os eventos foram confirmados (ack). Feito em 22/12/2026 com o #298 (entrega própria) e o #299 (cancelamento); os resultados estão no fim de [homologacao-ifood.md](homologacao-ifood.md). O código de entrega do pedido de teste não era conhecido, e o iFood concluiu o #298 sozinho uns 20 minutos depois do despacho. O teste também achou e corrigiu três problemas: o cancelamento sem `cancellationCode`, o código errado respondido com 400 e a mensagem de pedido desatualizado.
 - [ ] Rodar o roteiro oficial de homologação do iFood com a loja de teste: passo a passo em [homologacao-ifood.md](homologacao-ifood.md). Só o dono do app no portal pode iniciar.
 
+## Publicação do Pix automático (subprojeto S)
+
+O código pode ir ao ar antes de tudo isto: sem as chaves e sem a 030, nada muda e o Pix com chave fixa continua igual. Desenho: `docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md`.
+
+1. **Aplicar `supabase/migrations/030_pix_automatico.sql` no Supabase de produção** (SQL Editor, depois da 029; pode ser rodada de novo). Conferir: `select count(*) from information_schema.tables where table_name in ('payment_connections','payment_connect_states','order_payments')` deve dar `3`.
+2. **Criar a aplicação "Fome Play" no Mercado Pago** (Suas integrações), na conta de quem responde pelo Fome Play. Só essa pessoa entra e aceita os termos. Na aplicação:
+   - pagamento online, Checkout Transparente com a API de **Orders**;
+   - URL de redirecionamento, exatamente `https://fomeplay.com.br/api/payments/mercadopago/callback`;
+   - fluxo de autorização com **PKCE** ligado;
+   - Webhooks, evento **Order (Mercado Pago)**, com a URL `https://fomeplay.com.br/api/payments/mercadopago/webhook` em Teste e em Produção. Salvar gera a assinatura secreta;
+   - ativar as credenciais de produção.
+3. **Configurar na Vercel** `MERCADOPAGO_CLIENT_ID`, `MERCADOPAGO_CLIENT_SECRET` e `MERCADOPAGO_WEBHOOK_SECRET` (a assinatura secreta do passo 2), como Sensitive, e fazer o Redeploy. Trocar o Client Secret depois obriga todos os restaurantes a conectar de novo, porque é ele que lacra os tokens no banco. "Redefinir assinatura secreta" no Mercado Pago pede a mesma troca na Vercel: até lá os avisos são recusados e só a conferência periódica confirma os pedidos.
+4. **Testar com dinheiro de mentira**, antes de qualquer restaurante real:
+   - criar no Mercado Pago um vendedor de teste e pôr na Vercel `MERCADOPAGO_TEST_RESTAURANT` com o id do restaurante de teste (o código no endereço `/gestao/<id>`), seguido de Redeploy. Só esse restaurante liga uma conta de teste; os outros continuam recusando contas de teste;
+   - em Configurações, **Conectar Mercado Pago** com o vendedor de teste e fazer um pedido com Pix. O próprio Mercado Pago aprova o Pix de teste;
+   - conferir que o pedido sai sozinho de "Aguardando pagamento", toca e entra em "Recebido", e que "Cancelar e devolver o Pix" devolve;
+   - responder às três dúvidas do desenho ("A confirmar no ambiente de teste"): a API de Orders aceita a conta conectada; o aviso da conta conectada chega (nos logs da Vercel, `POST /api/payments/mercadopago/webhook` com `200`); o e-mail técnico do pagador é aceito.
+5. **Primeiro restaurante real:** apagar `MERCADOPAGO_TEST_RESTAURANT` e fazer o Redeploy. O dono cadastra uma chave Pix na conta do Mercado Pago (sem ela o código não é gerado) e clica em **Conectar Mercado Pago**. Fazer um pedido barato, pagar, conferir o valor no extrato do Mercado Pago e devolver.
+
+**Se algo der errado:** "Desconectar", em Configurações, volta na hora para a chave fixa (só não deixa enquanto houver Pix em aberto). Para desligar em todos de uma vez, apagar `MERCADOPAGO_CLIENT_ID` na Vercel e fazer o Redeploy: os pedidos novos passam para a chave fixa. Restaurante sem chave fixa precisa se desconectar, senão o pedido dele espera 30 minutos e é cancelado. Sem as chaves o sistema também não confere nem devolve os Pix que estavam em aberto: esses se resolvem no app do Mercado Pago.
+
+**No dia a dia:** quando o quadro avisar que o Mercado Pago foi desconectado (senha trocada, aplicação removida), o dono reconecta em Configurações. Desconectar no Fome Play não apaga a permissão dentro do Mercado Pago: o dono a remove por lá, se quiser.
