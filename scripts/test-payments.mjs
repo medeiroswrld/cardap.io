@@ -158,19 +158,26 @@ test("a refused code, a denied authorization and an unknown return never connect
   assert.equal((await status(h)).connected, false);
 });
 
-test("only the test restaurant connects a test account, and it tests with the documented data", async () => {
+test("a test account connects only to the test restaurant, which takes no other", async () => {
   const h = await house({ connected: false });
-  // A real restaurant whose authorization came back in test mode.
-  const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
-  const pending = await takePaymentConnect(new URL(url).searchParams.get("state"), h.owner, deps);
+  const tester = "799001";
+  mp.testAccount(tester);
+  // Its tokens look like any other: the account itself says what it is.
+  assert.equal(await connect(h, { account: tester }), "teste");
   mp.next("POST", /oauth/, { status: 200, body: mp.grant(h.account, false).body });
-  assert.equal(await finishPaymentConnect(pending, "TG-any", deps), "teste");
+  assert.equal(await connect(h), "teste", "or the authorization does");
   assert.equal((await status(h)).connected, false);
 
   deps.env.MERCADOPAGO_TEST_RESTAURANT = h.id;
   try {
-    assert.equal(await connect(h), "conectado");
-    assert.equal(mp.calls.at(-1).body.test_token, "true");
+    assert.equal(await connect(h), "real", "no real money here");
+    mp.next("GET", /users/, "timeout");
+    assert.equal(await connect(h, { account: tester }), "real", "nor without knowing");
+    assert.equal((await status(h)).connected, false);
+
+    assert.equal(await connect(h, { account: tester }), "conectado");
+    // The Orders API refuses the credentials test_token asks for.
+    assert.ok(!("test_token" in callsOf("POST", /oauth/).at(-1).body));
     assert.equal((await status(h)).live, false);
     const o = await charged(h);
     const sent = callsOf("POST", CREATE).at(-1).body;
@@ -179,6 +186,15 @@ test("only the test restaurant connects a test account, and it tests with the do
     assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
   } finally {
     delete deps.env.MERCADOPAGO_TEST_RESTAURANT;
+  }
+});
+
+test("a real restaurant connects even when the account's data does not come", async () => {
+  for (const answer of ["timeout", mp.refusal(403, "forbidden")]) {
+    const h = await house({ connected: false });
+    mp.next("GET", /users/, answer);
+    assert.equal(await connect(h), "conectado");
+    assert.equal((await status(h)).live, true);
   }
 });
 
@@ -830,6 +846,7 @@ test("in the test environment the card page gets a test e-mail and nobody's name
   const h = await cardHouse({ connected: false }).catch(() => null);
   assert.equal(h, null, "there is nothing to turn on before connecting");
   const t = await house({ connected: false });
+  mp.testAccount(t.account);
   deps.env.MERCADOPAGO_TEST_RESTAURANT = t.id;
   try {
     assert.equal(await connect(t), "conectado");

@@ -36,3 +36,6 @@ async function handleGET(request: Request) {
 }
 
 export const GET = withRequestLogging("/api/payments/mercadopago/callback", handleGET);
+
+// Two calls to Mercado Pago, and its code works only once.
+export const maxDuration = 60;

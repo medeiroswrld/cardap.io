@@ -12,6 +12,7 @@ const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", stri
   andamento:
     "Há pedidos esperando o pagamento na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
   teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
+  real: "Este é o restaurante de teste, sem dinheiro de verdade. Entre no Mercado Pago com a conta de teste.",
   cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
   expirado: "O prazo para conectar acabou. Comece de novo.",
   erro: "Não foi possível concluir a conexão com o Mercado Pago. Tente de novo em instantes.",

@@ -13,7 +13,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
   const codes = new Map();
   const overrides = [];
   const calls = [];
-  const sandbox = new Set(); // access tokens of test accounts
+  const testers = new Set(); // test accounts: their tokens look like any other
   let serial = 0;
   let lagging = false;
 
@@ -22,7 +22,6 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     const tokens = { access: `APP_USR-access-${n}`, refresh: `TG-refresh-${n}` };
     access.set(tokens.access, account);
     refresh.set(tokens.refresh, account);
-    if (!live) sandbox.add(tokens.access);
     return {
       tokens,
       body: {
@@ -45,7 +44,10 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
       codes.delete(body.code);
       const challenge = crypto.createHash("sha256").update(body.code_verifier ?? "").digest("base64url");
       if (!code || code.challenge !== challenge || code.redirectUri !== body.redirect_uri) return { status: 400, body: { errorKey: "invalid_grant" } };
-      return { status: 200, body: grant(code.account, body.test_token !== "true").body };
+      const answer = grant(code.account, body.test_token !== "true").body;
+      // The Orders API takes no test credentials: a test account uses the usual ones.
+      if (body.test_token === "true") access.delete(answer.access_token);
+      return { status: 200, body: answer };
     }
     if (body.grant_type === "refresh_token") {
       const account = refresh.get(body.refresh_token);
@@ -109,6 +111,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     if (!digits(body.total_amount) || payment?.amount !== body.total_amount) return refusal(400, "invalid_total_amount");
     if (payment.payment_method?.id !== "pix" || payment.payment_method?.type !== "bank_transfer") return refusal(400, "required_properties");
     if (!/^[^@\s]+@[^@\s]+$/.test(body.payer?.email ?? "") || body.payer.email.length > 128) return refusal(400, "required_properties");
+    if (test && !body.payer.email.endsWith("@testuser.com")) return refusal(400, "invalid_email_for_sandbox");
     if ("expiration_time" in body) return refusal(400, "unsupported_properties");
     const minutes = Number(/^PT(\d+)M$/.exec(payment.expiration_time ?? "")?.[1]);
     if (!(minutes >= 30)) return refusal(400, "property_value");
@@ -150,6 +153,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     const token = (headers.Authorization ?? "").replace("Bearer ", "");
     const account = access.get(token);
     if (!account) return refusal(401, "invalid_credentials");
+    if (method === "GET" && url.pathname === "/users/me") return { status: 200, body: { id: Number(account), site_id: "MLB", tags: testers.has(account) ? ["normal", "test_user"] : ["normal"] } };
     if (method === "GET" && url.pathname === "/v1/orders") {
       if (!url.searchParams.get("begin_date") || !url.searchParams.get("end_date")) return { status: 400, body: { errorKey: "required_search_params" } };
       const data = [...orders.values()].filter((o) => o.user_id === account && o.external_reference === url.searchParams.get("external_reference"));
@@ -163,7 +167,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
       const text = JSON.stringify(body ?? null);
       const known = answers.get(slot);
       if (known) return known.text === text ? known.answer : refusal(409, "idempotency_key_already_used");
-      const answer = id === undefined ? create(account, body, sandbox.has(token)) : change(account, id, action, body);
+      const answer = id === undefined ? create(account, body, testers.has(account)) : change(account, id, action, body);
       answers.set(slot, { text, answer });
       return answer;
     }
@@ -216,6 +220,8 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     orders,
     keys: { MERCADOPAGO_CLIENT_ID: clientId, MERCADOPAGO_CLIENT_SECRET: clientSecret, MERCADOPAGO_WEBHOOK_SECRET: webhookSecret },
     grant,
+    /** Makes it one of Mercado Pago's test accounts. */
+    testAccount: (account) => testers.add(account),
     /** The owner authorizes on Mercado Pago's page: the code it sends back. */
     authorize(account, link) {
       const params = new URL(link).searchParams;

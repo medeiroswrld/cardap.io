@@ -230,14 +230,18 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
         code_challenge_method: "S256",
       })}`;
     },
-    exchange: ({ code, verifier, test }) =>
-      token({
+    async exchange({ code, verifier }) {
+      const grant = await token({
         grant_type: "authorization_code",
         code,
         redirect_uri: redirectUri(),
         code_verifier: verifier,
-        ...(test ? { test_token: "true" } : {}),
-      }),
+      });
+      // A test account's tokens look like any other (the Orders API refuses the credentials of
+      // test_token): the account's own data says what it is. Without an answer it counts as real.
+      const me = await call("GET", "/users/me", { token: grant.access }).catch((): Obj => ({}));
+      return { ...grant, live: grant.live && !list(me.tags).includes("test_user") };
+    },
     async refresh(refreshToken) {
       try {
         return await token({ grant_type: "refresh_token", refresh_token: refreshToken });

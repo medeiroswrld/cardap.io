@@ -96,7 +96,7 @@ Cartão online, Pix gerado pelo entregador na porta, devolução parcial, pedido
 2. O aviso de uma conta conectada chega na URL do Fome Play. A documentação não diz com todas as letras; a rotina de conferência cobre se não chegar.
 3. O Mercado Pago exige o e-mail de quem paga, e o cardápio não pede e-mail. A ideia é mandar um endereço técnico do Fome Play. Se ele recusar, a finalização pede o e-mail só de quem escolher esse Pix.
 
-O teste roda com um restaurante de teste marcado na Vercel (`MERCADOPAGO_TEST_RESTAURANT`): só ele liga em modo de teste, com Pix de mentira que o próprio Mercado Pago aprova. Os outros são sempre reais.
+O teste roda com um restaurante de teste marcado na Vercel (`MERCADOPAGO_TEST_RESTAURANT`): ele só liga a conta de vendedor de teste do Mercado Pago, com Pix de mentira que o próprio Mercado Pago aprova, e os outros só ligam contas reais. A autorização é a mesma dos dois lados, porque a API de Orders recusa a credencial de teste do OAuth (`test_token`); quem diz que a conta é de teste é a própria conta (`GET /users/me`, marca `test_user`).
 
 ## O que só o usuário faz
 

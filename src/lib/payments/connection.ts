@@ -21,7 +21,7 @@ const LEASE_SECONDS = 20;
 const LEASE_WAITS = 3;
 const LEASE_WAIT_MS = 700;
 
-/** The one restaurant that connects a test account (MERCADOPAGO_TEST_RESTAURANT); all others are real. */
+/** The one restaurant for tests (MERCADOPAGO_TEST_RESTAURANT): it connects only a test account, the others only real ones. */
 export const isTestRestaurant = (restaurantId: string, env: Env) => env.MERCADOPAGO_TEST_RESTAURANT === restaurantId;
 
 function providerOf(id: string, deps: PaymentDeps): PaymentProvider {
@@ -72,21 +72,21 @@ export async function takePaymentConnect(state: string | null, userId: string, d
 
 /**
  * conectado; recusado: the provider did not accept the code; andamento: another account still has open
- * Pix orders; teste: a test account on a real restaurant.
+ * Pix orders; teste: a test account on a real restaurant; real: a real account on the test restaurant.
  */
-export type ConnectResult = "conectado" | "recusado" | "andamento" | "teste";
+export type ConnectResult = "conectado" | "recusado" | "andamento" | "teste" | "real";
 
 /** Step 3: trades the code for the account's tokens and saves them. */
 export async function finishPaymentConnect(pending: PendingConnect, code: string, deps: PaymentDeps): Promise<ConnectResult> {
-  const test = isTestRestaurant(pending.restaurantId, deps.env);
   let grant: Grant;
   try {
-    grant = await providerOf(pending.provider, deps).exchange({ code, verifier: pending.verifier, test });
+    grant = await providerOf(pending.provider, deps).exchange({ code, verifier: pending.verifier });
   } catch (error) {
     if (error instanceof PaymentError && error.kind === "refused") return "recusado";
     throw error;
   }
-  if (!grant.live && !test) return "teste";
+  const test = isTestRestaurant(pending.restaurantId, deps.env);
+  if (grant.live === test) return test ? "real" : "teste";
   const ref = { provider: pending.provider, accountId: grant.account };
   try {
     await deps.store.saveConnection(pending.restaurantId, ref, grant.live, seal(ref, grant, deps));

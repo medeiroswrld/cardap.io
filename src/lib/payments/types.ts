@@ -55,13 +55,14 @@ export type NewCharge = {
 };
 
 export type Tokens = { access: string; refresh: string; expiresAt: number };
+/** `live` is false for one of the provider's test accounts. */
 export type Grant = Tokens & { account: string; live: boolean };
 
 export interface PaymentProvider {
   /** The provider's own page where the owner authorizes Fome Play. */
   authorizeUrl(input: { state: string; challenge: string }): string;
   /** Trades the code the owner came back with for the account's tokens. */
-  exchange(input: { code: string; verifier: string; test: boolean }): Promise<Grant>;
+  exchange(input: { code: string; verifier: string }): Promise<Grant>;
   refresh(refreshToken: string): Promise<Grant>;
   create(token: string, charge: NewCharge): Promise<Charge>;
   read(token: string, id: string): Promise<Charge>;
