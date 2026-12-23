@@ -1341,7 +1341,7 @@ test("marketplace error messages and plan feature", () => {
   assert.equal(apiErrorMessages.CONNECT_EXPIRED, "O código do iFood expirou. Clique em Conectar iFood e comece de novo.");
   assert.equal(
     apiErrorMessages.CONNECT_CODE_INVALID,
-    "O iFood não aceitou este código de autorização. Confira o código e tente de novo.",
+    "O iFood não aceitou este código de autorização. Ele vale 5 minutos e só funciona com o código mais recente, porque cada clique em Conectar iFood cria um novo. Clique em Cancelar e em Conectar iFood para começar de novo.",
   );
 });
 
