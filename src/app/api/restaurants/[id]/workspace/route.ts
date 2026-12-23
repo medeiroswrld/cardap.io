@@ -94,12 +94,12 @@ async function handleGET(
         .order("position"),
       // iFood/99Food links for the board notices ([] without a link).
       supabase.rpc("marketplace_status", { p_restaurant: id }),
-      // The restaurant's payment account and the Pix still to be settled with a customer, whatever the
+      // The restaurant's payment account and the money still to be settled with a customer, whatever the
       // age of the order: its card may no longer be among the 200 above.
       supabase.rpc("payment_status", { p_restaurant: id }),
       supabase
         .from("orders")
-        .select("id,number,total_cents,pix_state")
+        .select("id,number,total_cents,pix_state,payment_method")
         .eq("restaurant_id", id)
         .in("pix_state", PIX_PROBLEMS)
         .order("created_at")

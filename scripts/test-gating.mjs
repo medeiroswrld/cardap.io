@@ -317,6 +317,66 @@ test("catalog: the plan is read outside the cache; a failed read serves profissi
   assert.equal(cache.size, 1); // the catalog itself stays cached
 });
 
+test("catalog: the card needs the owner's switch and the server's keys, and is silently absent before migration 031", async () => {
+  const empty = new Proxy({}, {
+    get: (_, key) => (key === "then" ? (resolve) => resolve({ data: [], error: null }) : key === "maybeSingle" ? async () => ({ data: { id: "r1", slug: "casa" }, error: null }) : () => empty),
+  });
+  let card;
+  let logged = 0;
+  const { readCatalog } = loader({
+    "next/cache": { unstable_cache: (fn) => fn },
+    "@supabase/supabase-js": {
+      createClient: () => ({ from: () => empty, rpc: async (fn) => (fn === "restaurant_card_enabled" ? card : { data: fn === "restaurant_plan" ? "profissional" : true, error: null }) }),
+    },
+    "./supabase/server": { isConfigured: () => true },
+    "./catalog-cache": { catalogTag: () => "tag" },
+    "./observability/logger": { logger: { warn: () => logged++, error() {} } },
+  })("src/lib/catalog.ts");
+  const keys = { MERCADOPAGO_CLIENT_ID: "1", MERCADOPAGO_CLIENT_SECRET: "test", MERCADOPAGO_WEBHOOK_SECRET: "test", NEXT_PUBLIC_APP_URL: "https://fomeplay.com.br" };
+  const before = Object.fromEntries(Object.keys(keys).map((key) => [key, process.env[key]]));
+  const menu = async (answer) => {
+    card = answer;
+    const { cardOnline, pixOnline } = await readCatalog("casa");
+    assert.equal(pixOnline, true, "the Pix does not depend on it");
+    return cardOnline;
+  };
+  try {
+    for (const key of Object.keys(keys)) delete process.env[key];
+    assert.equal(await menu({ data: true, error: null }), false, "a server without the keys cannot charge");
+    Object.assign(process.env, keys);
+    assert.equal(await menu({ data: true, error: null }), true);
+    assert.equal(await menu({ data: false, error: null }), false);
+    assert.equal(await menu({ data: null, error: { code: "PGRST202" } }), false);
+    assert.equal(logged, 0);
+    assert.equal(await menu({ data: null, error: { code: "57014" } }), false);
+    assert.equal(logged, 1, "a real failure is reported");
+  } finally {
+    for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+});
+
+test("payment fees: the card on the menu is only sent to the database when the screen sent it", async () => {
+  const sent = [];
+  const { POST } = loader({
+    "@/lib/observability/logger": { logFailure() {}, withRequestLogging: (_route, handler) => handler, logger: { warn() {}, error() {} } },
+    "@/lib/supabase/server": { requireMember: async () => ({ supabase: { rpc: async (fn, args) => (sent.push([fn, args]), { data: null, error: null }) } }) },
+    "@/lib/billing-server": { requirePlan: async () => {} },
+    "@/lib/server-security": { checkOrigin() {}, noStore: {}, apiError: (error) => { throw error; } },
+    "@/lib/catalog-cache": { invalidateCatalog: async () => {} },
+    "@/lib/cloudflare": {},
+    "@/lib/sync-video": {},
+  })(`${API}/catalog/route.ts`);
+  const id = "1a000000-0000-4000-8000-000000000001";
+  const save = async (fees) => {
+    const answer = await POST(new Request("http://localhost/", { method: "POST", body: JSON.stringify({ action: "save_payment_fees", card_fee_percent: 3.5, pix_fee_percent: 1, ...fees }) }), { params: Promise.resolve({ id }) });
+    assert.equal(answer.status, 200);
+    return sent.pop();
+  };
+  // Before migration 031 the function has three arguments: a fourth one would not be found.
+  assert.deepEqual(await save({}), ["save_payment_fees", { p_restaurant: id, p_card: 3.5, p_pix: 1 }]);
+  assert.deepEqual(await save({ online_card_fee_percent: 4.98 }), ["save_payment_fees", { p_restaurant: id, p_card: 3.5, p_pix: 1, p_online_card: 4.98 }]);
+});
+
 test("menu_theme on Essencial: the color picker's payload (preset personalizado) saves brand and mode", () => {
   const picker = { brand: "#c0392b", preset: "personalizado", mode: "light" };
   assert.deepEqual(p.essencialTheme(picker, {}), { theme: { brand: "#c0392b", mode: "light" }, denied: false });

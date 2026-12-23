@@ -7,8 +7,8 @@ import { pixOpen } from "@/lib/pix-state";
 
 type Context = { params: Promise<{ id: string; orderId: string }> };
 
-// The team's buttons on an automatic Pix. check: "Conferir Pix", ask the provider now. refund: "Devolver
-// Pix". resolved: "Já resolvi", the team settled it with the customer. Answers the order's situation.
+// The team's buttons on a payment made on the menu, Pix or card. check: "Conferir Pix", ask the provider now.
+// refund: "Devolver Pix". resolved: "Já resolvi", settled with the customer. Answers the order's situation.
 async function handlePOST(request: Request, { params }: Context) {
   try {
     checkOrigin(request);
@@ -40,7 +40,7 @@ async function handlePOST(request: Request, { params }: Context) {
         if (error.message !== "STALE_ORDER") throw error;
         logFailure(error, "supabase.orders");
         return Response.json(
-          { error: "Este Pix já foi atualizado por outra pessoa. A lista foi atualizada." },
+          { error: "Este pagamento já foi atualizado por outra pessoa. A lista foi atualizada." },
           { status: 409, headers: noStore },
         );
       }

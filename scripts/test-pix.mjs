@@ -239,20 +239,20 @@ const logger = { logFailure: () => {}, withRequestLogging: (_route, handler) => 
 const quiet = { "@/lib/observability/logger": logger, "./observability/logger": logger };
 const found = (data) => ({ data, error: null });
 
-test("a failed read never shows the fixed key on an order with its own QR", async () => {
-  let pixRead;
-  const client = database({
+// What the customer's screen reads: an order waiting for its payment, in a restaurant that also has a fixed key.
+const tracked = { id: uuid(2), number: 7, status: "aguardando_pagamento", payment_method: "pix", total_cents: 5000, run_id: null, dining_tables: null, order_addresses: null, order_items: [], order_status_events: [] };
+const inTenMinutes = () => new Date(Date.now() + 600_000).toISOString();
+const house = (over) =>
+  database({
     guest_sessions: () => found({ id: "s" }),
-    orders: (columns) =>
-      columns === "pix_state"
-        ? pixRead
-        : found({ id: uuid(2), number: 7, status: "aguardando_pagamento", payment_method: "pix", total_cents: 5000, run_id: null, dining_tables: null, order_addresses: null, order_items: [], order_status_events: [] }),
-    order_payments: () => found({ qr_code: "QR-DO-PEDIDO", expires_at: new Date(Date.now() + 600_000).toISOString() }),
     restaurant_pix: () => found({ pix_key: "chave@casa.com", merchant_name: "Casa", merchant_city: "Curitiba" }),
     restaurants: () => found({ name: "Casa", phone: "41991314989" }),
+    ...over,
   });
-  const { GET } = loader({
-    "next/headers": { cookies: async () => ({ get: () => ({ value: "guest" }) }) },
+const guest = { "next/headers": { cookies: async () => ({ get: () => ({ value: "guest" }) }) } };
+const trackingRoute = (client) =>
+  loader({
+    ...guest,
     ...quiet,
     "@/lib/supabase/server": { serviceClient: () => client },
     "@/lib/billing-server": {},
@@ -260,6 +260,15 @@ test("a failed read never shows the fixed key on an order with its own QR", asyn
     "@/lib/marketplaces/process": {},
     "@/lib/marketplaces/server": { afterResponse: () => {} },
   })("src/app/api/restaurants/[id]/orders/[orderId]/route.ts");
+
+test("a failed read never shows the fixed key on an order with its own QR", async () => {
+  let pixRead;
+  const { GET } = trackingRoute(
+    house({
+      orders: (columns) => (columns === "pix_state" ? pixRead : found(tracked)),
+      order_payments: () => found({ qr_code: "QR-DO-PEDIDO", expires_at: inTenMinutes() }),
+    }),
+  );
   const ask = async (read) => {
     pixRead = read;
     const answer = await GET(new Request("https://fomeplay.com.br/"), context);
@@ -275,6 +284,163 @@ test("a failed read never shows the fixed key on an order with its own QR", asyn
   const before = await ask({ data: null, error: { code: "42703", message: "column orders.pix_state does not exist" } });
   assert.equal(before.http, 200);
   assert.match(before.pix_code, /chave@casa\.com/);
+});
+
+const byCard = { ...tracked, payment_method: "cartao_online" };
+const PAGE = "https://www.mercadopago.com.br/checkout/v1/redirect?order_id=ORD1";
+const charged = (over) => ({ qr_code: PAGE, external_id: "ORD1", expires_at: inTenMinutes(), ...over });
+
+test("the customer of a card order gets Mercado Pago's page while it can be used, and never a Pix", async () => {
+  let row = byCard;
+  let situation;
+  let charge = charged();
+  const { GET } = trackingRoute(
+    house({
+      orders: (columns) => (columns === "pix_state" ? situation : found(row)),
+      order_payments: () => found(charge),
+    }),
+  );
+  const ask = async (pix_state) => {
+    situation = found({ pix_state });
+    const answer = await GET(new Request("https://fomeplay.com.br/"), context);
+    assert.equal(answer.status, 200);
+    const body = await answer.json();
+    assert.equal(body.pix_code ?? null, null, "neither a Pix code nor the fixed key");
+    return body;
+  };
+  const open = await ask("pendente");
+  assert.deepEqual([open.pix_state, open.card_url, open.card_opened], ["pendente", PAGE, true]);
+  assert.ok(open.pix_seconds_left > 590 && open.pix_seconds_left <= 600);
+  assert.match(new URL(open.pix_whatsapp).searchParams.get("text"), /pagamento no cartão/);
+  // A page that was closed or never opened is not offered again.
+  const refused = await ask("recusado");
+  assert.deepEqual([refused.card_url, refused.card_opened], [null, true]);
+  charge = charged({ qr_code: null, external_id: null });
+  const unopened = await ask("recusado");
+  assert.deepEqual([unopened.card_url, unopened.card_opened], [null, false]);
+  assert.equal((await ask("criando")).card_url, null);
+  charge = charged();
+  row = { ...byCard, status: "recebido" };
+  assert.equal((await ask("pago")).card_url, undefined);
+  row = { ...byCard, status: "cancelado" };
+  const late = await ask("pago_cancelado");
+  assert.equal(late.card_url, null);
+  assert.match(new URL(late.pix_whatsapp).searchParams.get("text"), /pagamento no cartão/);
+  // The amount and the e-mail given to Mercado Pago are nobody's business here.
+  assert.equal(JSON.stringify(late).includes("payer_email"), false);
+  row = byCard;
+  situation = { data: null, error: { code: "57014", message: "canceling statement due to statement timeout" } };
+  assert.ok((await GET(new Request("https://fomeplay.com.br/"), context)).status >= 500);
+});
+
+test("another card or Pix: only the customer of the order, and only what really changed", async () => {
+  let row;
+  let before = found({ id: "s" });
+  let answers;
+  const calls = [];
+  const limits = [];
+  const start = { ...byCard, pix_state: "recusado" };
+  const route = (cookie = { value: "guest" }) =>
+    loader({
+      "next/headers": { cookies: async () => ({ get: () => cookie }) },
+      ...quiet,
+      "@/lib/supabase/server": {
+        serviceClient: () =>
+          house({
+            guest_sessions: () => before,
+            orders: () => found(row),
+            order_payments: () => found(row?.payment_method === "pix" ? charged({ qr_code: "QR-NOVO" }) : charged({ qr_code: `${PAGE}2`, external_id: "ORD2" })),
+          }),
+      },
+      "@/lib/rate-limit": { enforcePublicLimit: async (_request, ...rest) => void limits.push(rest) },
+      "@/lib/payments/server": {
+        restartCharge: async (...input) => {
+          calls.push(input);
+          row = { ...row, ...answers.row };
+          return answers.result;
+        },
+      },
+    })("src/app/api/restaurants/[id]/orders/[orderId]/payment/route.ts").POST;
+  const ask = async (method, { from = start, result = "ok", then = {}, POST = route(), origin = "https://fomeplay.com.br" } = {}) => {
+    row = from;
+    answers = { result, row: then };
+    calls.length = 0;
+    const answer = await POST(new Request("https://fomeplay.com.br/", { method: "POST", headers: { origin, host: "fomeplay.com.br" }, body: JSON.stringify({ method }) }), context);
+    return { http: answer.status, calls: calls.length, ...(await answer.json()) };
+  };
+
+  const card = await ask("cartao_online", { then: { pix_state: "pendente" } });
+  assert.deepEqual([card.http, card.status, card.payment_method, card.pix_state, card.card_url], [200, "aguardando_pagamento", "cartao_online", "pendente", `${PAGE}2`]);
+  assert.deepEqual(calls, [[uuid(2), "cartao_online"]]);
+  assert.deepEqual(limits, [[uuid(1), "order_online", uuid(2)]], "counted per order, apart from the orders placed");
+  const pixNow = await ask("pix", { from: { ...start, pix_state: "pendente" }, then: { payment_method: "pix", pix_state: "pendente" } });
+  assert.deepEqual([pixNow.http, pixNow.payment_method, pixNow.pix_code], [200, "pix", "QR-NOVO"]);
+  // The new charge is on its way, or the money turned out to be in: the screen shows it.
+  assert.equal((await ask("cartao_online", { result: "unavailable", then: { pix_state: "criando" } })).http, 200);
+  assert.equal((await ask("pix", { then: { status: "recebido", pix_state: "pago" } })).status, "recebido");
+
+  // Nothing changed: the customer has to know, and why.
+  const down = await ask("pix", { from: { ...start, pix_state: "pendente" }, result: "unavailable" });
+  assert.equal(down.http, 503);
+  assert.match(down.error, /não respondeu.*análise/);
+  const again = await ask("cartao_online", { result: "unavailable" });
+  assert.equal(again.http, 503);
+  const spent = await ask("cartao_online");
+  assert.equal(spent.http, 409);
+  assert.match(spent.error, /Pix/);
+
+  // Nothing to change: the provider is not asked.
+  const done = await ask("pix", { from: { ...start, payment_method: "pix", pix_state: "pendente" } });
+  assert.deepEqual([done.http, done.calls, done.pix_code], [200, 0, "QR-NOVO"]);
+  const back = await ask("cartao_online", { from: { ...start, payment_method: "pix", pix_state: "pendente" } });
+  assert.deepEqual([back.http, back.calls], [409, 0]);
+  const closed = await ask("pix", { from: { ...start, status: "cancelado", pix_state: "cancelar" } });
+  assert.deepEqual([closed.http, closed.calls, closed.status], [200, 0, "cancelado"]);
+
+  for (const method of ["dinheiro", "cartao", "", null]) assert.deepEqual(Object.values(await ask(method)).slice(0, 2), [400, 0]);
+  assert.deepEqual(Object.values(await ask("pix", { origin: "https://outro.com" })).slice(0, 2), [403, 0]);
+  assert.deepEqual(Object.values(await ask("pix", { POST: route(null) })).slice(0, 2), [401, 0]);
+  before = found(null);
+  assert.deepEqual(Object.values(await ask("pix")).slice(0, 2), [401, 0]);
+  before = found({ id: "s" });
+  assert.deepEqual(Object.values(await ask("pix", { from: null })).slice(0, 2), [404, 0], "another customer's order");
+});
+
+test("the owner turns the card on and off; turning it off never depends on the plan", async () => {
+  const calls = [];
+  let plan = "profissional";
+  let answer = { error: null };
+  const { PATCH } = loader({
+    ...quiet,
+    "@/lib/supabase/server": {
+      requireMember: async (id, owner) => {
+        calls.push(["member", owner]);
+        return { user: { id: "u" }, supabase: { rpc: async (fn, args) => (calls.push([fn, args.p_enabled]), answer) } };
+      },
+    },
+    "@/lib/billing-server": {
+      requirePlan: async (_id, feature) => {
+        calls.push(["plan", feature]);
+        if (plan !== "profissional") throw new Error("PLAN_REQUIRED");
+      },
+    },
+    "@/lib/catalog-cache": { invalidateCatalog: async () => void calls.push(["menu"]) },
+    "@/lib/payments/server": {},
+    "@/lib/payments/connection": {},
+  })("src/app/api/restaurants/[id]/payments/route.ts");
+  const turn = async (body) => {
+    calls.length = 0;
+    const answered = await PATCH(new Request("https://fomeplay.com.br/", { method: "PATCH", headers: { origin: "https://fomeplay.com.br", host: "fomeplay.com.br" }, body: JSON.stringify(body) }), context);
+    return [answered.status, ...calls.map((call) => call.join(":"))];
+  };
+  assert.deepEqual(await turn({ card: true }), [200, "member:true", "plan:pix_auto", "set_online_card:true", "menu"]);
+  plan = "essencial";
+  assert.deepEqual(await turn({ card: true }), [403, "member:true", "plan:pix_auto"]);
+  assert.deepEqual(await turn({ card: false }), [200, "member:true", "set_online_card:false", "menu"]);
+  plan = "profissional";
+  answer = { error: { message: "NOT_FOUND", code: "P0001" } };
+  assert.deepEqual(await turn({ card: true }), [404, "member:true", "plan:pix_auto", "set_online_card:true"]);
+  for (const body of [{}, { card: "sim" }]) assert.equal((await turn(body))[0], 400);
 });
 
 test("Conferir Pix only says what Mercado Pago answered", async (t) => {

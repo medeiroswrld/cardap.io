@@ -51,7 +51,7 @@ async function handlePOST(
         },
       );
     }
-    // Automatic Pix (migration 030): the order is placed whatever the provider answers.
+    // Automatic Pix or card (migrations 030 and 031): the order is placed whatever the provider answers.
     if (data?.pix_auto) await startCharge(data.id);
     return Response.json({ order: data }, { status: 201, headers: noStore });
   } catch (error) {

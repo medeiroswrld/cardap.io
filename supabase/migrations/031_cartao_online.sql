@@ -194,7 +194,7 @@ end $$;
 
 -- Another card, or Pix, in place of p_external_id, which the server has just closed at the provider (null:
 -- there was none). The new charge is created by the server; the time to pay stays the same. False: the
--- order changed meanwhile (paid, cancelled, out of time) or was tried too often.
+-- order changed meanwhile (paid, cancelled, out of time) or too many cards were tried (Pix is still possible).
 create or replace function public.restart_order_payment(p_order uuid,p_external_id text,p_method text) returns boolean
 language plpgsql security definer set search_path=public as $$
 declare o orders; p order_payments;
@@ -204,7 +204,8 @@ begin
  if not found then raise exception 'NOT_FOUND'; end if;
  select * into p from order_payments where order_id=p_order for update;
  if not found or o.payment_method is distinct from 'cartao_online' or o.status<>'aguardando_pagamento' or o.pix_state not in ('pendente','recusado')
-  or p.external_id is distinct from p_external_id or p.expires_at<=now() or cardinality(p.past_ids)>=10 then return false; end if;
+  or p.external_id is distinct from p_external_id or p.expires_at<=now()
+  or (p_method='cartao_online' and cardinality(p.past_ids)>=10) then return false; end if;
  update order_payments set past_ids=case when external_id is null then past_ids else past_ids||external_id end,external_id=null,qr_code=null,
   key_round=key_round+1,attempts=0,checked_at=null,last_error=null,
   payer_email=case when p_method='cartao_online' then payer_email end,updated_at=now() where order_id=p_order;

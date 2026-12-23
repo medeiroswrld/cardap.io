@@ -1,85 +1,26 @@
 import { logFailure, withRequestLogging } from "@/lib/observability/logger";
 import { errorCode, errorStatus } from "@/lib/observability/core";
-import { cookies } from "next/headers";
 import { z } from "zod";
 import { requireMember, serviceClient } from "@/lib/supabase/server";
-import { apiError, checkOrigin, hash, noStore } from "@/lib/server-security";
+import { requireGuest } from "@/lib/guest-auth";
+import { apiError, checkOrigin, noStore } from "@/lib/server-security";
 import { withOrderAddress } from "@/lib/embed";
 import { bestEffort, courierForCustomer } from "@/lib/courier";
 import { restaurantPlan } from "@/lib/billing-server";
-import { orderTxid, pixHelpLink, pixPayload, pixReceiptLink } from "@/lib/pix";
-import { pixCustomerNote, pixOpen, waitsForPix, type PixState } from "@/lib/pix-state";
+import { pixOpen } from "@/lib/pix-state";
+import { paymentForCustomer } from "@/lib/payments/customer";
 import { syncPayment } from "@/lib/payments/server";
 import { drainOutbox } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 type Context = { params: Promise<{ id: string; orderId: string }> };
-type Client = ReturnType<typeof serviceClient>;
-type PixOrder = { id: string; number: number; status: string; payment_method: string | null; total_cents: number };
-
-// What the customer pays and who to call about it. The automatic Pix brings its own code and time left;
-// with the fixed key the code is made here and the customer sends the receipt.
-async function pixForCustomer(client: Client, restaurantId: string, order: PixOrder) {
-  if (order.payment_method !== "pix") return null;
-  // Read apart from the order: the column only exists after migration 030 (42703 until then). Any other
-  // failure ends the answer: taken for "no automatic Pix", it would show the fixed key next to a live QR.
-  const { data: row, error } = await client.from("orders").select("pix_state").eq("id", order.id).maybeSingle();
-  if (error && error.code !== "42703") throw error;
-  const pix_state: PixState | null = row?.pix_state ?? null;
-  const waiting = order.status === "aguardando_pagamento";
-  if (!waiting && !pixCustomerNote({ status: order.status, pix_state }, "")?.help) return { pix_state };
-  const automatic = pix_state !== null && pix_state !== "manual";
-  const none = Promise.resolve({ data: null, error: null });
-  const [charge, key, restaurant] = await Promise.all([
-    waitsForPix({ status: order.status, pix_state })
-      ? client.from("order_payments").select("qr_code,expires_at").eq("order_id", order.id).maybeSingle()
-      : none,
-    waiting && !automatic
-      ? client.from("restaurant_pix").select("pix_key,merchant_name,merchant_city").eq("restaurant_id", restaurantId).maybeSingle()
-      : none,
-    client.from("restaurants").select("name,phone").eq("id", restaurantId).single(),
-  ]);
-  for (const read of [charge, key, restaurant]) if (read.error) logFailure(read.error, "supabase.orders");
-  const name = restaurant.data?.name ?? "";
-  const phone = restaurant.data?.phone;
-  const message = { phone: phone ?? "", number: order.number, totalCents: order.total_cents, restaurantName: name };
-  return {
-    pix_state,
-    restaurant_name: name,
-    // Amount comes from the order saved by the server, never from the client.
-    pix_code: automatic
-      ? (charge.data?.qr_code ?? null)
-      : key.data
-        ? pixPayload({
-            key: key.data.pix_key,
-            name: key.data.merchant_name,
-            city: key.data.merchant_city,
-            amountCents: order.total_cents,
-            txid: orderTxid(order.number),
-          })
-        : null,
-    // Counted here: the phone's clock may be wrong. Negative: how long ago the time ended.
-    pix_seconds_left: charge.data ? Math.round((Date.parse(charge.data.expires_at) - Date.now()) / 1000) : null,
-    pix_whatsapp: !phone ? null : automatic ? pixHelpLink(message) : pixReceiptLink(message),
-  };
-}
 
 async function handleGET(_request: Request, { params }: Context) {
   try {
     const { id, orderId } = await params;
     z.uuid().parse(id);
     z.uuid().parse(orderId);
-    const token = (await cookies()).get(`guest_${id}`)?.value;
-    if (!token) throw new Error("GUEST_SESSION_EXPIRED");
     const client = serviceClient();
-    const { data: session, error: sessionError } = await client
-      .from("guest_sessions")
-      .select("id")
-      .eq("restaurant_id", id)
-      .eq("token_hash", hash(token))
-      .gt("expires_at", new Date().toISOString())
-      .maybeSingle();
-    if (sessionError) throw sessionError;
-    if (!session) throw new Error("GUEST_SESSION_EXPIRED");
+    const guest = await requireGuest(id, client);
     const { data, error } = await client
       .from("orders")
       .select(
@@ -87,7 +28,7 @@ async function handleGET(_request: Request, { params }: Context) {
       )
       .eq("restaurant_id", id)
       // Platform orders have no guest session, so this also keeps them out of the tracking page.
-      .eq("guest_session_id", session.id)
+      .eq("guest_session_id", guest)
       .eq("id", orderId)
       .single();
     if (error && error.code !== "PGRST116") throw error;
@@ -105,7 +46,7 @@ async function handleGET(_request: Request, { params }: Context) {
             .single()
         : { data: null, error: null };
     if (restaurantError) logFailure(restaurantError, "supabase.orders");
-    const pix = await pixForCustomer(client, id, data);
+    const pix = await paymentForCustomer(client, id, data);
     // The customer is waiting: ask the provider too, at most every 15 s, in case its notice is late or lost
     // (sooner while there is no code to pay yet).
     if (pixOpen(pix?.pix_state)) afterResponse(() => syncPayment(orderId, pix?.pix_state === "criando" ? 5 : 15));
@@ -219,7 +160,7 @@ async function handlePATCH(request: Request, { params }: Context) {
     // after the response; failures stay queued and show on the card as sync_error. For an own
     // order the claim simply returns nothing.
     afterResponse(() => drainOutbox(marketplaceDeps(), 20, orderId));
-    // Same for its automatic Pix: a closed order has its charge cancelled or its money returned, and one
+    // Same for its payment on the menu: a closed order has its charge cancelled or its money returned, and one
     // confirmed by hand can no longer be paid. Nothing to claim for the others.
     afterResponse(() => syncPayment(orderId, 0));
     return Response.json(data, { headers: noStore });

@@ -179,6 +179,8 @@ const schema = z.discriminatedUnion("action", [
     action: z.literal("save_payment_fees"),
     card_fee_percent: z.number().min(0).max(15),
     pix_fee_percent: z.number().min(0).max(15),
+    // The card paid on the menu; the screen only sends it once migration 031 is there.
+    online_card_fee_percent: z.number().min(0).max(15).optional(),
   }),
 ]);
 async function handlePOST(
@@ -458,6 +460,7 @@ async function handlePOST(
           p_restaurant: id,
           p_card: body.card_fee_percent,
           p_pix: body.pix_fee_percent,
+          ...(body.online_card_fee_percent === undefined ? {} : { p_online_card: body.online_card_fee_percent }),
         });
       if (result.error) {
         const code = errorCode(result.error);

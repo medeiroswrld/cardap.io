@@ -748,7 +748,7 @@ await ok("a new try is refused when the order no longer waits, its time is over 
   await db.query("update order_payments set expires_at=now()-interval '1 second' where order_id=$1", [order.id]);
   assert.equal(await restart(order.id, order.charge, "pix"), false);
   await db.query("update order_payments set expires_at=now()+interval '10 minutes',past_ids=array(select 'ORDold'||n from generate_series(1,10) n) where order_id=$1", [order.id]);
-  assert.equal(await restart(order.id, order.charge, "pix"), false);
+  assert.equal(await restart(order.id, order.charge, "cartao_online"), false);
   await db.query("update order_payments set past_ids='{}' where order_id=$1", [order.id]);
   await settle(order.id, order.charge);
   assert.equal(await restart(order.id, order.charge, "pix"), false, "it was paid meanwhile");
@@ -756,6 +756,11 @@ await ok("a new try is refused when the order no longer waits, its time is over 
   await advance(staff, cancelled.id, "aguardando_pagamento", "cancelado", "Fechamos");
   assert.equal(await restart(cancelled.id, cancelled.charge, "pix"), false);
   await close(cancelled.id);
+  // However many cards were refused, Pix is still a way out.
+  const insisted = await cardCharged();
+  await db.query("update order_payments set past_ids=array(select 'ORDold'||n from generate_series(1,10) n) where order_id=$1", [insisted.id]);
+  assert.equal(await restart(insisted.id, insisted.charge, "pix"), true);
+  await close(insisted.id);
   // Never opened: the customer may try again too.
   const unopened = await place(byCard());
   await refuse(unopened.id);
