@@ -9,6 +9,7 @@ type Save = (body: unknown) => Promise<void>;
 export function PixSettings({ data, save, busy }: { data: Workspace; save: Save; busy: boolean }) {
   const [error, setError] = useState("");
   const pix = data.pix;
+  const account = data.payments;
   async function submit(values: { pix_key: string; key_type?: PixKeyType; merchant_name: string; merchant_city: string }) {
     try {
       setError("");
@@ -37,11 +38,17 @@ export function PixSettings({ data, save, busy }: { data: Workspace; save: Save;
         });
       }}
     >
-      <h2>Pix pelo cardápio</h2>
+      <h2>{account?.available || account?.connected ? "Pix com a chave do seu banco" : "Pix pelo cardápio"}</h2>
+      {account?.connected && !account.broken && (
+        <p className="field-help">
+          Com o Mercado Pago conectado, esta chave fica de reserva: só entra se ele não conseguir gerar o Pix de um
+          pedido.
+        </p>
+      )}
       <p className="field-help">
-        Com a chave cadastrada, quem escolhe Pix na retirada ou entrega paga na hora pelo QR Code.
-        O pedido fica em &quot;Aguardando pagamento&quot; até a equipe clicar em &quot;Pix recebido&quot;.
-        O cliente envia o comprovante para o telefone do restaurante no WhatsApp.
+        Serve a chave de qualquer banco, como Nubank, Itaú ou Caixa. Com ela cadastrada, quem escolhe Pix na retirada
+        ou entrega paga na hora pelo QR Code. O pedido fica em &quot;Aguardando pagamento&quot; até a equipe clicar em
+        &quot;Pix recebido&quot;. O cliente envia o comprovante para o telefone do restaurante no WhatsApp.
       </p>
       <label className="form-label">
         Tipo da chave

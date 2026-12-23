@@ -447,6 +447,18 @@ await ok("work is taken once at a time, with waits that grow after failures", as
   await close(order.id);
 });
 
+await ok("while the customer has no code yet, the next try comes sooner", async () => {
+  const order = await place();
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);
+  assert.equal((await claim({ order: order.id })).length, 1);
+  await server("select fail_order_payment($1,'timeout')", [order.id]);
+  await db.query("update order_payments set checked_at=now()-interval '4 seconds' where order_id=$1", [order.id]);
+  assert.equal((await claim({ order: order.id, age: 5 })).length, 0);
+  await db.query("update order_payments set checked_at=now()-interval '6 seconds' where order_id=$1", [order.id]);
+  assert.equal((await claim({ order: order.id, age: 5 })).length, 1);
+  await close(order.id);
+});
+
 await ok("a notice finds its charge by id, or by the order when it outran our record", async () => {
   const order = await place();
   const find = (id, reference = null) => server("select * from find_order_payment('mercadopago',$1,$2)", [id, reference]);

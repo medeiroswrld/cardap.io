@@ -1,0 +1,134 @@
+"use client";
+import { useState } from "react";
+import { requestJson } from "@/lib/client-api";
+import type { Workspace } from "@/lib/connected-types";
+import type { ConnectResult } from "@/lib/payments/connection";
+import { Button } from "./ui/button";
+
+/** What the owner reads when Mercado Pago sends them back (?pix=, from the callback route). */
+const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", string> = {
+  conectado: "Mercado Pago conectado. Faça um pedido pequeno no Pix para conferir: ele se confirma sozinho.",
+  recusado: "O Mercado Pago não aceitou a autorização. Conecte de novo.",
+  andamento: "Há pedidos esperando o Pix na conta atual. Espere terminar (até 30 minutos) e conecte a outra conta.",
+  teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
+  cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
+  expirado: "O prazo para conectar acabou. Comece de novo.",
+  erro: "Não foi possível concluir a conexão com o Mercado Pago. Tente de novo em instantes.",
+};
+
+export const pixReturnMessage = (code: string | null) =>
+  code !== null && Object.hasOwn(PIX_RETURN, code) ? PIX_RETURN[code as keyof typeof PIX_RETURN] : "";
+
+/** The restaurant's own Mercado Pago account: with it, the Pix of the menu confirms itself. */
+export function PaymentConnection({
+  restaurantId,
+  payments,
+  inPlan,
+  hasKey,
+  busy,
+  onChanged,
+}: {
+  restaurantId: string;
+  payments: NonNullable<Workspace["payments"]>;
+  /** False on Essencial, for an account connected before a plan change. */
+  inPlan: boolean;
+  /** The fixed key (PixSettings), which takes over when there is no account. */
+  hasKey: boolean;
+  busy: boolean;
+  onChanged: () => Promise<void>;
+}) {
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const endpoint = `/api/restaurants/${restaurantId}/payments`;
+  const disabled = busy || working;
+
+  async function run(work: () => Promise<void>) {
+    setError("");
+    setWorking(true);
+    try {
+      await work();
+    } catch (err) {
+      setError((err as Error).message);
+      setWorking(false);
+    }
+  }
+  // Leaves for Mercado Pago's page: the button stays busy while the browser goes, and works again for
+  // someone who comes back with the browser's Back button.
+  const connect = () =>
+    void run(async () => {
+      const { url } = await requestJson<{ url: string }>(endpoint, {});
+      window.location.assign(url);
+      setTimeout(() => setWorking(false), 5000);
+    });
+  const disconnect = () => {
+    const after = hasKey
+      ? "Os próximos pedidos com Pix usam a sua chave e a equipe confirma cada um."
+      : "O cardápio deixa de oferecer o Pix.";
+    if (!window.confirm(`Desconectar o Mercado Pago? ${after}`)) return;
+    void run(async () => {
+      await requestJson(endpoint, {}, "DELETE");
+      await onChanged();
+      setWorking(false);
+    });
+  };
+
+  return (
+    <section className="admin-panel connected-panel form-stack" aria-labelledby="payment-connection-title">
+      <h2 id="payment-connection-title">Pix que se confirma sozinho</h2>
+      {payments.connected ? (
+        <>
+          <p>
+            <strong>Mercado Pago</strong> · {payments.broken ? "Desconectado" : "Conectado"}
+            {payments.live === false && " (conta de teste)"}
+          </p>
+          {payments.broken ? (
+            <p role="alert" className="form-error">
+              O Mercado Pago não aceita mais a autorização do restaurante. Conecte de novo para o Pix voltar a se
+              confirmar sozinho.
+            </p>
+          ) : inPlan ? (
+            <p className="field-help">
+              O cliente paga e o pedido vai direto para a cozinha. O dinheiro cai na conta do restaurante no Mercado
+              Pago. Pedido pago e cancelado tem o Pix devolvido por aqui.
+            </p>
+          ) : (
+            <p className="notice">
+              O Pix que se confirma sozinho faz parte do plano Profissional. No plano atual, os pedidos usam a chave Pix
+              abaixo.
+            </p>
+          )}
+        </>
+      ) : (
+        <div className="field-help payment-help">
+          <p>
+            Conecte a conta do Mercado Pago do restaurante. O cliente paga e o pedido vai direto para a cozinha, sem
+            ninguém conferir o banco. O dinheiro cai na conta do restaurante, com a taxa do Mercado Pago por Pix
+            recebido.
+          </p>
+          <p>Antes de conectar, cadastre uma chave Pix no Mercado Pago: sem ela, o código do pedido não é gerado.</p>
+          <p>
+            Recebe no Nubank ou em outro banco? Use uma conta do Mercado Pago só para receber e transfira o saldo para o
+            seu banco. Ou receba direto nele com a chave Pix abaixo: aí a equipe confirma cada pagamento.
+          </p>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      <div className="marketplace-actions">
+        {inPlan && payments.available && (!payments.connected || payments.broken) && (
+          <Button type="button" disabled={disabled} onClick={connect}>
+            {working ? "Abrindo…" : payments.connected ? "Conectar de novo" : "Conectar Mercado Pago"}
+          </Button>
+        )}
+        {payments.connected && (
+          <Button type="button" variant="outline" disabled={disabled} onClick={disconnect}>
+            Desconectar
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}

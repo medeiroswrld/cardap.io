@@ -245,7 +245,8 @@ language sql security definer set search_path=public as $$
    and (p.lease_until is null or p.lease_until<now())
    and (p.checked_at is null or p.checked_at<=now()-make_interval(secs=>greatest(coalesce(p_min_age_seconds,0),
      case when p.attempts=0 or (p_order is not null and coalesce(p_min_age_seconds,0)=0) then 0
-      when p_order is not null then least(120,15*p.attempts)
+      -- Sooner while the customer is on the screen waiting for the code.
+      when p_order is not null then least(120,case when o.pix_state='criando' then 5 else 15 end*p.attempts)
       else least(3600,(15*power(2,least(p.attempts,8)))::integer) end)))
   order by p.checked_at nulls first
   limit greatest(coalesce(p_limit,1),1)

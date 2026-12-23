@@ -1,6 +1,7 @@
 import { nextAction, statusLabel, type Fulfillment, type OrderStatus } from "./order-flow";
 import { acceptDeadline, deadlineState } from "./marketplaces/status";
 import { allows, stateBlocks, type Plan } from "./plans";
+import { waitsForPix, type PixState } from "./pix-state";
 
 const OPEN: OrderStatus[] = [
   "aguardando_pagamento",
@@ -141,12 +142,23 @@ export function waitingPickupLabel(
     : null;
 }
 
-// The board's main step: none while a platform courier is coming (the platform concludes the order).
+// The board's main step: none while a platform courier is coming (the platform concludes the order) or
+// while the order waits for a Pix that confirms itself (the card shows "Conferir Pix" instead).
 export function boardNextAction(
-  order: ChannelOrder & { external_logistics?: boolean | null; fulfillment: Fulfillment; status: OrderStatus },
+  order: ChannelOrder & {
+    external_logistics?: boolean | null;
+    fulfillment: Fulfillment;
+    status: OrderStatus;
+    pix_state?: PixState | null;
+  },
 ) {
   if (collectsOnPlatform(order) && (order.status === "pronto" || order.status === "saiu_para_entrega")) return null;
-  return nextAction(order.status, order.fulfillment);
+  if (waitsForPix(order)) return null;
+  const next = nextAction(order.status, order.fulfillment);
+  // The money is in, only not the amount of the order.
+  return next && order.status === "aguardando_pagamento" && order.pix_state === "divergente"
+    ? { ...next, label: "Confirmar pedido" }
+    : next;
 }
 
 export function platformBadge(order: ChannelOrder & { external_display_id?: string | null }) {

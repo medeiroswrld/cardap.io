@@ -5310,6 +5310,18 @@ body:has(.immersive-shell) .toast {
   border-radius: 16px;
   background: var(--soft);
 }
+.pix-payment > p {
+  margin: 0;
+}
+.pix-note {
+  flex-wrap: wrap;
+}
+.pix-note p {
+  margin: 0;
+}
+.pix-payment .form-label {
+  width: 100%;
+}
 .pix-payment textarea {
   width: 100%;
   font-family: ui-monospace, monospace;
@@ -6558,6 +6570,8 @@ html[data-app="menu"]:not([data-own-theme]) .tracking-steps > li.done .step-icon
 .platform-cancel-reasons .checkbox-label input[type="radio"] { margin: 0; }
 .platform-message { margin: 4px 0 0; font-size: 13px; }
 /* iFood and 99Food settings (Conectar iFood). */
+.payment-help { display: grid; gap: 8px; }
+.payment-help p { margin: 0; }
 .marketplace-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .marketplace-steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
 .marketplace-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.08em; }

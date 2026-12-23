@@ -53,6 +53,7 @@ import { CouriersAdmin } from "./couriers/couriers-admin";
 import { CourierSettlement } from "./couriers/courier-settlement";
 import { MenuThemeSettings } from "./menu-theme-settings";
 import { PixSettings } from "./pix-settings";
+import { PaymentConnection, pixReturnMessage } from "./payment-connection";
 import { BagSuggestionsSettings } from "./bag-suggestions-settings";
 import { CustomersPanel } from "./crm/customers-panel";
 import { CampaignPanel } from "./crm/campaign-panel";
@@ -125,8 +126,15 @@ const SECTION_ICONS: Record<SectionKey, LucideIcon> = {
 export function ConnectedAdmin({ id }: { id: string }) {
   const router = useRouter();
   const [data, setData] = useState<Workspace | null>(null);
-  const [openPage, setPage] = useState<PageKey>("resumo");
-  const documentRejected = useSearchParams().get("pagamento") === "documento";
+  const search = useSearchParams();
+  const documentRejected = search.get("pagamento") === "documento";
+  // Back from Mercado Pago (callback route): the answer shows once, over the settings it is about.
+  const pixAnswer = search.get("pix");
+  const [pixReturn, setPixReturn] = useState(() => pixReturnMessage(pixAnswer));
+  const [openPage, setPage] = useState<PageKey>(pixReturn ? "configuracoes" : "resumo");
+  useEffect(() => {
+    if (pixAnswer) window.history.replaceState(null, "", window.location.pathname);
+  }, [pixAnswer]);
   const [lastTab, setLastTab] = useState<Partial<Record<SectionKey, PageKey>>>(
     {},
   );
@@ -418,6 +426,14 @@ export function ConnectedAdmin({ id }: { id: string }) {
               </button>
             </div>
           )}
+          {pixReturn && page === "configuracoes" && (
+            <div role="status" className="notice">
+              <p>{pixReturn}</p>
+              <Button variant="ghost" onClick={() => setPixReturn("")}>
+                Entendi
+              </Button>
+            </div>
+          )}
           {blocked && !owner && <StaffBillingNotice state={billingState} />}
           {data && !staffBlocked && (
             <>
@@ -527,6 +543,8 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     timeZone={data.restaurant.timezone}
                     platformAlerts={alerts.platformNotices}
                     onDismissPlatformAlert={alerts.dismissPlatformNotice}
+                    pixProblems={data.pix_problems}
+                    pixDisconnected={data.payments?.broken}
                   />
                 </>
               )}
@@ -544,6 +562,27 @@ export function ConnectedAdmin({ id }: { id: string }) {
                   <SettingsForm data={data} save={save} busy={busy} />
                   <MenuThemeSettings data={data} save={save} busy={busy} fullTheme={allows(plan, "theme_full")} onUpgrade={upgrade} />
                   <DeliverySettings data={data} save={save} busy={busy} onCouriersChanged={() => void refresh()} />
+                  {data.payments?.connected || (data.payments?.available && allows(plan, "pix_auto")) ? (
+                    <PaymentConnection
+                      restaurantId={id}
+                      payments={data.payments}
+                      inPlan={allows(plan, "pix_auto")}
+                      hasKey={!!data.pix}
+                      busy={busy}
+                      onChanged={async () => {
+                        setPixReturn("");
+                        await refresh();
+                      }}
+                    />
+                  ) : (
+                    data.payments?.available && (
+                      <PlanLockInline
+                        title="Pix que se confirma sozinho"
+                        benefit="Conecte o Mercado Pago do restaurante: o cliente paga e o pedido vai direto para a cozinha."
+                        onUpgrade={upgrade}
+                      />
+                    )
+                  )}
                   <PixSettings data={data} save={save} busy={busy} />
                   {allows(plan, "finance") ? (
                     <PaymentFeesSettings restaurantId={id} save={save} busy={busy} />

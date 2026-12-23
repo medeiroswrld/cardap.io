@@ -105,8 +105,9 @@ async function handleGET(_request: Request, { params }: Context) {
         : { data: null, error: null };
     if (restaurantError) logFailure(restaurantError, "supabase.orders");
     const pix = await pixForCustomer(client, id, data);
-    // The customer is waiting: ask the provider too, at most every 15 s, in case its notice is late or lost.
-    if (pixOpen(pix?.pix_state)) afterResponse(() => syncPayment(orderId, 15));
+    // The customer is waiting: ask the provider too, at most every 15 s, in case its notice is late or lost
+    // (sooner while there is no code to pay yet).
+    if (pixOpen(pix?.pix_state)) afterResponse(() => syncPayment(orderId, pix?.pix_state === "criando" ? 5 : 15));
     // Courier only while this guest's order is out for delivery in an active run; first name and last position, never phone.
     let courier: (NonNullable<ReturnType<typeof courierForCustomer>> & { restaurant: { lat: number; lng: number } | null }) | null = null;
     const runId = data.run_id;

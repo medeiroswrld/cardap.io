@@ -44,18 +44,31 @@ export function pixUnpaid(order: PixOrder) {
 /** Cancelling an order that was paid returns the money (order_pix_on_close). */
 export const cancelRefunds = (state: Maybe) => state === "pago" || state === "divergente";
 
+/** What the card says while the order waits for its automatic Pix, `minutes` after it was placed. */
+export function pixWaitingNote(state: Maybe, minutes: number) {
+  if (state !== "criando") return "Confirma sozinho assim que o cliente pagar.";
+  return minutes < 1
+    ? "Gerando o código do Pix…"
+    : "O Mercado Pago ainda não gerou o código deste Pix. Se repetir, veja se a conta tem uma chave Pix cadastrada.";
+}
+
 /** What the team reads on the card, besides the payment line. */
 export function pixTeamNote(order: PixOrder, total: string): { text: string; attention: boolean } | null {
   switch (order.pix_state) {
     case "manual":
       return order.status === "aguardando_pagamento"
-        ? { text: "O Mercado Pago não gerou este Pix, então o cliente paga na sua chave. Confira no seu banco antes de confirmar.", attention: true }
+        ? {
+            text: "O Mercado Pago não gerou este Pix, então o cliente paga na sua chave: confira no seu banco antes de confirmar. Se repetir, veja se a conta do Mercado Pago tem uma chave Pix cadastrada.",
+            attention: true,
+          }
         : null;
     case "divergente":
-      return {
-        text: `O cliente pagou no Pix um valor diferente de ${total}. Confira no app do Mercado Pago e confirme o pedido, ou cancele para devolver.`,
-        attention: true,
-      };
+      return order.status === "aguardando_pagamento"
+        ? {
+            text: `O cliente pagou no Pix um valor diferente de ${total}. Confira no app do Mercado Pago e confirme o pedido, ou cancele para devolver.`,
+            attention: true,
+          }
+        : { text: `Confirmado com um Pix de valor diferente de ${total}.`, attention: false };
     case "devolver":
       return { text: `Devolvendo o Pix de ${total} ao cliente…`, attention: false };
     case "devolvido":

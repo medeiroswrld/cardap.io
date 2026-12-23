@@ -42,6 +42,7 @@ import {
   type PlatformNotice,
 } from "@/lib/order-board";
 import type { Plan } from "@/lib/plans";
+import { cancelRefunds, pixTeamNote, pixWaitingNote, waitsForPix, type PixState } from "@/lib/pix-state";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
 import { benefitLine, changeToBring, documentLabel, needsDeliveryCode, readOrderInfo } from "@/lib/marketplaces/info";
@@ -55,6 +56,8 @@ import { PlatformCancelDialog, platformError } from "./platform-cancel-dialog";
 
 const NO_LINKS: MarketplaceLink[] = [];
 const NO_NOTICES: PlatformNotice[] = [];
+type PixProblem = { id: string; number: number; total_cents: number; pix_state: PixState };
+const NO_PROBLEMS: PixProblem[] = [];
 
 type Change = (
   order: RealOrder,
@@ -80,6 +83,8 @@ export function OrderBoard({
   timeZone,
   platformAlerts = NO_NOTICES,
   onDismissPlatformAlert,
+  pixProblems = NO_PROBLEMS,
+  pixDisconnected = false,
 }: {
   orders: RealOrder[];
   busy: boolean;
@@ -101,6 +106,9 @@ export function OrderBoard({
   // Platform cancellations and refused cancellations seen while the board is open.
   platformAlerts?: PlatformNotice[];
   onDismissPlatformAlert?: (id: string) => void;
+  // Automatic Pix: money still to be settled with a customer, and an account that needs connecting again.
+  pixProblems?: PixProblem[];
+  pixDisconnected?: boolean;
 }) {
   const [selected, setSelected] = useState<RealOrder | null>(null);
   const [status, setStatus] = useState<OrderStatus>("em_preparo");
@@ -114,6 +122,8 @@ export function OrderBoard({
   const [confirmReturn, setConfirmReturn] = useState<string | null>(null);
   const [platformDetail, setPlatformDetail] = useState("");
   const [platformCancel, setPlatformCancel] = useState<{ order: RealOrder; refuse: boolean } | null>(null);
+  // What Mercado Pago answered the last time the team checked an order's Pix, by order.
+  const [pixAnswers, setPixAnswers] = useState<Record<string, string>>({});
   // Ticks every second only while a platform order waits for acceptance (countdown) or for the
   // platform's answer to our cancellation (stale after 15 minutes).
   const counting = orders.some(
@@ -183,6 +193,31 @@ export function OrderBoard({
     void act(`${key}:${order.id}`, async () => {
       await requestJson(`/api/restaurants/${restaurantId}/orders/${order.id}/platform`, body);
     });
+  const pixPost = (id: string, action: "check" | "refund" | "resolved") =>
+    requestJson<Pick<RealOrder, "status" | "pix_state">>(`/api/restaurants/${restaurantId}/orders/${id}/pix`, { action });
+  // The order is only confirmed by hand after Mercado Pago did not say it was paid, or did not answer.
+  const checkPix = (order: RealOrder) =>
+    void act(`pix:${order.id}`, async () => {
+      const answer = await pixPost(order.id, "check").then(
+        (now) => (waitsForPix(now) ? "O Mercado Pago ainda não mostra este Pix como pago." : ""),
+        (err: Error) => err.message,
+      );
+      setPixAnswers((prev) => ({ ...prev, [order.id]: answer }));
+    });
+  const settlePix = (problem: PixProblem, action: "refund" | "resolved") => {
+    const total = money(problem.total_cents);
+    const question =
+      action === "refund"
+        ? `Devolver ${total} ao cliente do pedido #${problem.number} pelo Mercado Pago?`
+        : `O cliente do pedido #${problem.number} já recebeu os ${total} de volta?`;
+    if (!window.confirm(question)) return;
+    void act(`pix:${problem.id}`, async () => {
+      const now = await pixPost(problem.id, action);
+      if (now.pix_state === "devolvido") setNotice(`Pedido #${problem.number}: ${total} devolvidos ao cliente.`);
+      if (now.pix_state === "devolver")
+        setNotice(`Pedido #${problem.number}: devolução pedida ao Mercado Pago. Se ele não concluir, o aviso volta aqui.`);
+    });
+  };
   const topNotices = history ? [] : platformNotices(marketplaceLinks);
   const banner = planBanner(marketplaceLinks, plan, billingState);
   const autoAcceptedOrders = orders.filter((o) => autoAccepted.includes(o.id));
@@ -209,6 +244,42 @@ export function OrderBoard({
             <p key={text} className="notice">
               {text}
             </p>
+          ))}
+        </div>
+      )}
+      {pixDisconnected && (
+        <p role="status" className="notice">
+          O Mercado Pago foi desconectado e o Pix parou de se confirmar sozinho. O dono precisa conectar de novo em
+          Configurações.
+        </p>
+      )}
+      {pixProblems.length > 0 && (
+        <div role="alert" className="platform-notices">
+          {pixProblems.map((problem) => (
+            <div key={problem.id} className="notice delivery-issue">
+              <p>
+                <strong>Pedido #{problem.number}:</strong>{" "}
+                {pixTeamNote({ status: "cancelado", pix_state: problem.pix_state }, money(problem.total_cents))?.text}
+              </p>
+              <div className="connected-order-actions">
+                <Button
+                  variant="outline"
+                  disabled={busy || !!acting}
+                  aria-label={`Devolver o Pix do pedido #${problem.number}`}
+                  onClick={() => settlePix(problem, "refund")}
+                >
+                  {acting === `pix:${problem.id}` ? "Enviando…" : "Devolver Pix"}
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={busy || !!acting}
+                  aria-label={`O Pix do pedido #${problem.number} já foi resolvido com o cliente`}
+                  onClick={() => settlePix(problem, "resolved")}
+                >
+                  Já resolvi
+                </Button>
+              </div>
+            </div>
           ))}
         </div>
       )}
@@ -280,8 +351,10 @@ export function OrderBoard({
                     order.payment_method === "online"
                       ? onlinePaymentLabel(channel ?? "ifood")
                       : order.payment_method
-                        ? staffPaymentLabel(order.payment_method, order.order_status_events)
+                        ? staffPaymentLabel(order.payment_method, order.order_status_events, order.pix_state)
                         : "";
+                  const autoPix = waitsForPix(order);
+                  const pixNote = pixTeamNote(order, money(order.total_cents));
                   const toBring = changeToBring(order.change_for_cents, info?.cashDueCents ?? order.total_cents);
                   return (
                     <article
@@ -342,6 +415,16 @@ export function OrderBoard({
                           Pix de {money(order.total_cents)} · esperando há{" "}
                           {minutesWaiting(order.created_at, Date.now())} min
                         </p>
+                      )}
+                      {autoPix && (
+                        <p role="status">
+                          {pixAnswers[order.id] || pixWaitingNote(order.pix_state, minutesWaiting(order.created_at, Date.now()))}
+                        </p>
+                      )}
+                      {pixNote && (
+                        <div className={pixNote.attention ? "notice delivery-issue" : "notice"}>
+                          <p>{pixNote.text}</p>
+                        </div>
                       )}
                       {online && order.customer_phone && (
                         <p>Telefone: {order.customer_phone}</p>
@@ -582,7 +665,7 @@ export function OrderBoard({
                               disabled={busy || !!acting}
                               onClick={() => open(order, "cancelado")}
                             >
-                              Cancelar
+                              {cancelRefunds(order.pix_state) ? "Cancelar e devolver o Pix" : "Cancelar"}
                             </Button>
                           </div>
                         </div>
@@ -628,6 +711,25 @@ export function OrderBoard({
                               }
                             >
                               Desfazer
+                            </Button>
+                          )}
+                          {autoPix && (
+                            <Button
+                              disabled={busy || !!acting}
+                              aria-label={`Conferir o Pix do pedido #${order.number}`}
+                              onClick={() => checkPix(order)}
+                            >
+                              {acting === `pix:${order.id}` ? "Conferindo…" : "Conferir Pix"}
+                            </Button>
+                          )}
+                          {autoPix && pixAnswers[order.id] && (
+                            <Button
+                              variant="outline"
+                              disabled={busy || !!acting}
+                              aria-label={`Confirmar à mão o Pix do pedido #${order.number}`}
+                              onClick={() => open(order, "recebido")}
+                            >
+                              Confirmar à mão
                             </Button>
                           )}
                           {next && !(cancelKind === "merchant" && order.status === "aguardando_aceite") && (
@@ -688,7 +790,7 @@ export function OrderBoard({
                               disabled={busy}
                               onClick={() => open(order, "cancelado")}
                             >
-                              Cancelar pedido
+                              {cancelRefunds(order.pix_state) ? "Cancelar e devolver o Pix" : "Cancelar pedido"}
                             </Button>
                           )}
                         </div>
@@ -790,6 +892,9 @@ export function OrderBoard({
                   minLength={3}
                   maxLength={300}
                 />
+                {cancelRefunds(selected.pix_state) && (
+                  <small className="field-help">O Pix volta para o cliente pelo Mercado Pago.</small>
+                )}
               </label>
             ) : (
               <>
@@ -797,6 +902,12 @@ export function OrderBoard({
                   Atualizar para{" "}
                   <strong>{statusLabel(status, selected.fulfillment)}</strong>.
                 </p>
+                {waitsForPix(selected) && (
+                  <p className="notice">
+                    O Mercado Pago não mostra este Pix como pago. Confirme só se o dinheiro já entrou de outro jeito: o
+                    código deste pedido deixa de valer.
+                  </p>
+                )}
                 {kind === "accept" && (
                   <label className="form-label">
                     {platformChannel(selected)

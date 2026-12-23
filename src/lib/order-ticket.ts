@@ -2,6 +2,7 @@
 // the browser. Pure functions: the component only opens the print dialog.
 import { fulfillmentLabel, staffPaymentLabel, type Fulfillment, type PaymentMethod } from "./order-flow";
 import type { AddOn } from "./product-options";
+import type { PixState } from "./pix-state";
 import { documentLabel, readOrderInfo } from "./marketplaces/info";
 
 export type PaperWidth = 58 | 80;
@@ -29,6 +30,7 @@ export type TicketOrder = {
   // Platform display data (migration 026): card brand, CPF/CNPJ, pickup code, notes, discounts.
   external_info?: unknown;
   order_status_events?: { status: string }[];
+  pix_state?: PixState | null;
   dining_tables: { number: number } | null;
   order_addresses: {
     zone_name: string;
@@ -169,7 +171,7 @@ export function ticketHtml(
   if (order.payment_method === "online") {
     parts.push(`<div class="strong">Pagamento: ${e(`Pago online no ${platform ?? "aplicativo"}`)}</div>`);
   } else if (order.payment_method) {
-    parts.push(`<div>Pagamento: ${e(staffPaymentLabel(order.payment_method, order.order_status_events))}</div>`);
+    parts.push(`<div>Pagamento: ${e(staffPaymentLabel(order.payment_method, order.order_status_events, order.pix_state))}</div>`);
     if (order.change_for_cents)
       parts.push(
         `<div class="strong">Troco para ${brl(order.change_for_cents)} (levar ${brl(order.change_for_cents - (info?.cashDueCents ?? order.total_cents))})</div>`,

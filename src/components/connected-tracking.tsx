@@ -17,6 +17,7 @@ import { requestJson } from "@/lib/client-api";
 import { loadGuestOrders } from "@/lib/guest-orders";
 import { GoogleReviewInvite, ProductFeedbackModal } from "./product-feedback";
 import { PixPayment } from "./pix-payment";
+import { pixCustomerNote, pixPaid } from "@/lib/pix-state";
 import { ModeToggle } from "./mode-toggle";
 import { useMenuTheme } from "./use-menu-theme";
 import { hasOwnStyle, type MenuTheme } from "@/lib/menu-theme";
@@ -34,6 +35,22 @@ function arrivalText(order: RealOrder) {
 
 function ageText(seconds: number) {
   return seconds < 60 ? `Atualizado há ${seconds} s` : `Atualizado há ${Math.floor(seconds / 60)} min`;
+}
+
+// Money that has to come back to the customer, after the order was paid.
+function PixNote({ order }: { order: RealOrder }) {
+  const note = order.status === "aguardando_pagamento" ? null : pixCustomerNote(order, money(order.total_cents));
+  if (!note) return null;
+  return (
+    <div className="notice pix-note" role="status">
+      <p>{note.text}</p>
+      {note.help && order.pix_whatsapp && (
+        <a className="button button-outline" href={order.pix_whatsapp} target="_blank" rel="noopener noreferrer">
+          Falar com o restaurante
+        </a>
+      )}
+    </div>
+  );
 }
 
 // Courier on the map while the order is out for delivery. Without a recent position only the ETA shows.
@@ -215,9 +232,13 @@ export function ConnectedTracking({
           {order.status === "saiu_para_entrega" && <DeliveryProgress order={order} />}
           {order.status === "aguardando_pagamento" && <PixPayment order={order} />}
           {order.status !== "aguardando_pagamento" && paysFirst(order) &&
-            !["cancelado", "recusado"].includes(order.status) && (
-              <p className="notice">Pagamento confirmado pelo restaurante.</p>
+            !["cancelado", "recusado"].includes(order.status) &&
+            (order.pix_state === "pago" || !pixPaid(order.pix_state)) && (
+              <p className="notice" role="status">
+                {order.pix_state === "pago" ? "Pagamento confirmado." : "Pagamento confirmado pelo restaurante."}
+              </p>
             )}
+          <PixNote order={order} />
           {order.order_addresses && (
             <p>
               Entregar em {order.order_addresses.street},{" "}

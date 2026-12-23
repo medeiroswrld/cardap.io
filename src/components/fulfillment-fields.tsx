@@ -155,7 +155,7 @@ export function FulfillmentFields({
       </fieldset>
       {draft.payment === "pix" && options.pixOnline && (
         <p className="field-help">
-          Você paga pelo Pix na próxima tela. O pedido vai para a cozinha assim que o restaurante confirmar o pagamento.
+          Você paga pelo Pix na próxima tela. O pedido vai para a cozinha assim que o pagamento for confirmado.
         </p>
       )}
       {draft.payment === "dinheiro" && (
@@ -203,7 +203,12 @@ export function FulfillmentTotals({
         </div>
       )}
       <div className="total-row">
-        <span>Total • pagamento na {draft.fulfillment === "entrega" ? "entrega" : "retirada"}</span>
+        <span>
+          Total •{" "}
+          {draft.payment === "pix" && options.pixOnline
+            ? "Pix na próxima tela"
+            : `pagamento na ${draft.fulfillment === "entrega" ? "entrega" : "retirada"}`}
+        </span>
         <strong>{money(totals.total - (discount?.cents ?? 0))}</strong>
       </div>
     </>

@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { pendingCount, shouldPlayAlert } from "@/lib/order-alerts";
+import { newsIds, pendingCount, shouldPlayAlert } from "@/lib/order-alerts";
 import type { RealOrder } from "@/lib/connected-types";
 import {
   autoAcceptedIds,
@@ -109,7 +109,7 @@ export function useOrderAlerts(orders: RealOrder[] | undefined) {
   useEffect(() => {
     latest.current = orders;
     if (!orders) return;
-    const ids = orders.map((o) => o.id);
+    const ids = newsIds(orders);
     if (seen.current === null) {
       seen.current = new Set(ids); // first load is not "new"
       return;

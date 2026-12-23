@@ -1,4 +1,5 @@
 import { staffPaymentLabel, type Fulfillment, type PaymentMethod } from "./order-flow";
+import type { PixState } from "./pix-state";
 
 export function orderTotals(
   subtotal: number,
@@ -41,6 +42,7 @@ export type WhatsAppOrder = {
     reference: string;
   } | null;
   order_status_events?: { status: string }[];
+  pix_state?: PixState | null;
   restaurantName: string;
 };
 
@@ -64,7 +66,7 @@ export function whatsappConfirmationLink(order: WhatsAppOrder) {
   } else if (order.fulfillment === "retirada") lines.push("Retirada no balcão.");
   if (order.payment_method)
     lines.push(
-      `Pagamento: ${staffPaymentLabel(order.payment_method, order.order_status_events)}` +
+      `Pagamento: ${staffPaymentLabel(order.payment_method, order.order_status_events, order.pix_state)}` +
         (order.change_for_cents
           ? ` (troco para ${brl(order.change_for_cents)})`
           : ""),
