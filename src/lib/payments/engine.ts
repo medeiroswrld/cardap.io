@@ -1,31 +1,47 @@
 /**
- * What happens to the money of an automatic Pix. The situation lives in orders.pix_state and changes
- * only in the functions of migration 030, which lock the order; here the provider is asked and its
- * answer applied. The new order, the customer's screen, the board, the one-minute routine and the
- * provider's notices all come through here: whichever is first wins, the others find nothing to do.
+ * What happens to the money of a payment made on the menu: the automatic Pix and the card, which the
+ * customer pays on the provider's own page. The situation lives in orders.pix_state and changes only in
+ * the functions of migrations 030 and 031, which lock the order; here the provider is asked and its answer
+ * applied. The new order, the customer's screen, the board, the one-minute routine and the provider's
+ * notices all come through here: whichever is first wins, the others find nothing to do.
  * - Amount and status come from a read made with the restaurant's own authorization, never from a notice.
  * - An unpaid order is only closed once the provider says nobody can pay its charge any more, so money
  *   that lands at the last second is never lost.
- * - When the provider does not create the charge, the order goes on with the fixed key, if there is one.
+ * - When the provider does not create a Pix, the order goes on with the fixed key, if there is one.
+ * - A card that does not go through never ends the order before its time: the customer chooses another card
+ *   or Pix (restartPayment). An order never has two charges that can be paid.
  */
-import { isTestRestaurant, renewAccounts, withToken } from "./connection";
+import { isTestRestaurant, pause, renewAccounts, withToken } from "./connection";
 import { PaymentError } from "./types";
-import type { Charge, OrderPayment, PaymentDeps, PaymentErrorKind, PaymentProvider } from "./types";
+import type { Charge, OnlineMethod, OrderPayment, PaymentDeps, PaymentErrorKind, PaymentProvider } from "./types";
 
 // Longer than any single step: up to five provider calls of 6 s and a wait for a renewal.
 const LEASE_SECONDS = 45;
-// The customer is looking at the screen: after three failures the fixed key takes over.
+// The customer is looking at the screen: after three failures the fixed key takes over (Pix) or the
+// customer is asked what to do (card).
 const CREATE_ATTEMPTS = 3;
 // About an hour of growing waits (claim_order_payments); then the team is asked to settle it.
 const REFUND_ATTEMPTS = 8;
 const BATCH = 5;
 const MAX_ROUNDS = 10;
+// How long a customer's tap waits for another server to finish with the order: about 3 s.
+const TAKE_ATTEMPTS = 6;
+const TAKE_WAIT_MS = 600;
 
 // Shown to the customer and on the board as the reason of the cancelled order.
-const UNPAID = "Pix não pago em 30 minutos";
-const NOT_CREATED = "O Pix não pôde ser gerado";
-const ENDED = "O Pix foi encerrado antes do pagamento";
-const RETURNED = "O Pix foi devolvido";
+const PIX_REASONS = {
+  unpaid: "Pix não pago em 30 minutos",
+  notCreated: "O Pix não pôde ser gerado",
+  ended: "O Pix foi encerrado antes do pagamento",
+  returned: "O Pix foi devolvido",
+};
+const CARD_REASONS: typeof PIX_REASONS = {
+  unpaid: "Pagamento com cartão não concluído em 30 minutos",
+  notCreated: "O pagamento com cartão não pôde ser aberto",
+  ended: "O pagamento com cartão foi encerrado antes de ser concluído",
+  returned: "O pagamento com cartão foi estornado",
+};
+const reasonsOf = (p: OrderPayment) => (p.card ? CARD_REASONS : PIX_REASONS);
 
 /** skipped: nothing to do now, or another server is on it. unavailable: the call failed and will be tried again. */
 export type SyncResult = "ok" | "unavailable" | "skipped";
@@ -59,11 +75,13 @@ async function apply(p: OrderPayment, charge: Charge, deps: PaymentDeps): Promis
     await store.settle(p.orderId, charge.id, charge.paidCents);
   } else if (charge.status === "devolvida") {
     // Returned before we ever saw it paid (the restaurant did it in its own app): the order stops here.
-    if (p.state === "criando" || p.state === "pendente") await store.close(p.orderId, RETURNED);
+    if (p.state === "criando" || p.state === "pendente" || p.state === "recusado") await store.close(p.orderId, reasonsOf(p).returned);
     await store.settle(p.orderId, charge.id, charge.paidCents || p.amountCents);
     await store.finishRefund(p.orderId, true);
   } else if (charge.status === "encerrada") {
-    await store.close(p.orderId, deps.now() >= p.expiresAt ? UNPAID : ENDED);
+    // Closed in time, a card leaves the order standing: refused, or the page was given up there.
+    if (p.card && !over(p, deps)) return store.refuse(p.orderId, charge.id);
+    await store.close(p.orderId, deps.now() >= p.expiresAt ? reasonsOf(p).unpaid : reasonsOf(p).ended);
   }
 }
 
@@ -98,6 +116,7 @@ async function create(p: OrderPayment, deps: PaymentDeps): Promise<void> {
         amountCents: p.amountCents,
         key: `${p.orderId}-criar-${p.keyRound}`,
         test: isTestRestaurant(p.restaurantId, deps.env),
+        card: p.card,
       }),
     ),
   );
@@ -128,9 +147,14 @@ async function refund(p: Recorded, deps: PaymentDeps): Promise<void> {
 
 async function step(p: OrderPayment, deps: PaymentDeps): Promise<void> {
   if (p.externalId === null) {
-    // The charge does not exist (or we never heard of it, so the customer never saw its QR).
+    // The charge does not exist (or we never heard of it, so the customer never saw its QR or its page).
     if (p.state === "criando" && !over(p, deps)) return create(p, deps);
-    return deps.store.close(p.orderId, NOT_CREATED);
+    if (p.state === "recusado") {
+      // The page could not be opened: the next step is the customer's, until the time ends.
+      if (over(p, deps)) await deps.store.close(p.orderId, reasonsOf(p).unpaid);
+      return;
+    }
+    return deps.store.close(p.orderId, reasonsOf(p).notCreated);
   }
   const charge = { ...p, externalId: p.externalId };
   if (p.state === "devolver") return refund(charge, deps);
@@ -148,15 +172,18 @@ async function failed(p: OrderPayment, error: PaymentError, deps: PaymentDeps): 
   const attempts = await store.fail(p.orderId, error.reason, p.state === "criando" ? error.reason !== "no_answer" : refused);
   // Without the app's keys on this server there is nothing to wait for.
   const unset = error.reason === "not_configured";
-  if (p.state === "criando" && (lost || refused || unset || attempts >= CREATE_ATTEMPTS)) await store.useFixedKey(p.orderId);
+  if (p.state === "criando" && (lost || refused || unset || attempts >= CREATE_ATTEMPTS)) {
+    if (p.card) await store.refuse(p.orderId, p.externalId);
+    else await store.useFixedKey(p.orderId);
+  }
   // Nobody can check it any more, and its time is over: the QR no longer works.
-  if (p.state === "cancelar" && lost && deps.now() >= p.expiresAt) await store.close(p.orderId, UNPAID);
+  if (p.state === "cancelar" && lost && deps.now() >= p.expiresAt) await store.close(p.orderId, reasonsOf(p).unpaid);
   if (p.state === "devolver" && (lost || refused || attempts >= REFUND_ATTEMPTS)) await store.finishRefund(p.orderId, false, error.reason);
 }
 
-async function run(p: OrderPayment, deps: PaymentDeps): Promise<"ok" | "unavailable"> {
+async function run(p: OrderPayment, deps: PaymentDeps, work = step): Promise<"ok" | "unavailable"> {
   try {
-    await step(p, deps);
+    await work(p, deps);
   } catch (error) {
     await failed(p, error instanceof PaymentError ? error : new PaymentError("temporary", "internal"), deps);
     if (!(error instanceof PaymentError)) throw error;
@@ -166,14 +193,48 @@ async function run(p: OrderPayment, deps: PaymentDeps): Promise<"ok" | "unavaila
   return "ok";
 }
 
-/** Takes one order's Pix a step further. `minAgeSeconds`: not if it was checked more recently than that. */
+/** Takes one order's payment a step further. `minAgeSeconds`: not if it was checked more recently than that. */
 export async function syncOrder(orderId: string, minAgeSeconds: number, deps: PaymentDeps): Promise<SyncResult> {
   const [payment] = await deps.store.claim({ limit: 1, leaseSeconds: LEASE_SECONDS, minAgeSeconds, orderId });
   return payment ? run(payment, deps) : "skipped";
 }
 
 /**
- * Every open Pix (of one restaurant, or of all) not checked in the last `minAgeSeconds`: the safety net
+ * The customer wants to use another card, or Pix, in an order whose card was refused or not used yet. The
+ * charge in place is closed at the provider before the new one is created; if it turns out paid, that
+ * payment stands. "ok" means the order now shows the truth, whatever it is.
+ */
+export async function restartPayment(orderId: string, method: OnlineMethod, deps: PaymentDeps): Promise<SyncResult> {
+  let payment: OrderPayment | undefined;
+  for (let attempt = 1; ; attempt++) {
+    [payment] = await deps.store.claim({ limit: 1, leaseSeconds: LEASE_SECONDS, minAgeSeconds: 0, orderId });
+    if (payment || attempt === TAKE_ATTEMPTS) break;
+    await pause(TAKE_WAIT_MS, deps);
+  }
+  if (!payment) return "skipped";
+  let restarted = false;
+  const result = await run(payment, deps, async (p) => {
+    if (!p.card || over(p, deps) || (p.state !== "pendente" && p.state !== "recusado")) return step(p, deps);
+    if (p.externalId !== null) {
+      const current = { ...p, externalId: p.externalId };
+      let charge = await withToken(p, deps, (provider, token) => read(provider, token, current));
+      if (open(charge)) {
+        // The page that is open takes any card.
+        if (method === "cartao_online") return;
+        charge = await cancelCharge(current, charge, deps);
+      }
+      if (charge.status !== "encerrada") return apply(p, charge, deps);
+    }
+    restarted = await deps.store.restart(p.orderId, p.externalId, method);
+  });
+  if (!restarted) return result;
+  const created = await syncOrder(orderId, 0, deps);
+  // Another server got to the new charge first.
+  return created === "skipped" ? "ok" : created;
+}
+
+/**
+ * Every open payment (of one restaurant, or of all) not checked in the last `minAgeSeconds`: the safety net
  * for lost notices and for calls that failed. Without a restaurant it also renews authorizations.
  */
 export async function sweepPayments(
@@ -211,8 +272,23 @@ export async function sweepPayments(
  */
 export async function handleNotice(externalId: string, orderHint: string | undefined, deps: PaymentDeps): Promise<void> {
   const p = await deps.store.find("mercadopago", externalId, orderHint);
+  if (p?.past) return returnLeftBehind(p, externalId, deps);
   if (!p || p.state === "devolvido") return;
   const charge = await withToken(p, deps, (provider, token) => read(provider, token, { ...p, externalId: p.externalId ?? externalId }));
-  if (p.externalId === null) await deps.store.record(p.orderId, charge.id, charge.qr);
+  if (p.externalId === null) {
+    // The address of the card's page is only in the answer of the creation, still on its way to the server
+    // that asked: recorded without it, the customer would have nothing to open.
+    if (p.card && open(charge)) return;
+    await deps.store.record(p.orderId, charge.id, charge.qr);
+  }
   if (!open(charge)) await apply(p, charge, deps);
+}
+
+// The customer left this charge for another card or for Pix, and it was closed before the new one existed.
+// If the provider ever says it was paid after all, the whole amount goes back: the order has its own charge.
+async function returnLeftBehind(p: OrderPayment, externalId: string, deps: PaymentDeps): Promise<void> {
+  await withToken(p, deps, async (provider, token) => {
+    const charge = await read(provider, token, { ...p, externalId });
+    if (charge.status === "paga") await provider.refund(token, externalId, `${p.orderId}-devolver-${externalId}`);
+  });
 }

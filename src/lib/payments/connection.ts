@@ -97,6 +97,9 @@ export async function finishPaymentConnect(pending: PendingConnect, code: string
   return "conectado";
 }
 
+export const pause = (ms: number, deps: PaymentDeps): Promise<void> =>
+  deps.sleep ? deps.sleep(ms) : new Promise((resolve) => setTimeout(resolve, ms));
+
 // Renews under the lease. Whatever happens, the lease is replaced by the new tokens, by the broken mark
 // or released.
 async function renewClaimed(ref: AccountRef, claimed: StoredAccount, stale: string | null, provider: PaymentProvider, deps: PaymentDeps): Promise<string> {
@@ -132,13 +135,12 @@ async function renewClaimed(ref: AccountRef, claimed: StoredAccount, stale: stri
 }
 
 async function renew(ref: AccountRef, stale: string | null, provider: PaymentProvider, deps: PaymentDeps): Promise<string> {
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   for (let attempt = 0; ; attempt++) {
     const claimed = await deps.store.claimAccount(ref, LEASE_SECONDS);
     if (claimed) return renewClaimed(ref, claimed, stale, provider, deps);
     if (attempt >= LEASE_WAITS) throw new PaymentError("temporary", "renewing");
     // Another server is renewing (or the connection just broke): wait for what it saves.
-    await sleep(LEASE_WAIT_MS);
+    await pause(LEASE_WAIT_MS, deps);
     const row = await deps.store.account(ref);
     if (!row || row.brokenAt !== null) throw new PaymentError("auth", "not_connected");
     const access = openAccess(ref, row, deps);

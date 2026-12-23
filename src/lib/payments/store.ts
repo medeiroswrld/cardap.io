@@ -1,7 +1,7 @@
-/** PaymentStore over the service-role Supabase client: only the functions of migration 030. */
+/** PaymentStore over the service-role Supabase client: only the functions of migrations 030 and 031. */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { PixState } from "../pix-state";
-import type { AccountRef, OrderPayment, PaymentStore, SealedTokens, StoredAccount } from "./types";
+import type { AccountRef, CardOrder, OrderPayment, PaymentStore, SealedTokens, StoredAccount } from "./types";
 
 type AccountRow = { access_token: string; access_expires_at: string; refresh_token: string; broken_at: string | null };
 type PaymentRow = {
@@ -17,6 +17,9 @@ type PaymentRow = {
   attempts: number;
   pix_state: PixState;
   order_status: string;
+  // Absent before migration 031, when every charge is a Pix.
+  card?: CardOrder | null;
+  past?: boolean;
 };
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -39,6 +42,8 @@ const paymentOf = (r: PaymentRow): OrderPayment => ({
   attempts: r.attempts,
   state: r.pix_state,
   orderStatus: r.order_status,
+  card: r.card ?? null,
+  past: r.past === true,
 });
 
 export function createPaymentStore(client: Pick<SupabaseClient, "rpc">): PaymentStore {
@@ -135,6 +140,12 @@ export function createPaymentStore(client: Pick<SupabaseClient, "rpc">): Payment
     },
     async close(orderId, reason) {
       await call("close_order_payment", { p_order: orderId, p_reason: reason });
+    },
+    async refuse(orderId, externalId) {
+      await call("refuse_order_payment", { p_order: orderId, p_external_id: externalId });
+    },
+    async restart(orderId, externalId, method) {
+      return (await call<boolean>("restart_order_payment", { p_order: orderId, p_external_id: externalId, p_method: method })) === true;
     },
     async useFixedKey(orderId) {
       return (await call<boolean>("use_manual_pix", { p_order: orderId })) === true;

@@ -29,9 +29,18 @@ export type Charge = {
   status: ChargeStatus;
   /** What was paid, in cents; null while nothing was or when the answer does not say. */
   paidCents: number | null;
-  /** The Pix "copia e cola" text. */
+  /**
+   * What the customer pays with: the Pix "copia e cola" text or, for a card, the address of the provider's
+   * page. Only the answer of the creation carries that address.
+   */
   qr: string | null;
 };
+
+/** How an order is paid on the menu (orders.payment_method). */
+export type OnlineMethod = "pix" | "cartao_online";
+
+/** What the provider's card page asks for: who is paying, and to whom. */
+export type CardOrder = { email: string; name: string; phone: string; restaurant: string; slug: string };
 
 export type NewCharge = {
   orderId: string;
@@ -41,6 +50,8 @@ export type NewCharge = {
   key: string;
   /** The test restaurant (MERCADOPAGO_TEST_RESTAURANT): the provider's test data. */
   test: boolean;
+  /** Null for a Pix. */
+  card: CardOrder | null;
 };
 
 export type Tokens = { access: string; refresh: string; expiresAt: number };
@@ -102,9 +113,13 @@ export type OrderPayment = AccountRef & {
   attempts: number;
   state: PixState;
   orderStatus: string;
+  /** Null for a Pix. */
+  card: CardOrder | null;
+  /** Found by a charge the customer already left for another one (order_payments.past_ids). */
+  past: boolean;
 };
 
-/** Service-role access to migration 030. Every change of orders.pix_state happens in its functions. */
+/** Service-role access to migrations 030 and 031. Every change of orders.pix_state happens in its functions. */
 export interface PaymentStore {
   startConnect(input: PendingConnect & { userId: string; stateHash: string; expiresAt: number }): Promise<void>;
   /** Single use, and only for the user who started it. */
@@ -131,6 +146,10 @@ export interface PaymentStore {
   release(orderId: string): Promise<void>;
   settle(orderId: string, externalId: string, paidCents: number): Promise<void>;
   close(orderId: string, reason: string): Promise<void>;
+  /** The card did not go through, or its page could not be opened (null): the customer chooses what to do. */
+  refuse(orderId: string, externalId: string | null): Promise<void>;
+  /** Makes room for a new charge, once this one was closed at the provider. False: the order changed meanwhile. */
+  restart(orderId: string, externalId: string | null, method: OnlineMethod): Promise<boolean>;
   /** The order goes on with the restaurant's fixed key, when it has one. */
   useFixedKey(orderId: string): Promise<boolean>;
   finishRefund(orderId: string, done: boolean, reason?: string): Promise<void>;
@@ -141,6 +160,6 @@ export type PaymentDeps = {
   env: Env;
   now: () => number;
   store: PaymentStore;
-  /** Waits while another server renews an authorization. */
+  /** Waits while another server renews an authorization or works on the same order. */
   sleep?: (ms: number) => Promise<void>;
 };

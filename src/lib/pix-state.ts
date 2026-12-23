@@ -6,6 +6,7 @@
 export type PixState =
   | "criando"
   | "pendente"
+  | "recusado"
   | "manual"
   | "pago"
   | "divergente"

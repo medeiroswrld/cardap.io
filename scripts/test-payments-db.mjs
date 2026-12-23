@@ -705,11 +705,14 @@ await ok("another card or Pix takes the place of the closed charge, within the s
   const order = await cardCharged();
   const before = await payment(order.id);
   assert.equal(await restart(order.id, "ORDoutra", "pix"), false, "only the charge that was closed");
+  await claim({ order: order.id });
   assert.equal(await restart(order.id, order.charge, "cartao_online"), true);
+  assert.equal((await claim({ order: order.id })).length, 0, "still with the server that is replacing it");
+  await server("select release_order_payment($1)", [order.id]);
   const again = await payment(order.id);
   assert.deepEqual(
-    [again.external_id, again.qr_code, again.past_ids, again.key_round, again.attempts, again.checked_at, again.lease_until, again.payer_email],
-    [null, null, [order.charge], before.key_round + 1, 0, null, null, "cliente@exemplo.com.br"],
+    [again.external_id, again.qr_code, again.past_ids, again.key_round, again.attempts, again.checked_at, again.payer_email],
+    [null, null, [order.charge], before.key_round + 1, 0, null, "cliente@exemplo.com.br"],
   );
   assert.deepEqual(again.expires_at, before.expires_at);
   assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);

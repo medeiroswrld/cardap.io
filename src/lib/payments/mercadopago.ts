@@ -1,14 +1,17 @@
 /**
  * Mercado Pago as a payment provider: the restaurant authorizes the Fome Play app (OAuth with PKCE) and
- * each order gets a Pix charge of the Orders API, received straight in the restaurant's account.
+ * each order gets a charge of the Orders API, received straight in the restaurant's account: a Pix, shown
+ * on our own screen, or a card, paid on Mercado Pago's page (Checkout Pro). No card data comes here.
  * Docs, checked on 2026-12-23 (https://www.mercadopago.com.br/developers/en):
  *   docs/security/oauth/creation and /renewal · docs/checkout-api-orders/payment-integration/websites/pix
  *   docs/checkout-api-orders/payment-management/status/order-status and /refunds-cancellations
  *   reference/online-payments/checkout-api (create, get, search, cancel and refund order)
+ *   docs/checkout-pro-orders (create-order, additional-settings, payment-management) and
+ *   reference/online-payments/checkout-pro/create-order
  * Env (never logged): MERCADOPAGO_CLIENT_ID, MERCADOPAGO_CLIENT_SECRET, MERCADOPAGO_WEBHOOK_SECRET.
  */
 import { PaymentError } from "./types";
-import type { Charge, ChargeStatus, Env, FetchLike, Grant, PaymentErrorKind, PaymentProvider } from "./types";
+import type { CardOrder, Charge, ChargeStatus, Env, FetchLike, Grant, NewCharge, PaymentErrorKind, PaymentProvider } from "./types";
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
@@ -50,8 +53,9 @@ function centsOf(value: unknown): number | null {
 function statusOf(status: string, detail: string): ChargeStatus {
   if (status === "processed") return detail === "refunded" ? "devolvida" : "paga";
   if (status === "refunded") return "devolvida";
-  if (status === "canceled" || status === "failed") return "encerrada";
-  if (status === "action_required") return "aberta";
+  // A refused card ends its order there: another try needs another order.
+  if (status === "canceled" || status === "expired" || status === "failed") return "encerrada";
+  if (status === "action_required" || status === "created") return "aberta";
   return "indefinida";
 }
 
@@ -68,6 +72,77 @@ function chargeOf(raw: Obj): Charge {
     paidCents: status === "paga" || status === "devolvida" ? centsOf(raw.total_paid_amount) ?? centsOf(raw.total_amount) : null,
     qr: text(method.qr_code) || null,
   };
+}
+
+const amountOf = (cents: number) => (cents / 100).toFixed(2);
+const testEmail = (orderId: string) => `pedido-${orderId.slice(0, 8)}@testuser.com`;
+
+function pixBody(input: NewCharge): Obj {
+  const amount = amountOf(input.amountCents);
+  return {
+    type: "online",
+    processing_mode: "automatic",
+    external_reference: input.orderId,
+    total_amount: amount,
+    description: `Pedido ${input.orderNumber}`,
+    // The e-mail is required, and the menu does not ask the customer for one. In the test environment it
+    // must be @testuser.com, and the name APRO makes the Pix pay itself.
+    payer: input.test ? { email: testEmail(input.orderId), first_name: "APRO" } : { email: `pedido-${input.orderId.slice(0, 8)}@fomeplay.com.br` },
+    transactions: {
+      payments: [{ amount, payment_method: { id: "pix", type: "bank_transfer" }, expiration_time: EXPIRATION }],
+    },
+  };
+}
+
+// The restaurant's name on the card's bill: 13 plain characters.
+const billName = (name: string) =>
+  name
+    .normalize("NFD")
+    .replace(/[^A-Za-z0-9 ]/g, (c) => (/\p{M}/u.test(c) ? "" : " "))
+    .replace(/ +/g, " ")
+    .trim()
+    .slice(0, 13)
+    .trim()
+    .toUpperCase();
+
+function cardBody(input: NewCharge, card: CardOrder, appUrl: string | undefined): Obj {
+  const amount = amountOf(input.amountCents);
+  const page = new URL(`/r/${card.slug}/pedido/${input.orderId}`, appUrl).toString();
+  const [firstName, ...otherNames] = card.name.trim().split(/\s+/);
+  const bill = billName(card.restaurant);
+  return {
+    type: "online",
+    processing_mode: "manual",
+    // Approved or refused at once, without waiting for a review whenever Mercado Pago can avoid it.
+    capture_mode: "automatic",
+    external_reference: input.orderId,
+    total_amount: amount,
+    description: `Pedido ${input.orderNumber}`,
+    expiration_time: EXPIRATION,
+    // In the test environment the name on the card decides the result.
+    payer: input.test
+      ? { email: testEmail(input.orderId) }
+      : {
+          email: card.email,
+          first_name: firstName,
+          ...(otherNames.length > 0 ? { last_name: otherNames.join(" ") } : {}),
+          phone: { area_code: card.phone.slice(0, 2), number: card.phone.slice(2) },
+        },
+    items: [{ title: `Pedido ${input.orderNumber} - ${card.restaurant}`.slice(0, 256), quantity: 1, unit_price: amount }],
+    config: {
+      ...(bill ? { statement_descriptor: bill } : {}),
+      // The order's screen never believes these addresses: it asks what really happened.
+      online: { success_url: `${page}?pagamento=feito`, pending_url: `${page}?pagamento=feito`, failure_url: page, auto_return: "approved" },
+      payment_method: { max_installments: 1, not_allowed_types: ["ticket", "bank_transfer", "digital_currency"] },
+    },
+  };
+}
+
+// The customer is sent to this address, so it has to be Mercado Pago's own.
+function pageOf(value: unknown): string {
+  const address = URL.canParse(text(value)) ? new URL(text(value)) : null;
+  if (address?.protocol !== "https:" || !/(^|\.)mercadopago\.com(\.br)?$/.test(address.hostname)) throw new PaymentError("temporary", "unexpected_answer");
+  return address.toString();
 }
 
 export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () => number }): PaymentProvider {
@@ -126,7 +201,7 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
   const read = async (accessToken: string, id: string) =>
     chargeOf(await call("GET", `/v1/orders/${encodeURIComponent(id)}`, { token: accessToken }));
 
-  // The charge already created for this order, if any (the newest that is not dead).
+  // The Pix already created for this order, if any (the newest that is not dead).
   async function find(accessToken: string, orderId: string): Promise<Charge | null> {
     const day = 86_400_000;
     const query = new URLSearchParams({
@@ -135,7 +210,11 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
       external_reference: orderId,
     });
     const answer = await call("GET", `/v1/orders?${query}`, { token: accessToken });
-    const alive = list(answer.data).map((raw) => chargeOf(obj(raw))).find((c) => c.reference === orderId && c.status !== "encerrada");
+    const alive = list(answer.data)
+      .map(obj)
+      .filter((raw) => text(raw.processing_mode) !== "manual") // the card's page
+      .map(chargeOf)
+      .find((c) => c.reference === orderId && c.status !== "encerrada");
     return alive ? read(accessToken, alive.id) : null;
   }
 
@@ -171,38 +250,23 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
       }
     },
     async create(accessToken, input) {
-      const amount = (input.amountCents / 100).toFixed(2);
-      const mailbox = `pedido-${input.orderId.slice(0, 8)}`;
-      let charge: Charge;
+      const { card } = input;
+      const body = card ? cardBody(input, card, env.NEXT_PUBLIC_APP_URL) : pixBody(input);
+      let raw: Obj;
       try {
-        charge = chargeOf(
-          await call("POST", "/v1/orders", {
-            token: accessToken,
-            key: input.key,
-            body: {
-              type: "online",
-              processing_mode: "automatic",
-              external_reference: input.orderId,
-              total_amount: amount,
-              description: `Pedido ${input.orderNumber}`,
-              // The e-mail is required, and the menu does not ask the customer for one. In the test
-              // environment it must be @testuser.com, and the name APRO makes the Pix pay itself.
-              payer: input.test ? { email: `${mailbox}@testuser.com`, first_name: "APRO" } : { email: `${mailbox}@fomeplay.com.br` },
-              transactions: {
-                payments: [{ amount, payment_method: { id: "pix", type: "bank_transfer" }, expiration_time: EXPIRATION }],
-              },
-            },
-          }),
-        );
+        raw = await call("POST", "/v1/orders", { token: accessToken, key: input.key, body });
       } catch (error) {
         // The key was used by another request of ours (a deploy between two tries): the charge may exist.
         if (!(error instanceof PaymentError) || error.kind !== "conflict") throw error;
+        // A page comes only in its own answer, which nobody saw: ask for another one.
+        if (card) throw new PaymentError("temporary", error.reason);
         const existing = await find(accessToken, input.orderId);
         if (!existing) throw new PaymentError("refused", error.reason);
         return existing;
       }
+      const charge = chargeOf(raw);
       if (charge.status === "encerrada") throw new PaymentError("refused", "charge_failed");
-      return charge;
+      return card ? { ...charge, qr: pageOf(raw.checkout_url) } : charge;
     },
     read,
     async cancel(accessToken, id, key) {

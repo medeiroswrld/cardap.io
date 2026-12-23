@@ -206,7 +206,7 @@ begin
  if not found or o.payment_method is distinct from 'cartao_online' or o.status<>'aguardando_pagamento' or o.pix_state not in ('pendente','recusado')
   or p.external_id is distinct from p_external_id or p.expires_at<=now() or cardinality(p.past_ids)>=10 then return false; end if;
  update order_payments set past_ids=case when external_id is null then past_ids else past_ids||external_id end,external_id=null,qr_code=null,
-  key_round=key_round+1,attempts=0,checked_at=null,lease_until=null,last_error=null,
+  key_round=key_round+1,attempts=0,checked_at=null,last_error=null,
   payer_email=case when p_method='cartao_online' then payer_email end,updated_at=now() where order_id=p_order;
  update orders set pix_state='criando',payment_method=p_method where id=p_order;
  return true;

@@ -13,6 +13,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
   const codes = new Map();
   const overrides = [];
   const calls = [];
+  const sandbox = new Set(); // access tokens of test accounts
   let serial = 0;
   let lagging = false;
 
@@ -21,6 +22,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     const tokens = { access: `APP_USR-access-${n}`, refresh: `TG-refresh-${n}` };
     access.set(tokens.access, account);
     refresh.set(tokens.refresh, account);
+    if (!live) sandbox.add(tokens.access);
     return {
       tokens,
       body: {
@@ -54,7 +56,53 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     return { status: 400, body: { errorKey: "unsupported_grant_type" } };
   }
 
-  function create(account, body) {
+  // The page where the customer pays by card (Checkout Pro through the Orders API). Only the answer of the
+  // creation carries its address.
+  function createHosted(account, body, test) {
+    const only = (value, allowed) => Object.keys(value ?? {}).every((key) => allowed.includes(key));
+    const { payer, items, config } = body;
+    const { online, payment_method: method } = config ?? {};
+    if (
+      !only(body, ["type", "processing_mode", "capture_mode", "external_reference", "total_amount", "description", "expiration_time", "payer", "items", "config"]) ||
+      !only(payer, ["email", "first_name", "last_name", "phone"]) ||
+      !only(payer?.phone, ["area_code", "number"]) ||
+      !only(config, ["statement_descriptor", "online", "payment_method"]) ||
+      !only(online, ["success_url", "failure_url", "pending_url", "auto_return"]) ||
+      !only(method, ["max_installments", "not_allowed_ids", "not_allowed_types"]) ||
+      !(items ?? []).every((item) => only(item, ["title", "quantity", "unit_price"]))
+    )
+      return refusal(400, "unsupported_properties");
+    if (body.type !== "online" || !["automatic", "automatic_async"].includes(body.capture_mode ?? "automatic_async")) return refusal(400, "property_value");
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(body.external_reference ?? "") || !/^P(\d+D)?(T(\d+H)?(\d+M)?)?$/.test(body.expiration_time ?? "P1D")) return refusal(400, "property_value");
+    if (!digits(body.total_amount)) return refusal(400, "invalid_total_amount");
+    if (!/^[^@\s]+@[^@\s]+$/.test(payer?.email ?? "") || payer.email.length > 128) return refusal(400, "required_properties");
+    if (test && !payer.email.endsWith("@testuser.com")) return refusal(400, "invalid_email_for_sandbox");
+    const cents = (items ?? []).reduce((sum, item) => sum + Math.round(Number(item.unit_price) * 100) * item.quantity, 0);
+    if (items && cents !== Math.round(Number(body.total_amount) * 100)) return refusal(400, "invalid_total_amount");
+    if (items?.some((item) => !item.title || item.title.length > 256)) return refusal(400, "property_value");
+    if ((config?.statement_descriptor ?? "").length > 50) return refusal(400, "property_value");
+    if (online?.auto_return && !online.success_url) return refusal(400, "required_properties");
+    if ([online?.success_url, online?.failure_url, online?.pending_url].some((address) => address !== undefined && !URL.canParse(address))) return refusal(400, "property_value");
+    const types = ["ticket", "bank_transfer", "digital_currency", "account_money", "credit_card", "debit_card", "prepaid_card"];
+    if ((method?.not_allowed_types ?? []).some((type) => !types.includes(type))) return refusal(400, "property_value");
+    const id = `ORD01CARD${String(++serial).padStart(6, "0")}`;
+    orders.set(id, {
+      id,
+      type: "online",
+      processing_mode: "manual",
+      external_reference: body.external_reference,
+      total_amount: body.total_amount,
+      total_paid_amount: "0.00",
+      user_id: account,
+      status: "created",
+      status_detail: "created",
+      qr: null,
+    });
+    return { status: 201, body: { ...show(orders.get(id)), checkout_url: `https://www.mercadopago.com.br/checkout/v1/redirect?order_id=${id}` } };
+  }
+
+  function create(account, body, test) {
+    if (body.processing_mode === "manual") return createHosted(account, body, test);
     const payment = body.transactions?.payments?.[0];
     if (body.type !== "online" || body.processing_mode !== "automatic") return refusal(400, "required_properties");
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(body.external_reference ?? "")) return refusal(400, "property_value");
@@ -82,6 +130,12 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
   }
 
   function show({ qr, ...order }) {
+    if (order.processing_mode === "manual")
+      return {
+        ...order,
+        // No payment is there before the customer sends a card.
+        transactions: order.status === "created" ? {} : { payments: [{ id: `PAY-${order.id}`, amount: order.total_amount, status: order.status, payment_method: { id: "visa", type: "credit_card", installments: 1 } }] },
+      };
     return {
       ...order,
       ...(order.total_paid_amount === null ? { total_paid_amount: undefined } : {}),
@@ -93,7 +147,8 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
 
   function route(method, url, headers, body) {
     if (method === "POST" && url.pathname === "/oauth/token") return oauth(body);
-    const account = access.get((headers.Authorization ?? "").replace("Bearer ", ""));
+    const token = (headers.Authorization ?? "").replace("Bearer ", "");
+    const account = access.get(token);
     if (!account) return refusal(401, "invalid_credentials");
     if (method === "GET" && url.pathname === "/v1/orders") {
       if (!url.searchParams.get("begin_date") || !url.searchParams.get("end_date")) return { status: 400, body: { errorKey: "required_search_params" } };
@@ -108,7 +163,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
       const text = JSON.stringify(body ?? null);
       const known = answers.get(slot);
       if (known) return known.text === text ? known.answer : refusal(409, "idempotency_key_already_used");
-      const answer = id === undefined ? create(account, body) : change(account, id, action, body);
+      const answer = id === undefined ? create(account, body, sandbox.has(token)) : change(account, id, action, body);
       answers.set(slot, { text, answer });
       return answer;
     }
@@ -181,6 +236,10 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
       lagging = true;
     },
     ready: (id) => Object.assign(only(id), { status: "action_required", status_detail: "waiting_transfer", qr: `00020126580014br.gov.bcb.pix-${id}` }),
+    /** The card was refused: the order ends there, and another try needs another order. */
+    refuseCard: (id, detail = "rejected_by_issuer") => Object.assign(only(id), { status: "failed", status_detail: detail }),
+    /** Mercado Pago is still looking at the card payment. */
+    review: (id) => Object.assign(only(id), { status: "processing", status_detail: "in_process" }),
     set: (id, status, status_detail) => Object.assign(only(id), { status, status_detail }),
     chargeOf: (reference) => [...orders.values()].filter((o) => o.external_reference === reference),
     pay(id, amount) {
