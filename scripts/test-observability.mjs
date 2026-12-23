@@ -361,7 +361,8 @@ test("every exported API method uses the wrapper with an allowlisted static rout
   // 75: automatic Pix: POST and DELETE /api/restaurants/[id]/payments, POST orders/[orderId]/pix,
   // and Mercado Pago's callback (GET) and webhook (POST).
   // 77: card on the menu: PATCH /api/restaurants/[id]/payments and POST orders/[orderId]/payment.
-  assert.equal(count, 77);
+  // 78: GET /api/payments/mercadopago/setup (which keys and migrations are missing).
+  assert.equal(count, 78);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {

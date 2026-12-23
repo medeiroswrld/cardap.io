@@ -165,6 +165,7 @@ const routes = new Set([
   "/api/cron/marketplaces-poll",
   "/api/marketplaces/[channel]/webhook",
   "/api/payments/mercadopago/callback",
+  "/api/payments/mercadopago/setup",
   "/api/payments/mercadopago/webhook",
   ...[
     "catalog",

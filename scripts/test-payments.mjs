@@ -14,6 +14,7 @@ const { startPaymentConnect, takePaymentConnect, finishPaymentConnect } = load("
 const { restartPayment, syncOrder, sweepPayments } = load("src/lib/payments/engine.ts");
 const { handlePaymentWebhook } = load("src/lib/payments/http.ts");
 const { createPaymentStore } = load("src/lib/payments/store.ts");
+const { paymentSetup } = load("src/lib/payments/setup.ts");
 const { mercadoPagoAvailable } = load("src/lib/payments/mercadopago.ts");
 
 const db = await createTestDatabase();
@@ -1306,6 +1307,25 @@ test("a Pix whose key was already used never takes the card's page for its own c
   mp.next("POST", CREATE, mp.refusal(409, "idempotency_key_already_used"));
   assert.equal(await again(o, "pix"), "unavailable");
   assert.equal((await payment(o)).external_id, null);
+});
+
+test("the setup check names what is missing on the server, and never a value", async () => {
+  const env = { ...deps.env, MERCADOPAGO_TEST_RESTAURANT: "1a000000-0000-4000-8000-000000000001" };
+  const client = rpcClient(db);
+  const done = { faltam: [], restaurante_de_teste: true, migracao_030: true, migracao_031: true };
+  assert.deepEqual(await paymentSetup(env, client), done);
+  // Nothing there, the example's text, or a space that came along with the key.
+  const wrong = { ...env, MERCADOPAGO_CLIENT_ID: undefined, MERCADOPAGO_CLIENT_SECRET: "COLE_AQUI", MERCADOPAGO_WEBHOOK_SECRET: "hook-secret ", MERCADOPAGO_TEST_RESTAURANT: "" };
+  assert.deepEqual(await paymentSetup(wrong, client), {
+    ...done,
+    faltam: ["MERCADOPAGO_CLIENT_ID", "MERCADOPAGO_CLIENT_SECRET", "MERCADOPAGO_WEBHOOK_SECRET"],
+    restaurante_de_teste: false,
+  });
+  const without = (names) => ({ rpc: async (name, args) => (names.includes(name) ? { error: { code: "PGRST202" } } : client.rpc(name, args)) });
+  assert.deepEqual(await paymentSetup(env, without(["restaurant_card_enabled"])), { ...done, migracao_031: false });
+  assert.deepEqual(await paymentSetup(env, without(["restaurant_card_enabled", "payment_account"])), { ...done, migracao_030: false, migracao_031: false });
+  // The database did not answer: nobody knows.
+  assert.deepEqual(await paymentSetup(env, { rpc: async () => ({ error: { code: "57014" } }) }), { ...done, migracao_030: null, migracao_031: null });
 });
 
 test("before migration 031 the automatic Pix goes on as it was", async () => {
