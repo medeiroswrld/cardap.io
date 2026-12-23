@@ -612,12 +612,18 @@ test("our own keys failing never disconnects a restaurant", async () => {
   const wrong = { ...deps, env: { ...deps.env, MERCADOPAGO_CLIENT_ID: "someone-else" } };
   assert.equal(await syncOrder(o.id, 0, wrong), "unavailable");
   assert.equal((await status(h)).broken, false);
-  const none = { ...deps, env: { ...deps.env, MERCADOPAGO_CLIENT_SECRET: "" } };
-  assert.equal(mercadoPagoAvailable(none.env), false);
-  assert.equal(await syncOrder(o.id, 0, none), "unavailable");
-  assert.equal((await status(h)).broken, false);
   assert.equal(await syncOrder(o.id, 0, deps), "ok");
   assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  // Keys taken out of the server: a new order gets the fixed key at once, and an open QR stays open.
+  const none = { ...deps, env: { ...deps.env, MERCADOPAGO_CLIENT_SECRET: "" } };
+  assert.equal(mercadoPagoAvailable(none.env), false);
+  const next = await order(h);
+  assert.equal(await syncOrder(next.id, 0, none), "unavailable");
+  assert.deepEqual(await state(next), ["aguardando_pagamento", "manual"]);
+  assert.equal(await syncOrder(o.id, 0, none), "unavailable");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  assert.equal((await status(h)).broken, false);
 });
 
 test("confirmed by hand while the QR is open: nobody can pay it twice", async () => {

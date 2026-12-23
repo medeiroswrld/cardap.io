@@ -145,7 +145,9 @@ async function failed(p: OrderPayment, error: PaymentError, deps: PaymentDeps): 
   // A creation the provider answered is asked again as a new request: a second charge would be harmless,
   // since only the recorded one is ever shown. An unanswered one repeats the same request.
   const attempts = await store.fail(p.orderId, error.reason, p.state === "criando" ? error.reason !== "no_answer" : refused);
-  if (p.state === "criando" && (lost || refused || attempts >= CREATE_ATTEMPTS)) await store.useFixedKey(p.orderId);
+  // Without the app's keys on this server there is nothing to wait for.
+  const unset = error.reason === "not_configured";
+  if (p.state === "criando" && (lost || refused || unset || attempts >= CREATE_ATTEMPTS)) await store.useFixedKey(p.orderId);
   // Nobody can check it any more, and its time is over: the QR no longer works.
   if (p.state === "cancelar" && lost && deps.now() >= p.expiresAt) await store.close(p.orderId, UNPAID);
   if (p.state === "devolver" && (lost || refused || attempts >= REFUND_ATTEMPTS)) await store.finishRefund(p.orderId, false, error.reason);
