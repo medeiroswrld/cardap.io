@@ -29,9 +29,12 @@ function signedId(url: URL, headers: Headers, secret: string | undefined): strin
   const v1 = (parts.get("v1") ?? "").toLowerCase();
   if (!/^\d{1,20}$/.test(ts) || !/^[0-9a-f]{64}$/.test(v1)) return null;
   const requestId = headers.get("x-request-id");
-  const manifest = `id:${id.toLowerCase()};${requestId ? `request-id:${requestId};` : ""}ts:${ts};`;
-  const expected = createHmac("sha256", secret).update(manifest).digest();
-  return timingSafeEqual(expected, Buffer.from(v1, "hex")) ? id : null;
+  const rest = `${requestId ? `request-id:${requestId};` : ""}ts:${ts};`;
+  // Signed in lower case, says the guide; another project only validated its orders' notices with the id as sent.
+  const signed = [id.toLowerCase(), id].some((written) =>
+    timingSafeEqual(createHmac("sha256", secret).update(`id:${written};${rest}`).digest(), Buffer.from(v1, "hex")),
+  );
+  return signed ? id : null;
 }
 
 /**

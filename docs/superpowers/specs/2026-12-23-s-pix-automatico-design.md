@@ -90,28 +90,30 @@ A base desta entrega já guarda qual provedor cada restaurante usa e isola tudo 
 
 Cartão online, Pix gerado pelo entregador na porta, devolução parcial, pedidos de mesa e comissão do Fome Play por pedido (a API nova não tem esse campo; a antiga tem).
 
-## A confirmar no ambiente de teste, antes de ligar o primeiro restaurante
+## A confirmar no teste, antes de ligar o primeiro restaurante
 
 1. A API de Orders aceita a conta conectada do restaurante. Se não aceitar, uso a de Payments, com as mesmas telas e tabelas.
 2. O aviso de uma conta conectada chega na URL do Fome Play. A documentação não diz com todas as letras; a rotina de conferência cobre se não chegar.
 3. O Mercado Pago exige o e-mail de quem paga, e o cardápio não pede e-mail. A ideia é mandar um endereço técnico do Fome Play. Se ele recusar, a finalização pede o e-mail só de quem escolher esse Pix.
 
-O teste roda no Brasa Burger, o cardápio de demonstração (ou em outro restaurante, com `MERCADOPAGO_TEST_RESTAURANT` na Vercel): ele só liga a conta de vendedor de teste do Mercado Pago, com Pix de mentira que o próprio Mercado Pago aprova, e os outros só ligam contas reais. A autorização é a mesma dos dois lados, porque a API de Orders recusa a credencial de teste do OAuth (`test_token`); quem diz que a conta é de teste é a própria conta (`GET /users/me`, marca `test_user`).
+O teste roda no Brasa Burger, o cardápio de demonstração (ou em outro restaurante, com `MERCADOPAGO_TEST_RESTAURANT` na Vercel), com a conta de verdade do dono: um Pix barato, pago e devolvido.
+
+Só esse restaurante liga também a conta de vendedor de teste do Mercado Pago. Os outros a recusam e nunca mandam os dados de teste: com eles, o Mercado Pago paga o Pix sozinho, e num restaurante de verdade isso seria comida de graça. Não dá para contar com ela no teste: há relatos de que ele autoriza a conta e depois recusa a cobrança com `invalid_users_involved`, porque a aplicação é de uma conta de verdade ([Pix pela API de Orders, no Brasil](https://github.com/allannvictor/inscricoes/blob/e39681062908a241f66ec263811254def15bdb24/docs/guias/mercado-pago-conectar.md), [a comparação que isolou a causa](https://github.com/movosend/movo/blob/8398d00c9c7772c883a7177d5184a5940f264e1d/docs/payments/mercadopago-spike/INVESTIGATION-2034.md)). A autorização é a mesma para as duas contas, porque a API de Orders recusa a credencial de teste do OAuth (`test_token`); quem diz que a conta é de teste é a própria conta (`GET /users/me`, marca `test_user`).
 
 ## O que só o usuário faz
 
 1. Entrar na conta dele do Mercado Pago e autorizar a criação do app "Fome Play" (os termos são aceitos por ele).
-2. Colar três chaves na Vercel e fazer um Redeploy.
+2. Colar duas chaves na Vercel e fazer um Redeploy.
 3. Rodar a migração 030 no SQL Editor do Supabase.
 
 ## Pronto quando
 
-- Um pedido pago no ambiente de teste do Mercado Pago sai sozinho de "Aguardando pagamento", toca e aparece em "Recebido".
+- Um pedido pago no teste sai sozinho de "Aguardando pagamento", toca e aparece em "Recebido".
 - Aviso repetido não confirma duas vezes; aviso com assinatura inválida é recusado.
 - Cada linha da tabela do dinheiro tem teste.
 - Restaurante sem conta conectada continua no Pix de hoje.
 - `test:online`, `test:database`, `test:observability`, `typecheck` e `lint` passam.
-- Nenhum pagamento de teste em conta real.
+- Pagamento de teste em conta real, só no cardápio de demonstração, com a conta do dono e devolvido em seguida.
 
 ## Fontes
 

@@ -1,8 +1,10 @@
 /**
- * What is wrong with this server's payments of the menu (docs/piloto.md), for whoever runs Fome Play:
- * without a key or migration 030 the owner's screen shows no way to connect, and nothing says why.
- * Anyone can read it, so it brings only names that are already in .env.example and short codes, never a value.
+ * What is wrong with the payments of the menu, when no screen would say it: with this server
+ * (paymentSetup, for whoever runs Fome Play) and with a restaurant's own account (chargeProblem, for its
+ * owner). Only names that are already in .env.example and short codes, never a value.
  */
+import type { serviceClient } from "@/lib/supabase/server";
+import { isShortCode, paidByCard, type PixState } from "../pix-state";
 import { createMercadoPago } from "./mercadopago";
 import type { PaymentDeps } from "./types";
 
@@ -23,6 +25,7 @@ async function has(db: Database, name: string, args: Record<string, string>): Pr
   return error.code === "PGRST202" ? false : null;
 }
 
+/** Without a key or migration 030 the owner's screen shows no way to connect. Anyone can read this answer. */
 export async function paymentSetup(deps: Pick<PaymentDeps, "fetch" | "env" | "now">, db: Database) {
   const { env } = deps;
   const faltam = [
@@ -35,4 +38,26 @@ export async function paymentSetup(deps: Pick<PaymentDeps, "fetch" | "env" | "no
     has(db, "restaurant_card_enabled", { p_restaurant: NOBODY }),
   ]);
   return { faltam, mercado_pago: app, migracao_030: pix, migracao_031: card };
+}
+
+type Order = { id: string; created_at: string; pix_state?: PixState | null; payment_method?: string | null };
+// Orders that may be without a charge. The other states only come after one.
+const NO_CHARGE: (PixState | null | undefined)[] = ["criando", "manual", "recusado", "cancelado"];
+
+/**
+ * Why the provider did not create the restaurant's latest charge, or null. `orders` come newest first. An
+ * account without a Pix key connects like any other: only its first order finds out, and that order goes
+ * on with the fixed key as if nothing had happened. What failed before `connectedAt` was up to another
+ * account, or to an authorization that was given again since.
+ */
+export async function chargeProblem(
+  client: Pick<ReturnType<typeof serviceClient>, "from">,
+  orders: Order[],
+  connectedAt: string,
+): Promise<{ code: string; card: boolean } | null> {
+  const latest = orders.find((order) => order.pix_state);
+  if (!latest || !NO_CHARGE.includes(latest.pix_state) || Date.parse(latest.created_at) < Date.parse(connectedAt)) return null;
+  const { data, error } = await client.from("order_payments").select("external_id,last_error").eq("order_id", latest.id).maybeSingle();
+  if (error) throw error;
+  return data && data.external_id === null && isShortCode(data.last_error) ? { code: data.last_error, card: paidByCard(latest) } : null;
 }

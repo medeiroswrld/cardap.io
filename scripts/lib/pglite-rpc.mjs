@@ -1,5 +1,6 @@
 // The part of supabase-js the payment code uses, over the in-memory test database: rpc() with
-// PostgREST's answers (rows for a set, the value for a scalar, null for void) and its error shape.
+// PostgREST's answers (rows for a set, the value for a scalar, null for void) and its error shape, and
+// the one-row read (from, select, eq, maybeSingle).
 // Tests then run the real TypeScript against the real SQL.
 export function rpcClient(db, role = "service_role") {
   const kinds = new Map();
@@ -19,8 +20,24 @@ export function rpcClient(db, role = "service_role") {
     }
     return kinds.get(name);
   }
+  async function asRole(sql, params) {
+    return db.transaction(async (tx) => {
+      await tx.exec(`set local role ${role}`);
+      return (await tx.query(sql, params)).rows;
+    });
+  }
+  const failure = (error) => ({ data: null, error: { code: error.code, message: error.message } });
+  async function row(table, columns, column, value) {
+    try {
+      const [found] = await asRole(`select ${columns} from public.${table} where ${column}=$1`, [value]);
+      return { data: found ? plain(found) : null, error: null };
+    } catch (error) {
+      return failure(error);
+    }
+  }
   return {
     calls: [],
+    from: (table) => ({ select: (columns) => ({ eq: (column, value) => ({ maybeSingle: () => row(table, columns, column, value) }) }) }),
     async rpc(name, args = {}) {
       this.calls.push(name);
       const shape = await kind(name);
@@ -28,13 +45,10 @@ export function rpcClient(db, role = "service_role") {
       const names = Object.keys(args);
       const call = `public.${name}(${names.map((key, i) => `${key} => $${i + 1}`).join(",")})`;
       try {
-        const rows = await db.transaction(async (tx) => {
-          await tx.exec(`set local role ${role}`);
-          return (await tx.query(shape.many ? `select * from ${call}` : `select ${call} as value`, names.map((key) => args[key]))).rows;
-        });
+        const rows = await asRole(shape.many ? `select * from ${call}` : `select ${call} as value`, names.map((key) => args[key]));
         return { data: shape.many ? rows.map(plain) : shape.nothing ? null : plain(rows[0].value), error: null };
       } catch (error) {
-        return { data: null, error: { code: error.code, message: error.message } };
+        return failure(error);
       }
     },
   };

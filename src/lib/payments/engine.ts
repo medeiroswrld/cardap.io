@@ -23,6 +23,8 @@ const LEASE_SECONDS = 45;
 const CREATE_ATTEMPTS = 3;
 // About an hour of growing waits (claim_order_payments); then the team is asked to settle it.
 const REFUND_ATTEMPTS = 8;
+// Not a no: another refund of the payment is on its way, or the approval has just come and is still being closed there.
+const REFUND_LATER = ["order_refund_already_in_process", "idempotency_key_already_used", "post_processing_operation_pending", "unprocessable_entity"];
 const BATCH = 5;
 const MAX_ROUNDS = 10;
 // How long a customer's tap waits for another server to finish with the order: about 3 s.
@@ -121,13 +123,14 @@ async function conclude(p: Recorded, charge: Charge, deps: PaymentDeps): Promise
 async function create(p: OrderPayment, deps: PaymentDeps): Promise<void> {
   const charge = checked(
     p,
-    await withToken(p, deps, (provider, token) =>
+    await withToken(p, deps, (provider, token, live) =>
       provider.create(token, {
         orderId: p.orderId,
         orderNumber: p.orderNumber,
         amountCents: p.amountCents,
         key: `${p.orderId}-criar-${p.keyRound}`,
-        test: isTestRestaurant(p.restaurantId, deps.env),
+        // With its test data the provider pays the Pix by itself: never on a restaurant that sells for real.
+        test: !live && isTestRestaurant(p.restaurantId, deps.env),
         card: p.card,
       }),
     ),
@@ -150,8 +153,7 @@ async function refund(p: Recorded, deps: PaymentDeps): Promise<void> {
       if (!is(error, "conflict", "refused")) throw error;
       // Returned meanwhile, by hand or by a call whose answer was lost?
       if ((await read(provider, token, p)).status === "devolvida") return;
-      const underway = error.reason === "order_refund_already_in_process" || error.reason === "idempotency_key_already_used";
-      throw new PaymentError(underway ? "temporary" : "refused", error.reason);
+      throw new PaymentError(REFUND_LATER.includes(error.reason) ? "temporary" : "refused", error.reason);
     }
   });
   await deps.store.finishRefund(p.orderId, true);
@@ -200,7 +202,10 @@ async function run(p: OrderPayment, deps: PaymentDeps, work = step): Promise<"ok
     if (!(error instanceof PaymentError)) throw error;
     return "unavailable";
   }
-  await deps.store.release(p.orderId);
+  // Without a charge, the order keeps why there is none (chargeProblem, setup.ts): a card whose page did not
+  // open, while it waits for the customer; any other, when it ends, since it is not taken again.
+  const waiting = work === step && p.externalId === null && p.state === "recusado";
+  if (p.externalId !== null || !over(p, deps)) await deps.store.release(p.orderId, waiting);
   return "ok";
 }
 

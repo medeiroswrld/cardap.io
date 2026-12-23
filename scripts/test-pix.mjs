@@ -309,10 +309,74 @@ test("checkout: the card and its e-mail only appear where the restaurant takes i
   assert.doesNotMatch(gone, /type="email"|Cartão de crédito agora|cartão na próxima tela/);
 });
 
+const { PaymentConnection } = loader({ "@/lib/client-api": {} })("src/components/payment-connection.tsx");
+const connectionScreen = (payments, over) =>
+  renderToStaticMarkup(createElement(PaymentConnection, { restaurantId: "r", payments: { available: true, connected: true, live: true, broken: false, ...payments }, inPlan: true, hasKey: true, busy: false, onChanged: async () => {}, ...over }));
+
+test("the demonstration menu says that it charges for real, and how to end the test", () => {
+  const demo = (payments, over) => connectionScreen({ test: true, card: false, ...payments }, over);
+  const before = demo({ connected: false });
+  assert.match(before, /<strong>a cobrança é de verdade<\/strong>/);
+  assert.match(before, /cancele o pedido para receber de volta\. Só depois desconecte/);
+  assert.equal(before.match(/<button/g).length, 1);
+  assert.match(before, /Conectar Mercado Pago/);
+  assert.doesNotMatch(connectionScreen({ test: false, connected: false }) + connectionScreen({ test: false }), /demonstração/);
+  // Once disconnected, a paid order is not returned from here.
+  assert.match(demo(), /cobrando de verdade[\s\S]*cancele os pedidos pagos[\s\S]*só depois desconecte/);
+  // Only while it does charge.
+  for (const html of [demo({ live: false }), demo({ broken: true }), demo({ available: false }), demo({}, { inPlan: false })])
+    assert.doesNotMatch(html, /cobrando de verdade/);
+});
+
+test("the owner reads what to do about a charge that was not created", () => {
+  const screen = (problem, payments, over) => connectionScreen({ card: true, problem, ...payments }, over);
+  const pix = { code: "account_without_key", card: false };
+  assert.match(screen(pix), /último pedido \(código: account_without_key\)[\s\S]*cadastre uma no app do Mercado Pago/);
+  // The Pix may have failed too, or the order may be over: nothing is promised.
+  const card = screen({ code: "unsupported_properties", card: true });
+  assert.match(card, /desligue o cartão abaixo[\s\S]*chave Pix/);
+  assert.doesNotMatch(card, /ainda pode pagar/);
+  assert.match(screen({ code: "PA_UNAUTHORIZED_RESULT_FROM_POLICIES", card: true }), /suporte do Mercado Pago/);
+  assert.match(screen({ code: "invalid_users_involved", card: false }), /conta de teste com conta de verdade/);
+  // It was out for a while, or did not answer in time: nothing in the account to fix. The same for our keys
+  // and the authorization, which are back when this is on the screen.
+  for (const code of ["no_answer", "http_503", "http_429", "internal_error", "usage_quota_exceeded", "not_configured", "expired_grant"]) {
+    assert.match(screen({ code, card: false }), /passageiro/, code);
+    assert.doesNotMatch(screen({ code, card: false }), /cadastre uma|suporte/, code);
+    assert.doesNotMatch(screen({ code, card: true }), /desligue o cartão/, code);
+  }
+  assert.doesNotMatch(screen({ code: "http_422", card: false }), /passageiro/);
+  for (const html of [screen(undefined), screen(pix, { broken: true }), screen(pix, { available: false }), screen(pix, {}, { inPlan: false })])
+    assert.doesNotMatch(html, /não gerou a cobrança/);
+  // Off on this server counts before the plan: with it off, no plan brings it back.
+  assert.match(screen(pix, { available: false }, { inPlan: false }), /desligado no momento/);
+  // Outside the plan there is no button to connect again.
+  const out = connectionScreen({ broken: true }, { inPlan: false });
+  assert.match(out, /plano Profissional/);
+  assert.doesNotMatch(out, /Conecte de novo|Conectar de novo/);
+});
+
+test("before disconnecting, the owner reads what stops and that a paid order is no longer returned from here", () => {
+  let press, warning;
+  const Button = ({ children, onClick }) => ((press = children === "Desconectar" ? onClick : press), null);
+  const { PaymentConnection: Screen } = loader({ "@/lib/client-api": { requestJson: () => assert.fail("asked the server") }, "./ui/button": { Button } })("src/components/payment-connection.tsx");
+  const asked = (payments, over) => {
+    renderToStaticMarkup(createElement(Screen, { restaurantId: "r", payments: { available: true, connected: true, live: true, broken: false, ...payments }, inPlan: true, hasKey: true, busy: false, onChanged: async () => {}, ...over }));
+    globalThis.window = { confirm: (text) => ((warning = text), false) };
+    try {
+      press();
+    } finally {
+      delete globalThis.window;
+    }
+    return warning;
+  };
+  assert.match(asked({ card: true }), /usam a sua chave e a equipe confirma[\s\S]*cartão pelo cardápio também para[\s\S]*Pedido já pago só é devolvido por aqui com a conta conectada[\s\S]*cancele antes/);
+  assert.doesNotMatch(asked({ card: false }), /cartão/);
+  assert.match(asked({ card: false }, { hasKey: false }), /volta a ser pago na entrega[\s\S]*cancele antes/);
+});
+
 test("the owner only finds the card's switch where it can work", () => {
-  const { PaymentConnection } = loader({ "@/lib/client-api": {} })("src/components/payment-connection.tsx");
-  const screen = (payments, over) =>
-    renderToStaticMarkup(createElement(PaymentConnection, { restaurantId: "r", payments: { available: true, connected: true, live: true, broken: false, ...payments }, inPlan: true, hasKey: true, busy: false, onChanged: async () => {}, ...over }));
+  const screen = connectionScreen;
   const SWITCH = /Aceitar cartão de crédito pelo cardápio/;
   assert.match(screen({ card: false }), SWITCH);
   assert.doesNotMatch(screen({ card: false }), /checked=""/);
@@ -585,6 +649,46 @@ test("the owner turns the card on and off; turning it off never depends on the p
   answer = { error: { message: "NOT_FOUND", code: "P0001" } };
   assert.deepEqual(await turn({ card: true }), [404, "member:true", "plan:pix_auto", "set_online_card:true"]);
   for (const body of [{}, { card: "sim" }]) assert.equal((await turn(body))[0], 400);
+});
+
+test("only the owner's panel says why the latest charge was not created, and it opens without that", async () => {
+  // Answers alike whatever the filters.
+  const answer = (data) => new Proxy({ then: (...done) => Promise.resolve(found(data)).then(...done) }, { get: (target, key) => target[key] ?? (() => answer(data)) });
+  const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const latest = { id: uuid(2), pix_state: "manual", payment_method: "pix", status: "aguardando_pagamento", created_at: ago(5) };
+  const why = () => found({ external_id: null, last_error: "account_without_key" });
+  const panel = async ({ id = uuid(1), role = "owner", connected = true, connected_at = ago(10), order_payments = why } = {}) => {
+    const { GET } = loader({
+      "@/lib/observability/logger": { ...logger, logger: { warn() {} } },
+      "./observability/logger": logger,
+      "@/lib/sync-video": {},
+      "@/lib/supabase/server": {
+        requireMember: async () => ({
+          role,
+          supabase: {
+            from: (table) => answer({ orders: [latest], restaurants: { id } }[table] ?? []),
+            rpc: (name) => answer(name === "payment_status" ? { connected, connected_at, live: true, broken: false } : []),
+          },
+        }),
+        serviceClient: () => database({ order_payments }),
+      },
+      "@/lib/billing-server": { readBilling: async () => ({ plan: "profissional", state: "ativo" }) },
+      "@/lib/marketplaces/process": {},
+      "@/lib/marketplaces/server": { afterResponse() {} },
+      "@/lib/payments/server": {},
+    })("src/app/api/restaurants/[id]/workspace/route.ts");
+    const answered = await GET(new Request("https://fomeplay.com.br/"), { params: Promise.resolve({ id }) });
+    assert.equal(answered.status, 200);
+    return (await answered.json()).payments;
+  };
+  assert.deepEqual((await panel()).problem, { code: "account_without_key", card: false });
+  const down = () => {
+    throw new Error("down");
+  };
+  for (const other of [{ role: "staff" }, { connected: false }, { connected_at: ago(1) }, { order_payments: down }])
+    assert.equal((await panel(other)).problem, undefined, JSON.stringify(other));
+  assert.equal((await panel()).test, false);
+  assert.equal((await panel({ id: "52edae74-8b07-46cb-b506-cd20c203bdfe" })).test, true, "Brasa Burger, the demonstration menu");
 });
 
 test("Conferir Pix only says what Mercado Pago answered", async (t) => {

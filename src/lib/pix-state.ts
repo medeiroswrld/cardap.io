@@ -108,7 +108,8 @@ export function pixTeamNote(order: PixOrder, total: string): { text: string; att
     case "pago_cancelado":
       return { text: `O cliente pagou ${paidByCard(order) ? `${total} no cartão` : `o Pix de ${total}`} depois do cancelamento.`, attention: true };
     case "devolucao_recusada":
-      return { text: `O Mercado Pago não devolveu o ${payment} ao cliente.`, attention: true };
+      // Mostly the balance (the fee came out of it, and the whole amount goes back), or the account was disconnected.
+      return { text: `O Mercado Pago não devolveu o ${payment} ao cliente. Confira se a conta está conectada e tem saldo.`, attention: true };
     case "resolvido":
       return { text: `${payment.replace(/^p/, "P")} já resolvido com o cliente.`, attention: false };
     default:

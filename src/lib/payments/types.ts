@@ -48,7 +48,7 @@ export type NewCharge = {
   amountCents: number;
   /** Repeating a call with the same key returns the same charge. */
   key: string;
-  /** The test restaurant (isTestRestaurant): the provider's test data. */
+  /** The provider's test data, with which it pays the Pix by itself: only for a test account on the test restaurant. */
   test: boolean;
   /** Null for a Pix. */
   card: CardOrder | null;
@@ -98,7 +98,7 @@ export type AccountRef = { provider: string; accountId: string };
 
 /** An account's stored authorization; the tokens are sealed (marketplaces/secret-box.ts). */
 export type SealedTokens = { accessToken: string; accessExpiresAt: number; refreshToken: string; renewAfter: number };
-export type StoredAccount = Omit<SealedTokens, "renewAfter"> & { brokenAt: number | null };
+export type StoredAccount = Omit<SealedTokens, "renewAfter"> & { live: boolean; brokenAt: number | null };
 
 /** The owner's connection in progress. */
 export type PendingConnect = { restaurantId: string; provider: string; verifier: string };
@@ -146,7 +146,8 @@ export interface PaymentStore {
   record(orderId: string, externalId: string, qr: string | null): Promise<PixState>;
   /** The failures so far. `newKey`: the next try is a new request to the provider. */
   fail(orderId: string, reason: string, newKey: boolean): Promise<number>;
-  release(orderId: string): Promise<void>;
+  /** Ends a check that went well. `keepReason`: the order still has no charge, and the owner reads why. */
+  release(orderId: string, keepReason: boolean): Promise<void>;
   settle(orderId: string, externalId: string, paidCents: number): Promise<void>;
   close(orderId: string, reason: string): Promise<void>;
   /** The card did not go through, or its page could not be opened (null): the customer chooses what to do. */

@@ -73,7 +73,7 @@ Casos raros que ficam como estão:
 - `payment_connections.card_enabled`; `order_payments.payer_email` e `past_ids` (cobranças deixadas para trás); `qr_code` guarda o endereço da página quando é cartão; `restaurant_finance_settings.online_card_fee_percent`.
 - O código vai ao ar antes: sem a 031, a chave não aparece e nada muda.
 
-## A provar no ambiente de teste, antes do primeiro restaurante
+## A provar no teste, antes do primeiro restaurante
 
 1. A aplicação "Fome Play" (criada como Checkout Transparente) pode criar o pagamento hospedado com a autorização do restaurante.
 2. Cartão aprovado, recusado e em análise chegam como descrito no guia, e o retorno automático funciona nos três.

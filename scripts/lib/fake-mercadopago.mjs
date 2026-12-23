@@ -268,10 +268,10 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     expireAccess(account) {
       for (const [token, owner] of access) if (owner === account) access.delete(token);
     },
-    /** A signed notice, as Mercado Pago sends it. */
-    notice(id, { secret = webhookSecret, requestId = crypto.randomUUID(), ts = String(Date.now()), type = "order", reference } = {}) {
+    /** A signed notice, as Mercado Pago sends it. `signed`: how the id is written in what it signs. */
+    notice(id, { secret = webhookSecret, requestId = crypto.randomUUID(), ts = String(Date.now()), type = "order", reference, signed = id.toLowerCase() } = {}) {
       const order = orders.get(id);
-      const manifest = `id:${id.toLowerCase()};request-id:${requestId};ts:${ts};`;
+      const manifest = `id:${signed};request-id:${requestId};ts:${ts};`;
       const v1 = crypto.createHmac("sha256", secret).update(manifest).digest("hex");
       return {
         url: `https://fomeplay.com.br/api/payments/mercadopago/webhook?data.id=${id}&type=${type}`,

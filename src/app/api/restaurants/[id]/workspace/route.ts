@@ -3,7 +3,7 @@ import { logger } from "@/lib/observability/logger";
 import { errorCode } from "@/lib/observability/core";
 import { syncVideoAsset } from "@/lib/sync-video";
 import { z } from "zod";
-import { requireMember } from "@/lib/supabase/server";
+import { requireMember, serviceClient } from "@/lib/supabase/server";
 import { apiError, noStore } from "@/lib/server-security";
 import { withCourierRun } from "@/lib/embed";
 import { readBilling } from "@/lib/billing-server";
@@ -12,6 +12,7 @@ import { syncRestaurant } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
 import { isTestRestaurant } from "@/lib/payments/connection";
 import { mercadoPagoAvailable } from "@/lib/payments/mercadopago";
+import { chargeProblem } from "@/lib/payments/setup";
 import { sweepOpenPix } from "@/lib/payments/server";
 import { PIX_PROBLEMS, pixOpen } from "@/lib/pix-state";
 // external_payload holds only { orderType } (024); kept narrow here too, for rows stored before that.
@@ -23,6 +24,16 @@ function withPlatformType<T extends object>(order: T): T {
 
 // Migration 030 not applied yet: payment_status or orders.pix_state is missing.
 const beforePix = (error: { code?: string }) => ["PGRST202", "42703"].includes(error.code ?? "");
+
+// Why the latest charge was not created: a help for the owner, whose admin opens without it.
+async function lastChargeProblem(orders: Parameters<typeof chargeProblem>[1], connectedAt: string) {
+  try {
+    return await chargeProblem(serviceClient(), orders, connectedAt);
+  } catch {
+    logger.warn("dependency.failed", { operation: "supabase.workspace", errorCode: "DATABASE_ERROR" });
+    return null;
+  }
+}
 
 async function handleGET(
   _request: Request,
@@ -178,7 +189,8 @@ async function handleGET(
     if (role === "owner") {
       // Data of Profissional features is not even read on Essencial.
       const locked = Promise.resolve({ data: [] as never[], error: null });
-      const [m, photos, reviews, pixRow, couponRows, originRows, billingRow] = await Promise.all([
+      const [problem, m, photos, reviews, pixRow, couponRows, originRows, billingRow] = await Promise.all([
+        paymentStatus.data?.connected ? lastChargeProblem(orders.data || [], paymentStatus.data.connected_at) : null,
         !allows(plan, "metrics") ? locked : supabase
           .from("video_view_sessions")
           .select(
@@ -227,6 +239,7 @@ async function handleGET(
       ]);
       if (m.error || photos.error || reviews.error || couponRows.error || originRows.error)
         throw new Error("DATABASE_ERROR");
+      if (problem) paymentStatus.data.problem = problem;
       // The subscription summary is optional here: a failed read must not break the owner's admin.
       if (billingRow.error)
         logger.warn("billing.state_unavailable", { operation: "supabase.billing", errorCode: "DATABASE_ERROR" });

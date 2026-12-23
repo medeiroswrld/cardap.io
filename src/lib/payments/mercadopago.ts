@@ -36,9 +36,12 @@ export function mercadoPagoAvailable(env: Env): boolean {
   return Boolean(env.MERCADOPAGO_CLIENT_SECRET && env.MERCADOPAGO_WEBHOOK_SECRET && env.NEXT_PUBLIC_APP_URL);
 }
 
-// Only a short code: a provider's message may repeat what we sent.
+// Only a short code: a provider's message may repeat what we sent. Each API of theirs has its own place for it.
 function reasonOf(body: Obj, status: number): string {
-  const code = text(obj(list(body.errors)[0]).code) || text(body.errorKey) || text(body.error);
+  const error = obj(list(body.errors)[0]);
+  // Every charge that did not go through is "failed": why comes in a detail, after the payment's number.
+  const cause = error.code === "failed" && /^PAY\w+: *([a-z]\w*)$/i.exec(text(list(error.details)[0]))?.[1];
+  const code = cause || text(error.code) || text(body.errorKey) || text(body.error) || text(body.code);
   return /^[a-z0-9_]{1,60}$/i.test(code) ? code : `http_${status}`;
 }
 

@@ -229,13 +229,15 @@ export type Workspace = {
   // card: the owner's switch; absent before migration 031.
   payments?: {
     available: boolean;
-    /** The restaurant for tests, which takes only a test account. */
+    /** The restaurant for tests, the only one that also takes a test account. */
     test?: boolean;
     connected: boolean;
     broken?: boolean;
     live?: boolean;
     connected_at?: string;
     card?: boolean;
+    /** Owner only: Mercado Pago did not create the latest charge, and its short code for why. */
+    problem?: { code: string; card: boolean };
   };
   // Paid after the order was cancelled, or whose refund was refused: settled by the team.
   pix_problems?: { id: string; number: number; total_cents: number; pix_state: PixState; payment_method?: string | null }[];

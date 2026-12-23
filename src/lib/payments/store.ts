@@ -1,9 +1,9 @@
-/** PaymentStore over the service-role Supabase client: only the functions of migrations 030 and 031. */
+/** PaymentStore over the service-role Supabase client: everything it writes goes through the functions of migrations 030 and 031. */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { PixState } from "../pix-state";
 import type { AccountRef, CardOrder, OrderPayment, PaymentStore, SealedTokens, StoredAccount } from "./types";
 
-type AccountRow = { access_token: string; access_expires_at: string; refresh_token: string; broken_at: string | null };
+type AccountRow = { access_token: string; access_expires_at: string; refresh_token: string; live_mode: boolean; broken_at: string | null };
 type PaymentRow = {
   order_id: string;
   order_number: number;
@@ -27,6 +27,7 @@ const accountOf = (r: AccountRow): StoredAccount => ({
   accessToken: r.access_token,
   accessExpiresAt: Date.parse(r.access_expires_at),
   refreshToken: r.refresh_token,
+  live: r.live_mode,
   brokenAt: r.broken_at ? Date.parse(r.broken_at) : null,
 });
 const paymentOf = (r: PaymentRow): OrderPayment => ({
@@ -46,7 +47,7 @@ const paymentOf = (r: PaymentRow): OrderPayment => ({
   past: r.past === true,
 });
 
-export function createPaymentStore(client: Pick<SupabaseClient, "rpc">): PaymentStore {
+export function createPaymentStore(client: Pick<SupabaseClient, "rpc" | "from">): PaymentStore {
   async function call<T>(name: string, args: Record<string, unknown>): Promise<T> {
     const { data, error } = await client.rpc(name, args);
     if (error) throw error;
@@ -132,8 +133,12 @@ export function createPaymentStore(client: Pick<SupabaseClient, "rpc">): Payment
     },
     record: (orderId, externalId, qr) => call<PixState>("record_order_charge", { p_order: orderId, p_external_id: externalId, p_qr: qr }),
     fail: (orderId, reason, newKey) => call<number>("fail_order_payment", { p_order: orderId, p_error: reason, p_refused: newKey }),
-    async release(orderId) {
+    async release(orderId, keepReason) {
+      // Only a help to the owner: unread, it is lost, and the order goes on.
+      const kept = keepReason ? await client.from("order_payments").select("last_error").eq("order_id", orderId).maybeSingle() : null;
       await call("release_order_payment", { p_order: orderId });
+      // It clears the reason together with the count of failures: written back, as the first one.
+      if (kept?.data?.last_error) await call("fail_order_payment", { p_order: orderId, p_error: kept.data.last_error, p_refused: false });
     },
     async settle(orderId, externalId, paidCents) {
       await call("settle_order_payment", { p_order: orderId, p_external_id: externalId, p_paid_cents: paidCents });

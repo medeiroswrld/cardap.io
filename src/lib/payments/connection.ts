@@ -24,7 +24,7 @@ const LEASE_WAIT_MS = 700;
 // Brasa Burger, the demonstration menu.
 const DEMO_RESTAURANT = "52edae74-8b07-46cb-b506-cd20c203bdfe";
 
-/** The one restaurant for tests: it connects only a test account, the others only real ones. */
+/** The one restaurant that also takes a test account. The others take only real ones. */
 export const isTestRestaurant = (restaurantId: string, env: Env) => (env.MERCADOPAGO_TEST_RESTAURANT || DEMO_RESTAURANT) === restaurantId;
 
 function providerOf(id: string, deps: PaymentDeps): PaymentProvider {
@@ -75,9 +75,9 @@ export async function takePaymentConnect(state: string | null, userId: string, d
 
 /**
  * conectado; recusado: the provider did not accept the code; andamento: another account still has open
- * Pix orders; teste: a test account on a real restaurant; real: a real account on the test restaurant.
+ * Pix orders; teste: a test account on a restaurant that sells for real.
  */
-export type ConnectResult = "conectado" | "recusado" | "andamento" | "teste" | "real";
+export type ConnectResult = "conectado" | "recusado" | "andamento" | "teste";
 
 /** Step 3: trades the code for the account's tokens and saves them. `reason` is the provider's short code for a no. */
 export async function finishPaymentConnect(pending: PendingConnect, code: string, deps: PaymentDeps): Promise<{ result: ConnectResult; reason?: string }> {
@@ -88,13 +88,12 @@ export async function finishPaymentConnect(pending: PendingConnect, code: string
     if (error instanceof PaymentError && error.kind === "refused") return { result: "recusado", reason: error.reason };
     throw error;
   }
-  const test = isTestRestaurant(pending.restaurantId, deps.env);
-  // Without knowing what the account is, a real restaurant goes on; the test one would risk real money.
-  if (test && grant.live === null) throw new PaymentError("temporary", "account_unknown");
-  if ((grant.live === false) !== test) return { result: test ? "real" : "teste" };
+  // An account whose data did not come is taken for a real one.
+  const live = grant.live !== false;
+  if (!live && !isTestRestaurant(pending.restaurantId, deps.env)) return { result: "teste" };
   const ref = { provider: pending.provider, accountId: grant.account };
   try {
-    await deps.store.saveConnection(pending.restaurantId, ref, !test, seal(ref, grant, deps));
+    await deps.store.saveConnection(pending.restaurantId, ref, live, seal(ref, grant, deps));
   } catch (error) {
     if ((error as { message?: unknown } | null)?.message === "PAYMENT_PENDING") return { result: "andamento" };
     throw error;
@@ -154,17 +153,21 @@ async function renew(ref: AccountRef, stale: string | null, provider: PaymentPro
 }
 
 /** Runs provider calls with the account's authorization, renewing it once if it is refused. */
-export async function withToken<T>(ref: AccountRef, deps: PaymentDeps, work: (provider: PaymentProvider, token: string) => Promise<T>): Promise<T> {
+export async function withToken<T>(
+  ref: AccountRef,
+  deps: PaymentDeps,
+  work: (provider: PaymentProvider, token: string, live: boolean) => Promise<T>,
+): Promise<T> {
   const provider = providerOf(ref.provider, deps);
   const row = await deps.store.account(ref);
   if (!row || row.brokenAt !== null) throw new PaymentError("auth", "not_connected");
   const stored = openAccess(ref, row, deps);
   const token = stored !== null && row.accessExpiresAt > deps.now() ? stored : await renew(ref, stored, provider, deps);
   try {
-    return await work(provider, token);
+    return await work(provider, token, row.live);
   } catch (error) {
     if (!(error instanceof PaymentError) || error.kind !== "auth") throw error;
-    return work(provider, await renew(ref, token, provider, deps));
+    return work(provider, await renew(ref, token, provider, deps), row.live);
   }
 }
 

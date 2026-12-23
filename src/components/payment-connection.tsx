@@ -13,7 +13,6 @@ const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", stri
   andamento:
     "Há pedidos esperando o pagamento na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
   teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
-  real: "O Mercado Pago entrou com uma conta de verdade, e este restaurante só aceita a conta de teste. Abra uma janela anônima, entre no Fome Play por ela e conecte com a conta de teste.",
   cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
   expirado: "O prazo para conectar acabou. Comece de novo.",
   erro: "Não foi possível concluir a conexão com o Mercado Pago. Tente de novo em instantes.",
@@ -23,6 +22,24 @@ export function pixReturnNotice(result: string | null, reason: string | null) {
   if (result === null || !Object.hasOwn(PIX_RETURN, result)) return null;
   const message = PIX_RETURN[result as keyof typeof PIX_RETURN];
   return { connected: result === "conectado", message: isShortCode(reason) ? `${message} (código: ${reason})` : message };
+}
+
+// Nothing in the account to fix: it did not answer in time, something failed there or here, or our keys or
+// the authorization were missing then (without them now, this is not on the screen).
+const PASSING =
+  /^(no_answer|unexpected_answer|internal(_error)?|http_(408|423|425|429|5\d\d)|resource_locked|usage_quota_exceeded|idempotency_\w+|not_configured|not_connected|(invalid|expired)_grant|unauthorized_client|renewing|reconnected)$/;
+
+// What the owner can do about it, by Mercado Pago's code. It documents none for an account without a Pix
+// key, the usual cause, so that one is only suggested.
+function chargeTip({ code, card }: { code: string; card: boolean }) {
+  if (PASSING.test(code)) return "Costuma ser passageiro: o próximo pedido tenta de novo.";
+  if (code === "PA_UNAUTHORIZED_RESULT_FROM_POLICIES")
+    return "Ele não liberou essa conta para cobrar pela internet: fale com o suporte do Mercado Pago.";
+  if (code === "invalid_users_involved")
+    return "Ele não mistura conta de teste com conta de verdade: desconecte e conecte a sua conta.";
+  return card
+    ? "Se continuar, desligue o cartão abaixo. Para o Pix, a conta precisa ter uma chave Pix, cadastrada no app do Mercado Pago."
+    : "Se a conta não tem chave Pix, cadastre uma no app do Mercado Pago e faça outro pedido.";
 }
 
 /** The restaurant's own Mercado Pago account: with it, the Pix of the menu confirms itself and the card can be taken. */
@@ -72,7 +89,9 @@ export function PaymentConnection({
       ? "Os próximos pedidos com Pix usam a sua chave e a equipe confirma cada um."
       : "No cardápio, o Pix volta a ser pago na entrega ou na retirada.";
     const card = payments.card ? " O cartão pelo cardápio também para." : "";
-    if (!window.confirm(`Desconectar o Mercado Pago? ${after}${card}`)) return;
+    // Without the account the refund is refused, and the team has to settle it by hand.
+    const paid = " Pedido já pago só é devolvido por aqui com a conta conectada: se for cancelar algum, cancele antes.";
+    if (!window.confirm(`Desconectar o Mercado Pago? ${after}${card}${paid}`)) return;
     void run(async () => {
       await requestJson(endpoint, {}, "DELETE");
       await onChanged();
@@ -106,20 +125,32 @@ export function PaymentConnection({
                 : "Cadastre a chave Pix abaixo para continuar recebendo, com a equipe confirmando cada pagamento."}
               {payments.card && " O cartão saiu do cardápio."}
             </p>
+          ) : !inPlan ? (
+            <p className="notice">
+              O Pix que se confirma sozinho faz parte do plano Profissional. No plano atual, os pedidos usam a chave Pix
+              abaixo.{payments.card && " O cartão saiu do cardápio."}
+            </p>
           ) : payments.broken ? (
             <p role="alert" className="form-error">
               O Mercado Pago não aceita mais a autorização do restaurante. Conecte de novo para o Pix voltar a se
               confirmar sozinho{payments.card && " e o cartão voltar ao cardápio"}.
             </p>
-          ) : inPlan ? (
+          ) : (
             <p className="field-help">
               O cliente paga e o pedido vai direto para a cozinha. O dinheiro cai na conta do restaurante no Mercado
               Pago. Pedido pago e cancelado tem o {payments.card ? "dinheiro" : "Pix"} devolvido por aqui.
             </p>
-          ) : (
+          )}
+          {accountWorks && payments.problem && (
+            <p role="alert" className="form-error">
+              O Mercado Pago não gerou a cobrança do último pedido (código: {payments.problem.code}).{" "}
+              {chargeTip(payments.problem)}
+            </p>
+          )}
+          {accountWorks && payments.test && payments.live && (
             <p className="notice">
-              O Pix que se confirma sozinho faz parte do plano Profissional. No plano atual, os pedidos usam a chave Pix
-              abaixo.{payments.card && " O cartão saiu do cardápio."}
+              Este cardápio de demonstração está cobrando de verdade. Quando terminar o teste, cancele os pedidos pagos,
+              para o dinheiro voltar, e só depois desconecte a conta.
             </p>
           )}
           {/* Absent before migration 031. */}
@@ -155,10 +186,14 @@ export function PaymentConnection({
         </>
       ) : payments.test ? (
         <div className="field-help payment-help">
-          <p>Este é o restaurante de teste, sem dinheiro de verdade: ele só aceita a conta de teste do Mercado Pago.</p>
           <p>
-            Conecte por uma janela anônima. Na janela comum, o Mercado Pago usa a conta que já estiver aberta no
-            navegador.
+            Este é o cardápio de demonstração, mas <strong>a cobrança é de verdade</strong>: o dinheiro cai na conta que
+            você conectar. Para testar, peça algo barato, pague e cancele o pedido para receber de volta. Só depois
+            desconecte a conta.
+          </p>
+          <p>
+            O Mercado Pago usa a conta que já estiver aberta neste navegador. Ela precisa ter uma chave Pix e um pouco de
+            saldo, que cobre a taxa na hora de devolver.
           </p>
         </div>
       ) : (
