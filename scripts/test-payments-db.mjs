@@ -1,0 +1,557 @@
+// Migration 030: the automatic Pix at the database level. Each row of the money table of
+// docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md has a check here.
+import assert from "node:assert/strict";
+import { applyMigration, createTestDatabase } from "./lib/test-db.mjs";
+
+const db = await createTestDatabase();
+let count = 0;
+const a = "1a000000-0000-4000-8000-0000000000a1",
+  b = "1a000000-0000-4000-8000-0000000000b1",
+  owner = "2a000000-0000-4000-8000-0000000000a1",
+  staff = "2a000000-0000-4000-8000-0000000000a2",
+  stranger = "2a000000-0000-4000-8000-0000000000c1",
+  category = "3a000000-0000-4000-8000-0000000000a1",
+  categoryB = "3a000000-0000-4000-8000-0000000000b1",
+  product = "4a000000-0000-4000-8000-0000000000a1",
+  productB = "4a000000-0000-4000-8000-0000000000b1",
+  table = "6a000000-0000-4000-8000-0000000000a1",
+  zone = "9a000000-0000-4000-8000-0000000000a1";
+
+async function ok(name, fn) {
+  await fn();
+  console.log("PASS " + name);
+  count++;
+}
+async function root() {
+  await db.exec("reset role");
+}
+async function login(user) {
+  await root();
+  await db.query("select set_config('request.jwt.claim.sub',$1,false)", [user]);
+  await db.exec("set role authenticated");
+}
+async function anon() {
+  await root();
+  await db.query("select set_config('request.jwt.claim.sub','',false)");
+  await db.exec("set role anon");
+}
+async function rejects(fn, code) {
+  await assert.rejects(fn, (error) => String(error.message).includes(code));
+}
+const one = async (sql, params) => (await db.query(sql, params)).rows[0];
+// A server call: the functions of 030 are service_role only.
+async function server(sql, params) {
+  await root();
+  await db.exec("set role service_role");
+  try {
+    return await one(sql, params);
+  } finally {
+    await root();
+  }
+}
+
+const allDay = JSON.stringify(Array.from({ length: 7 }, (_, day) => ({ day, open: "00:00", close: "23:59:59" })));
+await db.query("insert into auth.users values($1),($2),($3)", [owner, staff, stranger]);
+await db.query(
+  `insert into restaurants(id,name,slug,accepting_orders,opening_hours,pickup_enabled,delivery_enabled,delivery_min_order_cents,auto_accept_orders)
+   values($1,'Casa A','pag-a',true,$3,true,true,0,false),($2,'Casa B','pag-b',true,$3,true,true,0,false)`,
+  [a, b, allDay],
+);
+await db.query("insert into restaurant_members values($1,$2,'owner'),($3,$2,'owner'),($1,$4,'operations')", [a, owner, b, staff]);
+await db.query("insert into categories(id,restaurant_id,name) values($1,$2,'Lanches'),($3,$4,'Lanches')", [category, a, categoryB, b]);
+await db.query(
+  "insert into products(id,restaurant_id,category_id,name,price_cents,published) values($1,$2,$3,'Burger',2500,true),($4,$5,$6,'Burger',2500,true)",
+  [product, a, category, productB, b, categoryB],
+);
+await db.query("insert into dining_tables(id,restaurant_id,number) values($1,$2,1)", [table, a]);
+await db.query("insert into delivery_zones(id,restaurant_id,name,fee_cents,estimate_minutes,active) values($1,$2,'Centro',700,40,true)", [zone, a]);
+async function plan(restaurant, name) {
+  await root();
+  await db.query("update restaurant_billing set plan=$2,status='ativo' where restaurant_id=$1", [restaurant, name]);
+}
+await plan(a, "profissional");
+await plan(b, "profissional");
+
+let session = 0;
+async function guest(restaurant = a) {
+  await root();
+  session++;
+  const token = String(session + 30000).padStart(64, "0");
+  await db.query("insert into guest_sessions(restaurant_id,token_hash,expires_at) values($1,$2,now()+interval '1 hour')", [restaurant, token]);
+  return token;
+}
+const pickup = (over = {}) => ({
+  name: "Cliente Teste",
+  phone: "11988887777",
+  marketing_consent: false,
+  fulfillment: "retirada",
+  payment_method: "pix",
+  items: [{ product_id: product, quantity: 2, expected_price: 2500, note: "" }],
+  ...over,
+});
+async function place(over = {}, { restaurant = a, key = crypto.randomUUID(), token } = {}) {
+  const session = token ?? (await guest(restaurant));
+  await root();
+  const payload = pickup(restaurant === b ? { items: [{ product_id: productB, quantity: 2, expected_price: 2500, note: "" }], ...over } : over);
+  return (await one("select place_guest_order($1,$2,$3,$4) as r", [restaurant, session, key, JSON.stringify(payload)])).r;
+}
+async function advance(user, order, expected, status, reason = null, estimate = null) {
+  await login(user);
+  try {
+    return (await one("select advance_order($1,$2,$3,$4,$5,$6) as r", [a, order, expected, status, reason, estimate])).r;
+  } finally {
+    await root();
+  }
+}
+async function state(order) {
+  await root();
+  const row = await one("select o.status,o.pix_state,o.cancellation_reason from orders o where o.id=$1", [order]);
+  return [row.status, row.pix_state];
+}
+const payment = async (order) => {
+  await root();
+  return one("select * from order_payments where order_id=$1", [order]);
+};
+const events = async (order) => {
+  await root();
+  return (await db.query("select status from order_status_events where order_id=$1 order by created_at,status", [order])).rows.map((r) => r.status);
+};
+const connect = (restaurant = a, account = "111", refresh = "r1") =>
+  server("select save_payment_connection($1,'mercadopago',$2,true,'sealed-access',now()+interval '180 days',$3,now()+interval '150 days')", [
+    restaurant,
+    account,
+    refresh,
+  ]);
+const record = async (order, id, qr = "00020126QR") => (await server("select record_order_charge($1,$2,$3) as r", [order, id, qr])).r;
+const settle = async (order, id, cents = 5000) => (await server("select settle_order_payment($1,$2,$3) as r", [order, id, cents])).r;
+const close = async (order, reason = "Pix não pago em 30 minutos") => (await server("select close_order_payment($1,$2) as r", [order, reason])).r;
+const refunded = async (order, done, error = null) => (await server("select finish_order_refund($1,$2,$3) as r", [order, done, error])).r;
+async function claim({ limit = 10, lease = 30, age = 0, restaurant = null, order = null } = {}) {
+  await root();
+  await db.exec("set role service_role");
+  const { rows } = await db.query("select * from claim_order_payments($1,$2,$3,$4,$5)", [limit, lease, age, restaurant, order]);
+  await root();
+  return rows;
+}
+let serial = 0;
+// An order with its charge on the customer's screen.
+async function charged(over) {
+  const order = await place(over);
+  const id = `ORD${++serial}`;
+  assert.equal(await record(order.id, id), "pendente");
+  return { ...order, charge: id };
+}
+
+await ok("without a connection nothing changes: fixed key waits for the click, no key is Pix on delivery", async () => {
+  const plain = await place();
+  assert.deepEqual([plain.status, plain.pix_auto], ["aguardando_aceite", false]);
+  await db.query("insert into restaurant_pix(restaurant_id,pix_key,merchant_name,merchant_city) values($1,'chave@casa.com','Casa A','Curitiba')", [a]);
+  const manual = await place();
+  assert.deepEqual([manual.status, manual.pix_auto], ["aguardando_pagamento", false]);
+  assert.deepEqual(await state(manual.id), ["aguardando_pagamento", null]);
+  assert.equal(await payment(manual.id), undefined);
+  assert.equal((await advance(staff, manual.id, "aguardando_pagamento", "recebido")).status, "recebido");
+  await db.query("delete from restaurant_pix");
+});
+
+await ok("tables and server functions are closed to clients", async () => {
+  await connect();
+  const order = await place();
+  for (const enter of [() => login(owner), anon]) {
+    await enter();
+    for (const name of ["payment_connections", "payment_connect_states", "order_payments"])
+      await rejects(() => db.query(`select * from ${name}`), "permission denied");
+    for (const call of [
+      `settle_order_payment('${order.id}','x',5000)`,
+      `record_order_charge('${order.id}','x','qr')`,
+      `close_order_payment('${order.id}','motivo')`,
+      `use_manual_pix('${order.id}')`,
+      `finish_order_refund('${order.id}',true)`,
+      `claim_order_payments(1,1,0)`,
+      `find_order_payment('mercadopago','x')`,
+      `fail_order_payment('${order.id}','x')`,
+      `release_order_payment('${order.id}')`,
+      `payment_account('mercadopago','111')`,
+      `claim_payment_account('mercadopago','111')`,
+      `save_payment_connection('${a}','mercadopago','9',true,'a',now(),'r',now())`,
+      `save_payment_tokens('mercadopago','111','a',now(),'r',now())`,
+      `break_payment_account('mercadopago','111','r1')`,
+      `release_payment_account('mercadopago','111')`,
+      `payment_accounts_to_renew()`,
+      `payments_open('${a}')`,
+      `start_payment_connect('${a}','${owner}','mercadopago',repeat('a',64),'v',now())`,
+      `take_payment_connect(repeat('a',64),'${owner}')`,
+    ])
+      await rejects(() => db.query(`select ${call}`), "permission denied");
+  }
+  await anon();
+  await rejects(() => db.query("select payment_status($1)", [a]), "permission denied");
+  await rejects(() => db.query("select disconnect_payments($1)", [a]), "permission denied");
+  await rejects(() => db.query("select resolve_order_pix($1,$2,true)", [a, order.id]), "permission denied");
+  await close(order.id);
+});
+
+await ok("members see whether it is connected, never the account or the tokens", async () => {
+  await login(staff);
+  const { r } = await one("select payment_status($1) as r", [a]);
+  assert.deepEqual(Object.keys(r).sort(), ["broken", "connected", "connected_at", "live", "provider"]);
+  assert.deepEqual([r.connected, r.provider, r.live, r.broken], [true, "mercadopago", true, false]);
+  assert.deepEqual((await (await login(owner), one("select payment_status($1) as r", [b]))).r, { connected: false });
+  await login(stranger);
+  await rejects(() => db.query("select payment_status($1)", [a]), "FORBIDDEN");
+});
+
+await ok("the menu offers Pix with a working connection only on Profissional", async () => {
+  await anon();
+  const enabled = async () => (await one("select restaurant_pix_enabled($1) as r", [a])).r;
+  assert.equal(await enabled(), true);
+  await plan(a, "essencial");
+  await anon();
+  assert.equal(await enabled(), false);
+  const order = await place();
+  assert.deepEqual([order.status, order.pix_auto], ["aguardando_aceite", false]);
+  await plan(a, "profissional");
+});
+
+await ok("a new Pix order gets its charge in the same transaction, for 30 minutes", async () => {
+  const order = await place();
+  assert.deepEqual([order.status, order.pix_auto], ["aguardando_pagamento", true]);
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);
+  const row = await one(
+    "select provider,account_id,amount_cents,external_id,expires_at-created_at=interval '30 minutes' as half_hour from order_payments where order_id=$1",
+    [order.id],
+  );
+  assert.deepEqual(row, { provider: "mercadopago", account_id: "111", amount_cents: 5000, external_id: null, half_hour: true });
+  await close(order.id);
+});
+
+await ok("cash, card and table orders never get a charge", async () => {
+  for (const payment_method of ["dinheiro", "cartao"]) {
+    const order = await place({ payment_method });
+    assert.deepEqual([order.status, order.pix_auto], ["aguardando_aceite", false]);
+  }
+  const dineIn = await place({ fulfillment: undefined, payment_method: undefined, table_id: table });
+  assert.deepEqual([dineIn.status, dineIn.pix_auto], ["recebido", false]);
+});
+
+await ok("sending the same order twice answers the first one", async () => {
+  const token = await guest(),
+    key = crypto.randomUUID();
+  const first = await place({}, { token, key });
+  const again = await place({}, { token, key });
+  assert.equal(again.id, first.id);
+  assert.equal(again.pix_auto, true);
+  await close(first.id);
+});
+
+await ok("paid in time: confirmed once, with the zone's estimate", async () => {
+  const order = await charged({
+    fulfillment: "entrega",
+    expected_fee_cents: 700,
+    address: { zone_id: zone, street: "Rua das Flores", number: "120", complement: "", reference: "" },
+  });
+  assert.equal(await settle(order.id, order.charge, 5700), "confirmado");
+  assert.deepEqual(await state(order.id), ["recebido", "pago"]);
+  assert.equal((await one("select estimate_minutes from orders where id=$1", [order.id])).estimate_minutes, 40);
+  const row = await payment(order.id);
+  assert.equal(row.paid_cents, 5700);
+  assert.ok(row.paid_at);
+  // The same notice again, and even one with another amount: nothing changes.
+  assert.equal(await settle(order.id, order.charge, 5700), "repetido");
+  assert.equal(await settle(order.id, order.charge, 1), "repetido");
+  assert.deepEqual(await state(order.id), ["recebido", "pago"]);
+  assert.deepEqual(await events(order.id), ["aguardando_pagamento", "recebido"]);
+  assert.equal((await payment(order.id)).paid_cents, 5700);
+});
+
+await ok("a payment of another charge never confirms this order", async () => {
+  const order = await charged();
+  await rejects(() => settle(order.id, "ORDother"), "NOT_FOUND");
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "pendente"]);
+  await close(order.id);
+});
+
+await ok("another amount is not confirmed; the restaurant decides", async () => {
+  const accepted = await charged();
+  assert.equal(await settle(accepted.id, accepted.charge, 4000), "divergente");
+  assert.deepEqual(await state(accepted.id), ["aguardando_pagamento", "divergente"]);
+  assert.equal((await advance(staff, accepted.id, "aguardando_pagamento", "recebido")).status, "recebido");
+  assert.deepEqual(await state(accepted.id), ["recebido", "divergente"]);
+  const refusedAmount = await charged();
+  await settle(refusedAmount.id, refusedAmount.charge, 4000);
+  await advance(staff, refusedAmount.id, "aguardando_pagamento", "cancelado", "Valor errado");
+  assert.deepEqual(await state(refusedAmount.id), ["cancelado", "devolver"]);
+  assert.equal(await refunded(refusedAmount.id, true), "devolvido");
+});
+
+await ok("not paid in time: cancelled with the reason, and the coupon and CRM never counted it", async () => {
+  await root();
+  await db.query("insert into coupons(restaurant_id,code,kind,value) values($1,'PIX10','percent',10)", [a]);
+  const contact = "11977776666";
+  const order = await charged({ phone: contact, coupon_code: "PIX10", expected_discount_cents: 500 });
+  const figures = async () => {
+    await login(owner);
+    const stats = (await one("select coupon_stats($1) as r", [a])).r;
+    const id = (await one("select id from contacts where phone=$1", [contact])).id;
+    const customer = (await one("select crm_customer($1,$2) as r", [a, id])).r;
+    await root();
+    return [stats.PIX10?.uses ?? 0, customer.orders_count, customer.spent_cents, customer.favorites.length, customer.fulfillment_mix.retirada];
+  };
+  assert.deepEqual(await figures(), [0, 0, 0, 0, 0]);
+  assert.equal(await close(order.id), "cancelado");
+  assert.deepEqual(await state(order.id), ["cancelado", "cancelado"]);
+  assert.equal((await one("select cancellation_reason from orders where id=$1", [order.id])).cancellation_reason, "Pix não pago em 30 minutos");
+  assert.equal(await close(order.id), "repetido");
+  assert.deepEqual(await events(order.id), ["aguardando_pagamento", "cancelado"]);
+  assert.deepEqual(await figures(), [0, 0, 0, 0, 0]);
+  const paid = await charged({ phone: contact, coupon_code: "PIX10", expected_discount_cents: 500 });
+  await settle(paid.id, paid.charge, 4500);
+  assert.deepEqual(await figures(), [1, 1, 4500, 1, 1]);
+});
+
+await ok("cancelled before the payment: the charge is still to be cancelled at the provider", async () => {
+  const order = await charged();
+  await advance(staff, order.id, "aguardando_pagamento", "cancelado", "Acabou o pão");
+  assert.deepEqual(await state(order.id), ["cancelado", "cancelar"]);
+  const [claimed] = await claim({ order: order.id });
+  assert.deepEqual([claimed.pix_state, claimed.order_status, claimed.external_id], ["cancelar", "cancelado", order.charge]);
+  assert.equal(await close(order.id), "cancelado");
+  assert.deepEqual(await state(order.id), ["cancelado", "cancelado"]);
+  assert.equal((await one("select cancellation_reason from orders where id=$1", [order.id])).cancellation_reason, "Acabou o pão");
+});
+
+await ok("cancelled after the payment: refund to be made, once, then refunded", async () => {
+  const order = await charged();
+  await settle(order.id, order.charge);
+  await advance(staff, order.id, "recebido", "cancelado", "Acabou o gás");
+  assert.deepEqual(await state(order.id), ["cancelado", "devolver"]);
+  const [claimed] = await claim({ order: order.id });
+  assert.deepEqual([claimed.pix_state, claimed.key_round, claimed.amount_cents], ["devolver", 1, 5000]);
+  assert.equal(await refunded(order.id, true), "devolvido");
+  assert.ok((await payment(order.id)).refunded_at);
+  assert.equal(await refunded(order.id, true), "devolvido");
+  assert.equal(await refunded(order.id, false, "tarde"), "devolvido");
+  assert.equal(await settle(order.id, order.charge), "repetido");
+});
+
+await ok("a refused refund stays on the board: try again with a new key, or settle it outside", async () => {
+  const order = await charged();
+  await settle(order.id, order.charge);
+  await advance(staff, order.id, "recebido", "cancelado", "Acabou o gás");
+  assert.equal(await refunded(order.id, false, "sem_saldo"), "devolucao_recusada");
+  const resolve = async (user, refund) => {
+    await login(user);
+    try {
+      await db.query("select resolve_order_pix($1,$2,$3)", [a, order.id, refund]);
+    } finally {
+      await root();
+    }
+  };
+  await rejects(() => resolve(stranger, true), "FORBIDDEN");
+  await resolve(staff, true);
+  assert.deepEqual(await state(order.id), ["cancelado", "devolver"]);
+  assert.equal((await payment(order.id)).key_round, 2);
+  await rejects(() => resolve(staff, true), "STALE_ORDER");
+  await refunded(order.id, false, "sem_saldo");
+  await resolve(staff, false);
+  assert.deepEqual(await state(order.id), ["cancelado", "resolvido"]);
+  assert.equal((await claim({ order: order.id })).length, 0);
+  // Refunded later in the provider's own app: the truth wins.
+  assert.equal(await refunded(order.id, true), "devolvido");
+});
+
+await ok("paid at the instant of the cancellation: the order stays cancelled and the money is shown", async () => {
+  for (const closed of [false, true]) {
+    const order = await charged();
+    await advance(staff, order.id, "aguardando_pagamento", "cancelado", "Fechamos");
+    if (closed) await close(order.id);
+    assert.equal(await settle(order.id, order.charge), "pago_cancelado");
+    assert.deepEqual(await state(order.id), ["cancelado", "pago_cancelado"]);
+    assert.deepEqual(await events(order.id), ["aguardando_pagamento", "cancelado"]);
+  }
+});
+
+await ok("confirmed by hand first: the late payment or the expiry only closes the Pix", async () => {
+  const paid = await charged();
+  await advance(staff, paid.id, "aguardando_pagamento", "recebido");
+  assert.deepEqual(await state(paid.id), ["recebido", "pendente"]);
+  assert.equal(await settle(paid.id, paid.charge), "pago");
+  assert.deepEqual(await state(paid.id), ["recebido", "pago"]);
+  const unpaid = await charged();
+  await advance(staff, unpaid.id, "aguardando_pagamento", "recebido");
+  assert.equal(await close(unpaid.id), "cancelado");
+  assert.deepEqual(await state(unpaid.id), ["recebido", "cancelado"]);
+  assert.deepEqual(await events(unpaid.id), ["aguardando_pagamento", "recebido"]);
+});
+
+await ok("refunded by the restaurant in the provider's app: shown, the order goes on", async () => {
+  const order = await charged();
+  await settle(order.id, order.charge);
+  assert.equal(await refunded(order.id, true), "devolvido");
+  assert.deepEqual(await state(order.id), ["recebido", "devolvido"]);
+});
+
+await ok("the fixed key takes over only while no charge exists", async () => {
+  const manual = async (order) => (await server("select use_manual_pix($1) as r", [order])).r;
+  const order = await place();
+  assert.equal(await manual(order.id), false, "no fixed key registered");
+  await db.query("insert into restaurant_pix(restaurant_id,pix_key,merchant_name,merchant_city) values($1,'chave@casa.com','Casa A','Curitiba')", [a]);
+  assert.equal(await manual(order.id), true);
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "manual"]);
+  assert.equal((await claim({ order: order.id })).length, 0);
+  assert.equal((await advance(staff, order.id, "aguardando_pagamento", "recebido")).status, "recebido");
+  const withCharge = await charged();
+  assert.equal(await manual(withCharge.id), false);
+  // Created without the code yet (asynchronous at the provider): it may still show up there.
+  const halfway = await place();
+  assert.equal(await record(halfway.id, "ORDhalf", null), "criando");
+  assert.equal(await manual(halfway.id), false);
+  assert.equal(await record(halfway.id, "ORDhalf", "00020126QR"), "pendente");
+  await db.query("delete from restaurant_pix");
+  await close(withCharge.id);
+  await close(halfway.id);
+});
+
+await ok("a charge that arrives after the order was closed is cancelled at the provider", async () => {
+  const order = await place();
+  await advance(staff, order.id, "aguardando_pagamento", "cancelado", "Fechamos");
+  assert.equal(await close(order.id), "cancelado");
+  assert.equal(await record(order.id, "ORDlate"), "cancelar");
+  assert.equal((await claim({ order: order.id }))[0].external_id, "ORDlate");
+  await close(order.id);
+  // And a second charge never replaces the first.
+  await rejects(() => record(order.id, "ORDsecond"), "STATE_CONFLICT");
+});
+
+await ok("work is taken once at a time, with waits that grow after failures", async () => {
+  const order = await charged();
+  assert.equal((await claim({ order: order.id })).length, 1);
+  assert.equal((await claim({ order: order.id })).length, 0, "leased");
+  await server("select release_order_payment($1)", [order.id]);
+  assert.equal((await claim({ order: order.id, age: 15 })).length, 0, "checked just now");
+  assert.equal((await claim({ order: order.id })).length, 1);
+  assert.equal((await server("select fail_order_payment($1,'timeout') as r", [order.id])).r, 1);
+  assert.equal((await payment(order.id)).key_round, 0, "same key after a lost answer");
+  assert.equal((await claim({ restaurant: a })).length, 0, "waits after a failure");
+  await db.query("update order_payments set checked_at=now()-interval '31 seconds' where order_id=$1", [order.id]);
+  assert.equal((await claim({ restaurant: b })).length, 0);
+  assert.equal((await claim({ restaurant: a })).length, 1);
+  await server("select fail_order_payment($1,'refused',true)", [order.id]);
+  const row = await payment(order.id);
+  assert.deepEqual([row.attempts, row.key_round, row.last_error], [2, 1, "refused"]);
+  await db.query("update order_payments set created_at=now()-interval '8 days',checked_at=null where order_id=$1", [order.id]);
+  assert.equal((await claim()).length, 0, "given up after a week");
+  await close(order.id);
+});
+
+await ok("a notice finds its charge by id, or by the order when it outran our record", async () => {
+  const order = await place();
+  const find = (id, reference = null) => server("select * from find_order_payment('mercadopago',$1,$2)", [id, reference]);
+  assert.equal(await find("ORDfast"), undefined);
+  assert.equal((await find("ORDfast", order.id)).order_id, order.id);
+  await record(order.id, "ORDfast");
+  assert.equal((await find("ORDfast")).order_id, order.id);
+  assert.equal(await find("ORDforged", order.id), undefined, "another id never matches a recorded charge");
+  await settle(order.id, "ORDfast");
+  assert.equal((await find("ORDfast")).pix_state, "pago");
+});
+
+await ok("connection state is single use, for the same user, for a while", async () => {
+  const start = (hash, minutes = 10) =>
+    server(`select start_payment_connect($1,$2,'mercadopago',$3,'sealed-verifier',now()+interval '${minutes} minutes')`, [a, owner, hash]);
+  const take = (hash, user) => server("select * from take_payment_connect($1,$2)", [hash, user]);
+  const first = "1".repeat(64),
+    second = "2".repeat(64);
+  await start(first);
+  await start(second);
+  assert.equal(await take(first, owner), undefined, "a new attempt replaces the old one");
+  assert.equal(await take(second, stranger), undefined);
+  assert.equal((await take(second, owner)).restaurant_id, a);
+  assert.equal(await take(second, owner), undefined);
+  await start(first, -1);
+  assert.equal(await take(first, owner), undefined, "expired");
+});
+
+await ok("restaurants of one account share the tokens; one renews at a time", async () => {
+  await connect(b, "111", "r2");
+  const account = () => server("select * from payment_account('mercadopago','111')");
+  const tokens = async () =>
+    (await db.query("select refresh_token from payment_connections where account_id='111' order by restaurant_id")).rows.map((r) => r.refresh_token);
+  await root();
+  assert.deepEqual(await tokens(), ["r2", "r2"], "the newest authorization serves both");
+  const lease = () => server("select * from claim_payment_account('mercadopago','111',20)");
+  assert.equal((await lease()).refresh_token, "r2");
+  assert.equal(await lease(), undefined);
+  await server("select save_payment_tokens('mercadopago','111','new-access',now()+interval '180 days','r3',now()+interval '150 days')");
+  assert.deepEqual(await tokens(), ["r3", "r3"]);
+  // A reconnection during a renewal wins: the renewal's answer is dropped.
+  await lease();
+  await connect(a, "111", "r4");
+  await server("select save_payment_tokens('mercadopago','111','stale',now(),'stale',now())");
+  assert.deepEqual(await tokens(), ["r4", "r4"]);
+  assert.equal((await account()).access_token, "sealed-access");
+  const due = async () => server("select * from payment_accounts_to_renew(5)");
+  assert.equal(await due(), undefined);
+  await db.query("update payment_connections set renew_after=now()-interval '1 day'");
+  assert.deepEqual(await due(), { provider: "mercadopago", account_id: "111" });
+  await lease();
+  await server("select release_payment_account('mercadopago','111',now()+interval '6 hours')");
+  assert.equal(await due(), undefined);
+  assert.ok(await lease(), "released");
+  await server("select release_payment_account('mercadopago','111')");
+});
+
+await ok("a refused authorization stops new charges; connecting again brings them back", async () => {
+  const broke = async (refresh) => (await server("select break_payment_account('mercadopago','111',$1) as r", [refresh])).r;
+  assert.equal(await broke("old"), false, "a token renewed meanwhile is not broken");
+  assert.equal(await broke("r4"), true);
+  assert.equal(await broke("r4"), false);
+  await login(owner);
+  assert.equal((await one("select payment_status($1) as r", [a])).r.broken, true);
+  await anon();
+  assert.equal((await one("select restaurant_pix_enabled($1) as r", [a])).r, false);
+  const order = await place();
+  assert.deepEqual([order.status, order.pix_auto], ["aguardando_aceite", false], "Pix on delivery, as without a connection");
+  await connect(a, "111", "r5");
+  assert.deepEqual([(await place()).pix_auto, (await place({}, { restaurant: b })).pix_auto], [true, true]);
+});
+
+await ok("the account cannot change or go away while a Pix is in progress", async () => {
+  await root();
+  await db.query("update orders set pix_state='cancelado',status='cancelado' where pix_state in ('criando','pendente','cancelar','devolver')");
+  const order = await charged();
+  const disconnect = async (user) => {
+    await login(user);
+    try {
+      await db.query("select disconnect_payments($1)", [a]);
+    } finally {
+      await root();
+    }
+  };
+  await rejects(() => connect(a, "222"), "PAYMENT_PENDING");
+  await connect(a, "111", "r6");
+  await rejects(() => disconnect(owner), "PAYMENT_PENDING");
+  await rejects(() => disconnect(staff), "FORBIDDEN");
+  await close(order.id);
+  await connect(a, "222", "z1");
+  assert.equal((await one("select account_id from payment_connections where restaurant_id=$1", [a])).account_id, "222");
+  assert.equal((await one("select refresh_token from payment_connections where restaurant_id=$1", [b])).refresh_token, "r6");
+  // An old order without an answer no longer holds the owner back.
+  const stuck = await charged();
+  await db.query("update orders set created_at=now()-interval '3 hours' where id=$1", [stuck.id]);
+  await disconnect(owner);
+  assert.equal(await one("select 1 from payment_connections where restaurant_id=$1", [a]), undefined);
+  assert.equal((await payment(stuck.id)).account_id, "222");
+});
+
+await ok("the migration can run again without losing anything", async () => {
+  await root();
+  const before = await one("select count(*)::int as n from order_payments");
+  await applyMigration(db, "030_pix_automatico.sql");
+  assert.deepEqual(await one("select count(*)::int as n from order_payments"), before);
+  await login(owner);
+  await rejects(() => db.query("select * from order_payments"), "permission denied");
+});
+
+await db.close();
+console.log(`${count} payment database checks passed.`);

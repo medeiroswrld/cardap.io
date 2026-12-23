@@ -19,10 +19,9 @@ const ownerA = "29000000-0000-4000-8000-0000000000a1",
 const SP = "America/Sao_Paulo",
   KI = "Pacific/Kiritimati";
 
-// Stepwise: restaurants exist BEFORE 021 is applied.
-const db = await createTestDatabase(
-  MIGRATIONS.filter((f) => f !== "021_billing.sql"),
-);
+// Stepwise, in the production order: restaurants exist BEFORE 021 is applied.
+const billing = MIGRATIONS.indexOf("021_billing.sql");
+const db = await createTestDatabase(MIGRATIONS.slice(0, billing));
 await db.query("insert into auth.users values($1),($2),($3)", [ownerA, staffA, ownerB]);
 await db.query(
   "insert into restaurants(id,name,slug,accepting_orders,timezone) values($1,'Casa A','bil-a',true,$4),($2,'Casa B','bil-b',true,$4),($3,'Casa C','bil-c',true,$5)",
@@ -32,7 +31,7 @@ await db.query(
   "insert into restaurant_members values($1,$2,'owner'),($1,$3,'operations'),($4,$5,'owner')",
   [r1, ownerA, staffA, r2, ownerB],
 );
-await applyMigration(db, "021_billing.sql");
+for (const file of MIGRATIONS.slice(billing)) await applyMigration(db, file);
 
 async function root() {
   await db.exec("reset role");

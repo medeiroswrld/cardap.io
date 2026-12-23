@@ -29,6 +29,7 @@ export const MIGRATIONS = [
   "026_ifood_homologation.sql",
   "027_marketplace_connect.sql",
   "028_ifood_connect_polling.sql",
+  "030_pix_automatico.sql",
 ];
 
 // Supabase-owned schemas/roles are represented locally; business SQL is unchanged.
