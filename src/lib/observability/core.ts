@@ -207,6 +207,7 @@ const routes = new Set([
     "marketplaces/connect",
     "orders/[orderId]/platform",
     "orders/[orderId]/pix",
+    "orders/[orderId]/payment",
     "payments",
   ].map((part) => `/api/restaurants/[id]/${part}`),
 ]);

@@ -360,7 +360,8 @@ test("every exported API method uses the wrapper with an allowlisted static rout
   // 70: POST /api/cron/marketplaces-poll (Conectar iFood polling, every 30 s).
   // 75: automatic Pix: POST and DELETE /api/restaurants/[id]/payments, POST orders/[orderId]/pix,
   // and Mercado Pago's callback (GET) and webhook (POST).
-  assert.equal(count, 75);
+  // 77: card on the menu: PATCH /api/restaurants/[id]/payments and POST orders/[orderId]/payment.
+  assert.equal(count, 77);
 });
 
 test("rate-limit identity ignores untrusted forwarding and never stores raw identifiers", () => {
