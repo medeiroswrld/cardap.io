@@ -186,6 +186,8 @@ test("chargeText: a Pix order is only paid when the menu payment was confirmed",
   assert.equal(text(), "Cobrar R$ 54,00 no Pix");
   assert.equal(text({ pix_paid: true }), "Pix: já pago");
   assert.equal(text({ payment_method: "cartao" }), "Cobrar R$ 54,00 na maquininha");
+  // Paid on the menu before the order went to the kitchen: the courier must never charge it again.
+  assert.equal(text({ payment_method: "cartao_online" }), "Cartão: já pago pelo cardápio, não cobrar");
   assert.equal(text({ payment_method: "dinheiro" }), "Cobrar R$ 54,00 em dinheiro");
   assert.equal(
     text({ payment_method: "dinheiro", change_for_cents: 10000 }),

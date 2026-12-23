@@ -60,14 +60,14 @@ test("guessPixKeyType guesses from the stored value", () => {
   assert.equal(pix.guessPixKeyType("123e4567-e12b-12d1-a456-426655440000"), "aleatoria");
 });
 
-// The automatic Pix on the screens (orders.pix_state, migration 030).
+// The automatic Pix and the card on the screens (orders.pix_state, migrations 030 and 031).
 const load = loader();
 const states = load("src/lib/pix-state.ts");
 const { staffPaymentLabel } = load("src/lib/order-flow.ts");
 const { boardNextAction } = load("src/lib/order-board.ts");
 const { newsIds } = load("src/lib/order-alerts.ts");
 const online = load("src/lib/online-order.ts");
-const ALL = ["criando", "pendente", "manual", "pago", "divergente", "pago_cancelado", "cancelar", "cancelado", "devolver", "devolvido", "devolucao_recusada", "resolvido"];
+const ALL = ["criando", "pendente", "recusado", "manual", "pago", "divergente", "pago_cancelado", "cancelar", "cancelado", "devolver", "devolvido", "devolucao_recusada", "resolvido"];
 const NOW = Date.parse("2026-12-23T20:00:00Z");
 const order = (status, pix_state, minutes = 5) => ({
   id: `${status}/${pix_state}`,
@@ -81,6 +81,7 @@ test("an order waiting for its automatic Pix is not news: it chimes when paid or
   const news = newsIds([
     order("aguardando_pagamento", "criando"),
     order("aguardando_pagamento", "pendente"),
+    order("aguardando_pagamento", "recusado"),
     order("cancelado", "cancelar"),
     order("cancelado", "cancelado"),
     order("aguardando_pagamento", null),
@@ -112,6 +113,7 @@ test("the board only offers to confirm by hand a Pix that does not confirm itsel
   assert.equal(label("divergente"), "Confirmar pedido");
   assert.equal(label("criando"), null);
   assert.equal(label("pendente"), null);
+  assert.equal(label("recusado"), null, "the customer may still try another card");
   assert.equal(boardNextAction(order("recebido", "pago")).label, "Iniciar preparo");
   assert.deepEqual(ALL.filter(states.cancelRefunds), ["pago", "divergente"]);
 });
@@ -179,6 +181,30 @@ test("nobody could tell whether it was paid: past its time, the order calls the 
   assert.match(card({ pix_seconds_left: 0 }), /a confirmação chega em instantes/);
   assert.match(card({ pix_seconds_left: -181 }), /fale com o restaurante/);
   for (const left of [0, -181]) assert.doesNotMatch(card({ pix_seconds_left: left }), /Copiar código Pix|Pague R/);
+});
+
+test("on an order paid by card nobody reads about Pix", () => {
+  const total = "R$ 32,00";
+  const byCard = (status, state, minutes) => ({ ...order(status, state, minutes), payment_method: "cartao_online" });
+  for (const state of ["pago_cancelado", "devolver", "devolvido", "devolucao_recusada", "resolvido"])
+    for (const note of [states.pixTeamNote(byCard("cancelado", state), total), states.pixCustomerNote(byCard("cancelado", state), total)]) {
+      assert.match(note.text, /cartão/, state);
+      assert.ok(note.text.includes(total) && !/Pix/.test(note.text), state);
+    }
+  for (const note of [states.pixTeamNote, states.pixCustomerNote]) {
+    const { text } = note(byCard("aguardando_pagamento", "divergente"), total);
+    assert.ok(/cartão/.test(text) && !/Pix/.test(text), text);
+  }
+  assert.match(states.pixCustomerNote(byCard("cancelado", "devolvido"), total).text, /estornado.*fatura/);
+  const waiting = (state, minutes) => states.pixWaitingNote(byCard("aguardando_pagamento", state, minutes), NOW);
+  assert.equal(waiting("pendente", 5), "Confirma sozinho assim que o cliente pagar.");
+  assert.match(waiting("criando", 5), /página do cartão/);
+  assert.match(waiting("recusado", 5), /não passou.*outro cartão.*Pix/);
+  assert.match(waiting("pendente", 33), /análise.*confirme à mão.*cancele/);
+  assert.doesNotMatch(waiting("pendente", 33), /Pix/);
+  assert.deepEqual([states.paymentNoun({ payment_method: "cartao_online" }), states.paymentNoun({ payment_method: "pix" })], ["pagamento", "Pix"]);
+  const help = new URL(pix.pixHelpLink({ phone: "(41) 99131-4989", number: 42, totalCents: 6300, restaurantName: "Capi Burguer", card: true })).searchParams.get("text");
+  assert.match(help, /pagamento no cartão de R\$\s63,00 do pedido #42 no Capi Burguer/);
 });
 
 // The card of the customer's page, as the browser first draws it.

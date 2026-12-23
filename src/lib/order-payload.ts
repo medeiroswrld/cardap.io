@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isPayerEmail } from "./fulfillment-draft";
 
 const item = z.object({
   product_id: z.uuid(),
@@ -39,7 +40,8 @@ const common = {
     .optional()
     .catch(null),
 };
-const payment = z.enum(["dinheiro", "cartao", "pix"]);
+const payment = z.enum(["dinheiro", "cartao", "pix", "cartao_online"]);
+const payerEmail = z.string().trim().refine(isPayerEmail).optional();
 const change = z.number().int().min(1).max(10000000).nullable().optional();
 export const orderPayload = z
   .union([
@@ -58,6 +60,7 @@ export const orderPayload = z
       ...common,
       fulfillment: z.literal("retirada"),
       payment_method: payment,
+      payer_email: payerEmail,
       change_for_cents: change,
     })
     .strict(),
@@ -66,6 +69,7 @@ export const orderPayload = z
       ...common,
       fulfillment: z.literal("entrega"),
       payment_method: payment,
+      payer_email: payerEmail,
       change_for_cents: change,
       // Fee the customer saw; the database rejects the order if the zone fee changed.
       expected_fee_cents: z.number().int().min(0).max(100000),
@@ -83,5 +87,8 @@ export const orderPayload = z
   ])
   .refine((v) => !v.coupon_code || typeof v.expected_discount_cents === "number", {
     message: "expected_discount_cents is required with a coupon",
+  })
+  .refine((v) => v.fulfillment === "mesa" || v.payment_method !== "cartao_online" || v.payer_email !== undefined, {
+    message: "payer_email is required with cartao_online",
   });
 export type OrderPayload = z.infer<typeof orderPayload>;

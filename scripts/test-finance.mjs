@@ -9,6 +9,9 @@ test("expense categories and method labels", () => {
   assert.deepEqual(f.EXPENSE_CATEGORIES.map((c) => c.key), ["insumos", "embalagens", "funcionarios", "aluguel", "contas", "marketing", "impostos", "outros"]);
   assert.equal(f.METHOD_LABELS.mesa, "Mesa (pago no local)");
   assert.equal(f.METHOD_LABELS.cartao, "Cartão");
+  assert.equal(f.METHOD_LABELS.cartao_online, "Cartão pelo cardápio");
+  const online = { day: "2026-11-02", methods: [{ method: "cartao_online", orders: 1, total_cents: 3000 }, { method: "cartao", orders: 1, total_cents: 2000 }], other_income_cents: 0, net_cents: 4800 };
+  assert.equal(norm(f.cashSummaryText(online, "")), "Caixa 02/11 — Cartão R$ 20,00 · Cartão pelo cardápio R$ 30,00 · Líquido R$ 48,00");
 });
 
 test("cash summary text lists present methods in order", () => {

@@ -68,9 +68,9 @@ export function pixReceiptLink({ phone, number, totalCents, restaurantName }: Pi
   return whatsappLink(phone, `Olá! Pedido #${number} no ${restaurantName}. Segue o comprovante do Pix de ${brl(totalCents)}.`);
 }
 
-// An automatic Pix needs no receipt: the customer only writes when something went wrong.
-export function pixHelpLink({ phone, number, totalCents, restaurantName }: PixMessage) {
-  return whatsappLink(phone, `Olá! Preciso de ajuda com o Pix de ${brl(totalCents)} do pedido #${number} no ${restaurantName}.`);
+// A payment that confirms itself needs no receipt: the customer only writes when something went wrong.
+export function pixHelpLink({ phone, number, totalCents, restaurantName, card = false }: PixMessage & { card?: boolean }) {
+  return whatsappLink(phone, `Olá! Preciso de ajuda com o ${card ? "pagamento no cartão" : "Pix"} de ${brl(totalCents)} do pedido #${number} no ${restaurantName}.`);
 }
 
 export type PixKeyType = "cpf" | "cnpj" | "telefone" | "email" | "aleatoria";

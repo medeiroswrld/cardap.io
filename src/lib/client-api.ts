@@ -28,7 +28,7 @@ export const apiErrorMessages: Record<string, string> = {
   INVALID_ZONE: "Escolha um bairro atendido pela entrega.",
   INVALID_ADDRESS: "Confira rua e número do endereço de entrega.",
   BELOW_MINIMUM: "O pedido ainda não atingiu o valor mínimo para entrega.",
-  INVALID_PAYMENT: "Escolha como vai pagar na entrega ou retirada.",
+  INVALID_PAYMENT: "Esta forma de pagamento não está disponível agora. Escolha outra para continuar.",
   INVALID_CHANGE: "O troco precisa ser para um valor igual ou maior que o total, e só vale para dinheiro.",
   CUSTOMER_HAS_OPEN_ORDERS:
     "Este cliente tem pedido em andamento. Conclua ou cancele o pedido antes de excluir os dados.",
@@ -72,7 +72,7 @@ export const apiErrorMessages: Record<string, string> = {
   CONNECT_CODE_INVALID:
     "O iFood não aceitou este código de autorização. Ele vale 5 minutos e só funciona com o código mais recente, porque cada clique em Conectar iFood cria um novo. Clique em Cancelar e em Conectar iFood para começar de novo.",
   PAYMENT_PENDING:
-    "Há pedidos esperando o Pix agora. Espere esses pedidos terminarem e tente de novo. Se não param de chegar, pause os pedidos antes.",
+    "Há pedidos esperando o pagamento agora. Espere esses pedidos terminarem e tente de novo. Se não param de chegar, pause os pedidos antes.",
   PAYMENT_UNAVAILABLE: "O Mercado Pago não respondeu. Tente de novo em instantes.",
   RATE_LIMITED:
     "Muitas tentativas em pouco tempo. Aguarde alguns minutos antes de tentar novamente ou chame a equipe.",

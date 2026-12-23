@@ -32,12 +32,12 @@ export type Checkout = {
   // Coupon the customer saw applied; the server validates it again.
   coupon?: { code: string; expectedDiscountCents: number };
 };
+// email: only with the card paid on the menu.
+type PaymentChoice = { payment: PaymentMethod; changeFor: number | null; email?: string };
 export type OnlineChoice =
-  | { fulfillment: "retirada"; payment: PaymentMethod; changeFor: number | null }
-  | {
+  | ({ fulfillment: "retirada" } & PaymentChoice)
+  | ({
       fulfillment: "entrega";
-      payment: PaymentMethod;
-      changeFor: number | null;
       expectedFee: number;
       address: {
         zoneId: string;
@@ -46,7 +46,7 @@ export type OnlineChoice =
         complement: string;
         reference: string;
       };
-    };
+    } & PaymentChoice);
 type Context = {
   mode: "demo" | "connected";
   slug: string;

@@ -163,10 +163,13 @@ export type RealOrder = {
   } | null;
   google_review_url?: string;
   feedback_enabled?: boolean;
-  // Automatic Pix (migration 030); null or absent: none.
+  // The payment made on the menu: automatic Pix (migration 030) or card (031); null or absent: none.
   pix_state?: PixState | null;
-  // Customer tracking only: what to pay, how long the automatic Pix still lasts and who to call.
+  // Customer tracking only: what to pay, how long it can still be paid and who to call. card_url: Mercado
+  // Pago's page, while it can be used; card_opened: false when it could not be opened.
   pix_code?: string | null;
+  card_url?: string | null;
+  card_opened?: boolean;
   pix_seconds_left?: number | null;
   pix_whatsapp?: string | null;
   restaurant_name?: string;
@@ -222,16 +225,18 @@ export type Workspace = {
   tables: TableRow[];
   zones: DeliveryZone[];
   orders: RealOrder[];
-  // The restaurant's payment account (automatic Pix). available: this server can connect one.
+  // The restaurant's payment account (automatic Pix and card). available: this server can connect one.
+  // card: the owner's switch; absent before migration 031.
   payments?: {
     available: boolean;
     connected: boolean;
     broken?: boolean;
     live?: boolean;
     connected_at?: string;
+    card?: boolean;
   };
-  // Pix paid after the order was cancelled, or whose refund was refused: settled by the team.
-  pix_problems?: { id: string; number: number; total_cents: number; pix_state: PixState }[];
+  // Paid after the order was cancelled, or whose refund was refused: settled by the team.
+  pix_problems?: { id: string; number: number; total_cents: number; pix_state: PixState; payment_method?: string | null }[];
   // iFood/99Food links of the restaurant (empty without a link).
   marketplace_status?: import("./order-board").MarketplaceLink[];
   // Owner only; empty for operations staff.
@@ -266,6 +271,7 @@ export type Catalog = {
   tables: TableRow[];
   zones: DeliveryZone[];
   pixOnline: boolean;
+  cardOnline: boolean;
 };
 export function catalogState(catalog: Catalog): {
   products: Product[];

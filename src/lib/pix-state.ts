@@ -1,7 +1,7 @@
 /**
- * The situation of an order's automatic Pix (orders.pix_state, migration 030), for the routes and the
- * screens. An order without one (cash, card, the fixed Pix key, iFood) has null, and undefined before
- * the migration.
+ * The situation of an order's payment on the menu (orders.pix_state, migrations 030 and 031), for the
+ * routes and the screens: the automatic Pix, and the card, which came later and shares it. An order without
+ * one (cash, card machine, the fixed Pix key, iFood) has null, and undefined before the migration.
  */
 export type PixState =
   | "criando"
@@ -19,10 +19,10 @@ export type PixState =
   | "resolvido";
 
 type Maybe = PixState | null | undefined;
-type PixOrder = { status: string; pix_state?: Maybe };
+type PixOrder = { status: string; pix_state?: Maybe; payment_method?: string | null };
 
 /** The server still has a call to make to the provider (claim_order_payments). */
-export const OPEN_PIX: PixState[] = ["criando", "pendente", "cancelar", "devolver"];
+export const OPEN_PIX: PixState[] = ["criando", "pendente", "recusado", "cancelar", "devolver"];
 /** The restaurant still has money to settle with the customer (resolve_order_pix). */
 export const PIX_PROBLEMS: PixState[] = ["pago_cancelado", "devolucao_recusada"];
 /** The customer did pay, whatever happened to the order afterwards. */
@@ -32,12 +32,19 @@ const among = (states: PixState[], state: Maybe) => state != null && states.incl
 export const pixOpen = (state: Maybe) => among(OPEN_PIX, state);
 export const pixPaid = (state: Maybe) => among(PAID, state);
 
-/** Waiting for a Pix that confirms itself: nobody has to look at the bank for it. */
+export const paidByCard = (order: Pick<PixOrder, "payment_method">) => order.payment_method === "cartao_online";
+/** What the team's buttons call the payment. */
+export const paymentNoun = (order: Pick<PixOrder, "payment_method">) => (paidByCard(order) ? "pagamento" : "Pix");
+// "O Pix de R$ 32,00 foi devolvido": the same sentences serve both.
+const paymentOf = (order: PixOrder, total: string) =>
+  paidByCard(order) ? `pagamento de ${total} no cartão` : `Pix de ${total}`;
+
+/** Waiting for a payment that confirms itself: nobody has to look at the bank for it. */
 export function waitsForPix(order: PixOrder) {
-  return order.status === "aguardando_pagamento" && (order.pix_state === "criando" || order.pix_state === "pendente");
+  return order.status === "aguardando_pagamento" && among(["criando", "pendente", "recusado"], order.pix_state);
 }
 
-/** Not an order for the team (yet): waiting for its automatic Pix, or cancelled because nobody paid. */
+/** Not an order for the team (yet): waiting for its payment, or cancelled because nobody paid. */
 export function pixUnpaid(order: PixOrder) {
   return waitsForPix(order) || (order.status === "cancelado" && (order.pix_state === "cancelar" || order.pix_state === "cancelado"));
 }
@@ -54,8 +61,14 @@ const minutesSince = (order: WaitingOrder, now: number) => (now - Date.parse(ord
  */
 export const pixStuck = (order: WaitingOrder, now: number) => waitsForPix(order) && minutesSince(order, now) >= 33;
 
-/** What the card says while the order waits for its automatic Pix. */
+/** What the order's card on the board says while it waits for its payment. */
 export function pixWaitingNote(order: WaitingOrder, now: number) {
+  if (paidByCard(order)) {
+    if (pixStuck(order, now))
+      return "O prazo acabou e o Mercado Pago ainda não disse se este pagamento passou; ele pode estar em análise. Veja no app dele: se foi aprovado, confirme à mão; se não, cancele o pedido.";
+    if (order.pix_state === "recusado") return "O pagamento não passou. O cliente ainda pode tentar outro cartão ou pagar com Pix.";
+    return order.pix_state === "criando" ? "Abrindo a página do cartão…" : "Confirma sozinho assim que o cliente pagar.";
+  }
   if (pixStuck(order, now))
     return "O prazo acabou e o Mercado Pago não respondeu. Veja no app dele se este Pix caiu: se caiu, confirme à mão; se não, cancele o pedido.";
   if (order.pix_state !== "criando") return "Confirma sozinho assim que o cliente pagar.";
@@ -66,6 +79,7 @@ export function pixWaitingNote(order: WaitingOrder, now: number) {
 
 /** What the team reads on the card, besides the payment line. */
 export function pixTeamNote(order: PixOrder, total: string): { text: string; attention: boolean } | null {
+  const payment = paymentOf(order, total);
   switch (order.pix_state) {
     case "manual":
       return order.status === "aguardando_pagamento"
@@ -77,20 +91,20 @@ export function pixTeamNote(order: PixOrder, total: string): { text: string; att
     case "divergente":
       return order.status === "aguardando_pagamento"
         ? {
-            text: `O cliente pagou no Pix um valor diferente de ${total}. Confira no app do Mercado Pago e confirme o pedido, ou cancele para devolver.`,
+            text: `O cliente pagou no ${paidByCard(order) ? "cartão" : "Pix"} um valor diferente de ${total}. Confira no app do Mercado Pago e confirme o pedido, ou cancele para devolver.`,
             attention: true,
           }
-        : { text: `Confirmado com um Pix de valor diferente de ${total}.`, attention: false };
+        : { text: `Confirmado com um ${paidByCard(order) ? "pagamento no cartão" : "Pix"} de valor diferente de ${total}.`, attention: false };
     case "devolver":
-      return { text: `Devolvendo o Pix de ${total} ao cliente…`, attention: false };
+      return { text: `Devolvendo o ${payment} ao cliente…`, attention: false };
     case "devolvido":
-      return { text: `O Pix de ${total} foi devolvido ao cliente.`, attention: !["cancelado", "recusado"].includes(order.status) };
+      return { text: `O ${payment} foi devolvido ao cliente.`, attention: !["cancelado", "recusado"].includes(order.status) };
     case "pago_cancelado":
-      return { text: `O cliente pagou o Pix de ${total} depois do cancelamento.`, attention: true };
+      return { text: `O ${payment} entrou depois do cancelamento.`, attention: true };
     case "devolucao_recusada":
-      return { text: `O Mercado Pago não devolveu o Pix de ${total} ao cliente.`, attention: true };
+      return { text: `O Mercado Pago não devolveu o ${payment} ao cliente.`, attention: true };
     case "resolvido":
-      return { text: `Pix de ${total} já resolvido com o cliente.`, attention: false };
+      return { text: `O ${payment} já foi resolvido com o cliente.`, attention: false };
     default:
       return null;
   }
@@ -98,21 +112,30 @@ export function pixTeamNote(order: PixOrder, total: string): { text: string; att
 
 /** What the customer reads about money that has to come back, or that came with another amount. */
 export function pixCustomerNote(order: PixOrder, total: string): { text: string; help: boolean } | null {
+  const payment = paymentOf(order, total);
   switch (order.pix_state) {
     case "divergente":
       return order.status === "aguardando_pagamento"
-        ? { text: "Recebemos um Pix com valor diferente do pedido. O restaurante está conferindo.", help: true }
+        ? {
+            text: `Recebemos um ${paidByCard(order) ? "pagamento no cartão" : "Pix"} com valor diferente do pedido. O restaurante está conferindo.`,
+            help: true,
+          }
         : null;
     case "devolver":
-      return { text: `Estamos devolvendo o seu Pix de ${total}.`, help: false };
+      return { text: `Estamos devolvendo o seu ${payment}.`, help: false };
     case "devolvido":
-      return { text: `O seu Pix de ${total} foi devolvido para a conta de onde saiu.`, help: false };
+      return {
+        text: paidByCard(order)
+          ? `O seu ${payment} foi estornado. O valor aparece na fatura conforme o prazo do banco do cartão.`
+          : `O seu ${payment} foi devolvido para a conta de onde saiu.`,
+        help: false,
+      };
     case "pago_cancelado":
-      return { text: `O seu Pix de ${total} caiu depois que o pedido foi cancelado. O restaurante já foi avisado para devolver.`, help: true };
+      return { text: `O seu ${payment} entrou depois que o pedido foi cancelado. O restaurante já foi avisado para devolver.`, help: true };
     case "devolucao_recusada":
-      return { text: `A devolução do seu Pix de ${total} ainda não saiu. O restaurante já foi avisado.`, help: true };
+      return { text: `A devolução do seu ${payment} ainda não saiu. O restaurante já foi avisado.`, help: true };
     case "resolvido":
-      return { text: `O restaurante marcou a devolução do seu Pix de ${total} como resolvida. Se ainda falta algo, fale com ele.`, help: true };
+      return { text: `O restaurante marcou a devolução do seu ${payment} como resolvida. Se ainda falta algo, fale com ele.`, help: true };
     default:
       return null;
   }

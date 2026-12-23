@@ -16,6 +16,7 @@ export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number]["key"];
 export const METHOD_LABELS: Record<string, string> = {
   dinheiro: "Dinheiro",
   cartao: "Cartão",
+  cartao_online: "Cartão pelo cardápio",
   pix: "Pix",
   mesa: "Mesa (pago no local)",
   outro: "Outro",
@@ -82,7 +83,8 @@ export type Bills = {
   due_this_week: number;
   recently_paid: PaidBill[];
 };
-export type PaymentFees = { card_fee_percent: number; pix_fee_percent: number };
+// online_card_fee_percent: the card paid on the menu; absent before migration 031.
+export type PaymentFees = { card_fee_percent: number; pix_fee_percent: number; online_card_fee_percent?: number };
 
 export function methodFeeCents(m: FinanceMethod): number {
   return m.fee_cents && m.fee_cents > 0 ? m.fee_cents : 0;
@@ -94,7 +96,7 @@ export function platformFeeLine(sales: { platform_fee_cents?: number }): { label
   return cents > 0 ? { label: "Comissão estimada", cents } : null;
 }
 
-const METHOD_ORDER = ["dinheiro", "cartao", "pix", "mesa", "outro"];
+const METHOD_ORDER = ["dinheiro", "cartao", "cartao_online", "pix", "mesa", "outro"];
 const PLATFORM_ORDER = ["ifood", "99food"];
 
 function dayMonth(day: string) {

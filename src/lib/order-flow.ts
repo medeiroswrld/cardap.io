@@ -11,12 +11,13 @@ export type OrderStatus =
   | "entregue"
   | "recusado"
   | "cancelado";
-export type PaymentMethod = "dinheiro" | "cartao" | "pix";
+export type PaymentMethod = "dinheiro" | "cartao" | "pix" | "cartao_online";
 
 export const paymentNames: Record<PaymentMethod, string> = {
   dinheiro: "Dinheiro",
   cartao: "Cartão na maquininha",
   pix: "Pix na hora",
+  cartao_online: "Cartão pelo cardápio",
 };
 
 const names: Record<OrderStatus, string> = {
@@ -44,7 +45,7 @@ export function statusTone(status: OrderStatus): "success" | "warning" | "danger
   return "warning";
 }
 
-// paysFirst: the order was created waiting for an advance Pix payment.
+// paysFirst: the order was created waiting to be paid on the menu.
 export function customerSteps(fulfillment: Fulfillment, paysFirst = false): OrderStatus[] {
   if (fulfillment === "mesa")
     return ["recebido", "em_preparo", "pronto", "entregue"];
@@ -66,16 +67,18 @@ export function paysFirst(order: { order_status_events: { status: string }[] }) 
 }
 
 export function paymentLabel(method: PaymentMethod, pixOnline: boolean) {
+  if (method === "cartao_online") return "Cartão de crédito agora, pelo cardápio";
   return method === "pix" && pixOnline ? "Pix agora, pelo cardápio" : paymentNames[method];
 }
 
-// What the team reads on the board, the ticket and WhatsApp. Pix through the menu is only paid once
-// it was confirmed: the order left aguardando_pagamento for recebido, or its automatic Pix (pix) says so.
+// What the team reads on the board, the ticket and WhatsApp. A payment through the menu is only paid once it
+// was confirmed: the order left aguardando_pagamento for recebido, or its own situation (pix) says so.
 export function staffPaymentLabel(method: PaymentMethod, events: { status: string }[] = [], pix?: PixState | null) {
   const reached = (status: OrderStatus) => events.some((e) => e.status === status);
-  if (method !== "pix" || !reached("aguardando_pagamento")) return paymentNames[method];
-  if (reached("recebido") || pixPaid(pix)) return "Pix (pago pelo cardápio)";
-  return reached("cancelado") ? "Pix (não pago)" : "Pix (aguardando pagamento)";
+  const online = method === "pix" ? "Pix" : method === "cartao_online" ? "Cartão" : null;
+  if (!online || !reached("aguardando_pagamento")) return paymentNames[method];
+  if (reached("recebido") || pixPaid(pix)) return `${online} (pago pelo cardápio)`;
+  return `${online} (${reached("cancelado") ? "não pago" : "aguardando pagamento"})`;
 }
 
 export function nextAction(

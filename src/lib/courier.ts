@@ -49,6 +49,8 @@ export function chargeText(order: {
   cash_due_cents?: number | null;
 }): string {
   if (order.payment_method === "online") return "Pago online na plataforma: não cobrar";
+  // It only goes to the kitchen, and so to the courier, after it was paid.
+  if (order.payment_method === "cartao_online") return "Cartão: já pago pelo cardápio, não cobrar";
   if (order.payment_method === "pix")
     return order.pix_paid ? "Pix: já pago" : `Cobrar ${money(order.total_cents)} no Pix`;
   if (order.payment_method === "cartao") return `Cobrar ${money(order.total_cents)} na maquininha`;

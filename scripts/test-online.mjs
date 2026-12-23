@@ -248,6 +248,46 @@ test("online options carry the advance Pix flag", () => {
   assert.equal(draft.onlineOptions(r, [], true).pixOnline, true);
 });
 
+test("the card paid on the menu shows only where the restaurant takes it, and asks for an e-mail", () => {
+  const draft = load("src/lib/fulfillment-draft.ts");
+  const r = { pickup_enabled: true, delivery_enabled: false, delivery_min_order_cents: 0 };
+  const off = draft.onlineOptions(r, [], true);
+  const on = draft.onlineOptions(r, [], true, true);
+  assert.deepEqual([off.cardOnline, on.cardOnline], [false, true]);
+  assert.deepEqual(draft.paymentMethods(off), ["dinheiro", "cartao", "pix"]);
+  assert.deepEqual(draft.paymentMethods(on), ["dinheiro", "cartao", "pix", "cartao_online"]);
+  const card = { ...draft.initialDraft(on), payment: "cartao_online", email: " ana@exemplo.com.br " };
+  assert.equal(draft.unavailableModeMessage(card, on), "");
+  // Turned off while the checkout was open: the customer picks again, nothing is chosen for them.
+  assert.equal(draft.reconcileDraft(card, off), card);
+  assert.match(draft.unavailableModeMessage(card, off), /cartão pelo cardápio deixou de estar disponível/);
+  assert.deepEqual(draft.draftToChoice(card, []), { fulfillment: "retirada", payment: "cartao_online", changeFor: null, email: "ana@exemplo.com.br" });
+  for (const email of ["", "ana", "ana@exemplo", "ana @exemplo.com", "a@b@c.com", `${"a".repeat(120)}@exemplo.com`])
+    assert.throws(() => draft.draftToChoice({ ...card, email }, []), /Confira o e-mail/, email);
+  assert.equal("email" in draft.draftToChoice({ ...card, payment: "pix" }, []), false, "only the card needs it");
+});
+
+test("an order paid by card is only accepted with the payer's e-mail", () => {
+  const { orderPayload } = load("src/lib/order-payload.ts");
+  const item = { product_id: crypto.randomUUID(), quantity: 1, expected_price: 1000, note: "" };
+  const pickup = { key: crypto.randomUUID(), name: "Ana", phone: "15999999999", marketing_consent: false, items: [item], fulfillment: "retirada" };
+  const card = { ...pickup, payment_method: "cartao_online" };
+  assert.equal(orderPayload.parse({ ...card, payer_email: " ana@exemplo.com.br " }).payer_email, "ana@exemplo.com.br");
+  for (const payer_email of [undefined, "", "ana@exemplo", 7]) assert.equal(orderPayload.safeParse({ ...card, payer_email }).success, false);
+  for (const payment_method of ["pix", "cartao", "dinheiro"]) assert.equal(orderPayload.safeParse({ ...pickup, payment_method }).success, true);
+  assert.equal(orderPayload.safeParse({ ...pickup, payment_method: "online" }).success, false);
+});
+
+test("the team and the ticket read the card paid on the menu as they read the Pix", () => {
+  const label = (...statuses) => flow.staffPaymentLabel("cartao_online", statuses.map((status) => ({ status })));
+  assert.equal(label("aguardando_pagamento"), "Cartão (aguardando pagamento)");
+  assert.equal(label("aguardando_pagamento", "recebido", "em_preparo"), "Cartão (pago pelo cardápio)");
+  assert.equal(label("aguardando_pagamento", "cancelado"), "Cartão (não pago)");
+  assert.equal(flow.staffPaymentLabel("cartao_online", [{ status: "aguardando_pagamento" }, { status: "cancelado" }], "pago_cancelado"), "Cartão (pago pelo cardápio)");
+  assert.equal(flow.paymentLabel("cartao_online", true), "Cartão de crédito agora, pelo cardápio");
+  assert.equal(flow.paymentLabel("cartao", true), "Cartão na maquininha");
+});
+
 test("status tones follow the design system", () => {
   assert.equal(flow.statusTone("entregue"), "success");
   for (const s of ["aguardando_pagamento", "aguardando_aceite", "recebido", "em_preparo", "pronto", "saiu_para_entrega"])
