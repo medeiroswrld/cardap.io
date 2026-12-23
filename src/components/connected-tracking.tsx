@@ -14,6 +14,7 @@ import {
 } from "@/lib/order-flow";
 import { money } from "@/lib/utils";
 import { requestJson } from "@/lib/client-api";
+import { loadGuestOrders } from "@/lib/guest-orders";
 import { GoogleReviewInvite, ProductFeedbackModal } from "./product-feedback";
 import { PixPayment } from "./pix-payment";
 import { ModeToggle } from "./mode-toggle";
@@ -97,20 +98,27 @@ export function ConnectedTracking({
   } | null>(null);
   const refresh = useCallback(async () => {
     try {
-      const ids: string[] = id
-        ? [id]
-        : JSON.parse(
-            localStorage.getItem(`menu:${restaurantId}:orders`) || "[]",
-          );
-      const results = await Promise.all(
-        ids.map((orderId) =>
-          requestJson<RealOrder>(
-            `/api/restaurants/${restaurantId}/orders/${orderId}`,
-          ),
-        ),
-      );
-      setOrders(results);
+      const load = (orderId: string) =>
+        requestJson<RealOrder>(
+          `/api/restaurants/${restaurantId}/orders/${orderId}`,
+        );
+      if (id) {
+        setOrders([await load(id)]);
+        setError("");
+        return;
+      }
+      const key = `menu:${restaurantId}:orders`;
+      const stored = (): string[] =>
+        JSON.parse(localStorage.getItem(key) || "[]");
+      const { orders: found, gone } = await loadGuestOrders(stored(), load);
+      setOrders(found);
       setError("");
+      // Read again: another tab may have added an order in the meantime.
+      if (gone.length)
+        localStorage.setItem(
+          key,
+          JSON.stringify(stored().filter((orderId) => !gone.includes(orderId))),
+        );
     } catch (err) {
       setError((err as Error).message);
     } finally {
