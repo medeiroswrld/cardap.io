@@ -10,12 +10,12 @@ import { rpcClient } from "./lib/pglite-rpc.mjs";
 import { fakeMercadoPago } from "./lib/fake-mercadopago.mjs";
 
 const load = loader();
-const { startPaymentConnect, takePaymentConnect, finishPaymentConnect } = load("src/lib/payments/connection.ts");
+const { startPaymentConnect, takePaymentConnect, finishPaymentConnect, isTestRestaurant } = load("src/lib/payments/connection.ts");
 const { restartPayment, syncOrder, sweepPayments } = load("src/lib/payments/engine.ts");
 const { handlePaymentWebhook } = load("src/lib/payments/http.ts");
 const { createPaymentStore } = load("src/lib/payments/store.ts");
 const { paymentSetup } = load("src/lib/payments/setup.ts");
-const { mercadoPagoAvailable } = load("src/lib/payments/mercadopago.ts");
+const { createMercadoPago, mercadoPagoAvailable } = load("src/lib/payments/mercadopago.ts");
 
 const db = await createTestDatabase();
 const mp = fakeMercadoPago();
@@ -1309,23 +1309,41 @@ test("a Pix whose key was already used never takes the card's page for its own c
   assert.equal((await payment(o)).external_id, null);
 });
 
-test("the setup check names what is missing on the server, and never a value", async () => {
-  const env = { ...deps.env, MERCADOPAGO_TEST_RESTAURANT: "1a000000-0000-4000-8000-000000000001" };
+test("the setup check names what is wrong on the server, and never a value", async () => {
   const client = rpcClient(db);
-  const done = { faltam: [], restaurante_de_teste: true, migracao_030: true, migracao_031: true };
-  assert.deepEqual(await paymentSetup(env, client), done);
+  const setup = (env, db = client) => paymentSetup({ ...deps, env }, db);
+  const done = { faltam: [], mercado_pago: "aceito", migracao_030: true, migracao_031: true };
+  assert.deepEqual(await setup(deps.env), done);
   // Nothing there, the example's text, or a space that came along with the key.
-  const wrong = { ...env, MERCADOPAGO_CLIENT_ID: undefined, MERCADOPAGO_CLIENT_SECRET: "COLE_AQUI", MERCADOPAGO_WEBHOOK_SECRET: "hook-secret ", MERCADOPAGO_TEST_RESTAURANT: "" };
-  assert.deepEqual(await paymentSetup(wrong, client), {
+  const wrong = { ...deps.env, MERCADOPAGO_CLIENT_ID: "app 1", MERCADOPAGO_CLIENT_SECRET: "COLE_AQUI", MERCADOPAGO_WEBHOOK_SECRET: "", MERCADOPAGO_TEST_RESTAURANT: '"casa"' };
+  const asked = callsOf("POST", /oauth/).length;
+  assert.deepEqual(await setup(wrong), {
     ...done,
-    faltam: ["MERCADOPAGO_CLIENT_ID", "MERCADOPAGO_CLIENT_SECRET", "MERCADOPAGO_WEBHOOK_SECRET"],
-    restaurante_de_teste: false,
+    faltam: ["MERCADOPAGO_CLIENT_SECRET", "MERCADOPAGO_WEBHOOK_SECRET", "MERCADOPAGO_CLIENT_ID", "MERCADOPAGO_TEST_RESTAURANT"],
+    mercado_pago: "sem_chaves",
   });
+  assert.equal(callsOf("POST", /oauth/).length, asked, "nothing to ask without the keys");
+  assert.equal((await setup({ ...deps.env, MERCADOPAGO_CLIENT_SECRET: "another-secret" })).mercado_pago, "invalid_client");
+  mp.next("POST", /oauth/, "timeout");
+  assert.equal((await setup(deps.env)).mercado_pago, "no_answer");
+
   const without = (names) => ({ rpc: async (name, args) => (names.includes(name) ? { error: { code: "PGRST202" } } : client.rpc(name, args)) });
-  assert.deepEqual(await paymentSetup(env, without(["restaurant_card_enabled"])), { ...done, migracao_031: false });
-  assert.deepEqual(await paymentSetup(env, without(["restaurant_card_enabled", "payment_account"])), { ...done, migracao_030: false, migracao_031: false });
+  assert.deepEqual(await setup(deps.env, without(["restaurant_card_enabled"])), { ...done, migracao_031: false });
+  assert.deepEqual(await setup(deps.env, without(["restaurant_card_enabled", "payment_account"])), { ...done, migracao_030: false, migracao_031: false });
   // The database did not answer: nobody knows.
-  assert.deepEqual(await paymentSetup(env, { rpc: async () => ({ error: { code: "57014" } }) }), { ...done, migracao_030: null, migracao_031: null });
+  assert.deepEqual(await setup(deps.env, { rpc: async () => ({ error: { code: "57014" } }) }), { ...done, migracao_030: null, migracao_031: null });
+});
+
+test("the app's number and the test restaurant are known without configuring them", () => {
+  const env = { ...deps.env, MERCADOPAGO_CLIENT_ID: undefined };
+  assert.equal(mercadoPagoAvailable(env), true);
+  const numberOf = (env) => new URL(createMercadoPago({ ...deps, env }).authorizeUrl({ state: "s", challenge: "c" })).searchParams.get("client_id");
+  assert.equal(numberOf(env), "6424010646628417");
+  assert.equal(numberOf(deps.env), "app-1", "unless the server says another");
+  const demo = "52edae74-8b07-46cb-b506-cd20c203bdfe";
+  assert.equal(isTestRestaurant(demo, {}), true, "Brasa Burger, the demonstration menu");
+  assert.equal(isTestRestaurant("1a000000-0000-4000-8000-000000000001", {}), false);
+  assert.equal(isTestRestaurant(demo, { MERCADOPAGO_TEST_RESTAURANT: "1a000000-0000-4000-8000-000000000001" }), false);
 });
 
 test("before migration 031 the automatic Pix goes on as it was", async () => {

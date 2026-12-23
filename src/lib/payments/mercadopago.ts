@@ -8,7 +8,8 @@
  *   reference/online-payments/checkout-api (create, get, search, cancel and refund order)
  *   docs/checkout-pro-orders (create-order, additional-settings, payment-management) and
  *   reference/online-payments/checkout-pro/create-order
- * Env (never logged): MERCADOPAGO_CLIENT_ID, MERCADOPAGO_CLIENT_SECRET, MERCADOPAGO_WEBHOOK_SECRET.
+ * Env (never logged): MERCADOPAGO_CLIENT_SECRET, MERCADOPAGO_WEBHOOK_SECRET and, to use another app,
+ * MERCADOPAGO_CLIENT_ID.
  */
 import { PaymentError } from "./types";
 import type { CardOrder, Charge, ChargeStatus, Env, FetchLike, Grant, NewCharge, PaymentErrorKind, PaymentProvider } from "./types";
@@ -19,6 +20,8 @@ const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const text = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 
 const API = "https://api.mercadopago.com";
+// The "Fome Play" app at Mercado Pago. Its number is public: it goes in the address the owner opens to authorize.
+const APP_NUMBER = "6424010646628417";
 const AUTHORIZE_URL = "https://auth.mercadopago.com/authorization";
 const CALLBACK_PATH = "/api/payments/mercadopago/callback";
 // Mercado Pago waits 22 s for the answer to a notice, which takes up to three of these calls.
@@ -29,7 +32,7 @@ const TOKEN_SECONDS = 15_552_000;
 
 /** Whether this server can use Mercado Pago at all. */
 export function mercadoPagoAvailable(env: Env): boolean {
-  return Boolean(env.MERCADOPAGO_CLIENT_ID && env.MERCADOPAGO_CLIENT_SECRET && env.MERCADOPAGO_WEBHOOK_SECRET && env.NEXT_PUBLIC_APP_URL);
+  return Boolean(env.MERCADOPAGO_CLIENT_SECRET && env.MERCADOPAGO_WEBHOOK_SECRET && env.NEXT_PUBLIC_APP_URL);
 }
 
 // Only a short code: a provider's message may repeat what we sent.
@@ -147,6 +150,7 @@ function pageOf(value: unknown): string {
 
 export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () => number }): PaymentProvider {
   const { env } = deps;
+  const app = { client_id: env.MERCADOPAGO_CLIENT_ID || APP_NUMBER, client_secret: env.MERCADOPAGO_CLIENT_SECRET };
 
   async function call(method: "GET" | "POST", path: string, options: { token?: string; key?: string; body?: Obj } = {}): Promise<Obj> {
     let status: number;
@@ -181,9 +185,7 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
   const redirectUri = () => new URL(CALLBACK_PATH, env.NEXT_PUBLIC_APP_URL).toString();
 
   async function token(body: Obj): Promise<Grant> {
-    const answer = await call("POST", "/oauth/token", {
-      body: { client_id: env.MERCADOPAGO_CLIENT_ID, client_secret: env.MERCADOPAGO_CLIENT_SECRET, ...body },
-    });
+    const answer = await call("POST", "/oauth/token", { body: { ...app, ...body } });
     const access = text(answer.access_token);
     const refresh = text(answer.refresh_token);
     const account = text(answer.user_id);
@@ -219,9 +221,18 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
   }
 
   return {
+    async check() {
+      try {
+        // It answers with a token of the app's own account: only whether it comes matters.
+        await call("POST", "/oauth/token", { body: { ...app, grant_type: "client_credentials" } });
+        return "aceito";
+      } catch (error) {
+        return error instanceof PaymentError ? error.reason : "no_answer";
+      }
+    },
     authorizeUrl({ state, challenge }) {
       return `${AUTHORIZE_URL}?${new URLSearchParams({
-        client_id: env.MERCADOPAGO_CLIENT_ID ?? "",
+        client_id: app.client_id,
         response_type: "code",
         platform_id: "mp",
         state,

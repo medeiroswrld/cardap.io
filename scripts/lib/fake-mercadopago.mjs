@@ -49,6 +49,8 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
       if (body.test_token === "true") access.delete(answer.access_token);
       return { status: 200, body: answer };
     }
+    // The app asking for itself, with nobody's account.
+    if (body.grant_type === "client_credentials") return { status: 200, body: { access_token: "APP_USR-own", token_type: "Bearer", expires_in: 21600, scope: "read write", user_id: 1, live_mode: true } };
     if (body.grant_type === "refresh_token") {
       const account = refresh.get(body.refresh_token);
       refresh.delete(body.refresh_token);

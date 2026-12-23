@@ -48,7 +48,7 @@ export type NewCharge = {
   amountCents: number;
   /** Repeating a call with the same key returns the same charge. */
   key: string;
-  /** The test restaurant (MERCADOPAGO_TEST_RESTAURANT): the provider's test data. */
+  /** The test restaurant (isTestRestaurant): the provider's test data. */
   test: boolean;
   /** Null for a Pix. */
   card: CardOrder | null;
@@ -59,6 +59,8 @@ export type Tokens = { access: string; refresh: string; expiresAt: number };
 export type Grant = Tokens & { account: string; live: boolean };
 
 export interface PaymentProvider {
+  /** Whether the provider takes Fome Play's own keys: "aceito" or its short code. */
+  check(): Promise<string>;
   /** The provider's own page where the owner authorizes Fome Play. */
   authorizeUrl(input: { state: string; challenge: string }): string;
   /** Trades the code the owner came back with for the account's tokens. */

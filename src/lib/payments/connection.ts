@@ -21,8 +21,11 @@ const LEASE_SECONDS = 20;
 const LEASE_WAITS = 3;
 const LEASE_WAIT_MS = 700;
 
-/** The one restaurant for tests (MERCADOPAGO_TEST_RESTAURANT): it connects only a test account, the others only real ones. */
-export const isTestRestaurant = (restaurantId: string, env: Env) => env.MERCADOPAGO_TEST_RESTAURANT === restaurantId;
+// Brasa Burger, the demonstration menu.
+const DEMO_RESTAURANT = "52edae74-8b07-46cb-b506-cd20c203bdfe";
+
+/** The one restaurant for tests: it connects only a test account, the others only real ones. */
+export const isTestRestaurant = (restaurantId: string, env: Env) => (env.MERCADOPAGO_TEST_RESTAURANT || DEMO_RESTAURANT) === restaurantId;
 
 function providerOf(id: string, deps: PaymentDeps): PaymentProvider {
   if (id !== "mercadopago") throw new PaymentError("auth", "unknown_provider");
