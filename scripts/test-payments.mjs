@@ -1047,9 +1047,11 @@ test("under review, cancelled by the team and with the authorization gone: the m
   assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
   mp.pay(o.charge);
   await assert.rejects(() => deliver(o.charge), /PAYMENT_UNAVAILABLE/);
+  // Weeks later, with every try used up and without another notice.
+  await db.query("update order_payments set attempts=200,checked_at=now() where order_id=$1", [o.id]);
+  assert.equal(await syncOrder(o.id, 0, deps), "skipped");
   assert.equal(await connect(h), "conectado");
-  // Without another notice.
-  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  await sweepPayments({ restaurantId: h.id, minAgeSeconds: 45, budgetMs: 25_000 }, deps);
   assert.deepEqual(await state(o), ["cancelado", "pago_cancelado"]);
 });
 
@@ -1125,6 +1127,41 @@ test("an authorization taken back: the card waits for the customer, and Pix goes
   assert.equal((await status(h)).broken, true);
   assert.equal(await again(o, "pix"), "unavailable");
   assert.deepEqual([await state(o), await method(o)], [["aguardando_pagamento", "manual"], "pix"]);
+});
+
+test("a card refused before the authorization was gone: Pix is still a way out, and the order still ends", async () => {
+  const left = async (options) => {
+    const h = await cardHouse(options);
+    const o = await refusedCard(h);
+    mp.revoke(h.account);
+    return o;
+  };
+  const withKey = await left();
+  await again(withKey, "pix");
+  assert.deepEqual([await state(withKey), await method(withKey)], [["aguardando_pagamento", "manual"], "pix"]);
+  const without = await left({ key: false });
+  await again(without, "pix");
+  assert.deepEqual([await state(without), await method(without)], [["aguardando_pagamento", "recusado"], "cartao_online"]);
+  const untouched = await left();
+  assert.equal(await syncOrder(untouched.id, 0, deps), "ok");
+  assert.deepEqual([await state(untouched), (await payment(untouched)).attempts], [["aguardando_pagamento", "recusado"], 0]);
+  await overdue(untouched);
+  assert.equal(await syncOrder(untouched.id, 0, deps), "ok");
+  assert.deepEqual(await state(untouched), ["cancelado", "cancelado"]);
+});
+
+test("a page opened while another server was giving up does not leave the customer without the card", async () => {
+  const h = await cardHouse();
+  const o = await cardOrder(h);
+  // The other server's request was refused, and it only gives up when this one is already asking again.
+  mp.next("POST", CREATE, "then", () => deps.store.refuse(o.id, null));
+  await syncOrder(o.id, 0, deps);
+  const [stray] = mp.chargeOf(o.id);
+  assert.deepEqual([await state(o), (await payment(o)).external_id], [["aguardando_pagamento", "recusado"], stray.id]);
+  assert.equal(await again(o), "ok");
+  const page = await payment(o);
+  assert.deepEqual([await state(o), page.past_ids, mp.orders.get(stray.id).status], [["aguardando_pagamento", "pendente"], [stray.id], "canceled"]);
+  assert.notEqual(page.external_id, stray.id);
 });
 
 test("Pix chosen instead of the card, and Mercado Pago makes none: the fixed key or, without one, the card again", async () => {

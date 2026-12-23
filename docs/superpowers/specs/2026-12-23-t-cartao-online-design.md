@@ -46,8 +46,9 @@ Valem todas as do Pix automático (spec S). A mais, para o cartão:
 | Outro cartão ou Pix no lugar | A cobrança anterior é encerrada no Mercado Pago **antes** de criar a nova. Se ela foi paga nesse instante, o pedido é confirmado e nada novo é criado |
 | Pix no lugar do cartão, e o Mercado Pago não gera o Pix | Entra a chave Pix fixa. Sem ela, o pedido volta para o cartão em `recusado`, para o cliente ter como pagar |
 | Aviso atrasado de uma cobrança deixada para trás | Não mexe no pedido. Se ela aparecer paga, o valor volta inteiro para o cliente |
-| Pagamento em análise no Mercado Pago | O pedido espera. Depois do prazo a equipe é chamada: confirma à mão ou cancela; se for aprovado depois, o aviso de dinheiro a devolver aparece no quadro |
-| Autorização perdida com uma cobrança cancelada em aberto | Ela espera o dono reconectar, porque ainda pode ser paga lá; o dinheiro que tiver entrado aparece no quadro |
+| Pagamento em análise no Mercado Pago | O pedido espera. Depois do prazo a equipe é chamada: confirma à mão ou cancela; se for aprovado depois de cancelado, o aviso de dinheiro a devolver aparece no quadro. Se ninguém mexer, a aprovação põe o pedido em "Recebido" mesmo horas depois, e a equipe ainda pode cancelar e devolver |
+| Autorização perdida com uma cobrança cancelada em aberto | Ela espera o dono reconectar, porque ainda pode ser paga lá. Ao reconectar, tudo o que estava em aberto naquela conta é conferido na hora, e o dinheiro que tiver entrado aparece no quadro |
+| Cartão recusado e, depois, autorização perdida | O cliente ainda pode ir para o Pix (chave fixa ou, sem ela, volta ao cartão), e o pedido fecha no fim do prazo |
 | Passaram 30 minutos sem pagar | A cobrança é encerrada lá e o pedido, cancelado aqui. Tentar de novo não renova o prazo |
 | O Mercado Pago não abriu o pagamento (3 tentativas) | O cliente é avisado e pode tentar de novo ou pagar com Pix. A chave Pix fixa nunca entra sozinha num pedido de cartão |
 | Compra contestada pelo cliente no banco dele | O pedido não muda. O restaurante responde no app do Mercado Pago |

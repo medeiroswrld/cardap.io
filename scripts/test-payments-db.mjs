@@ -757,6 +757,19 @@ await ok("past the time to pay, an open screen does not use up the tries of a pa
   await close(late.id);
 });
 
+await ok("connecting again, what was open with that account is asked about right away, however many tries it had", async () => {
+  const [open, elsewhere] = [await cardCharged(), await cardCharged()];
+  await root();
+  await db.query("update order_payments set attempts=200,checked_at=now() where order_id=any($1)", [[open.id, elsewhere.id]]);
+  await db.query("update order_payments set account_id='999' where order_id=$1", [elsewhere.id]);
+  assert.equal((await claim({ order: open.id })).length, 0);
+  await connect();
+  const asked = (await claim({ limit: 100, age: 45 })).map((c) => c.order_id);
+  assert.deepEqual([asked.includes(open.id), asked.includes(elsewhere.id)], [true, false]);
+  assert.deepEqual([(await payment(open.id)).attempts, (await payment(elsewhere.id)).attempts], [0, 200]);
+  for (const { id } of [open, elsewhere]) await close(id);
+});
+
 await ok("when the provider makes no Pix, the fixed key takes over or, without one, the card the order came from", async () => {
   const manual = async (id) => (await server("select use_manual_pix($1) as r", [id])).r;
   const method = async (id) => (await one("select payment_method from orders where id=$1", [id])).payment_method;

@@ -55,6 +55,17 @@ async function read(provider: PaymentProvider, token: string, p: Recorded): Prom
   return checked(p, await provider.read(token, p.externalId));
 }
 
+// The recorded charge as the provider sees it now. A refused card is final: when nobody can ask any more (the
+// authorization is gone, or this server has no keys), its order still goes on to Pix or to its end.
+async function current(p: Recorded, deps: PaymentDeps): Promise<Charge> {
+  try {
+    return await withToken(p, deps, (provider, token) => read(provider, token, p));
+  } catch (error) {
+    if (p.state !== "recusado" || !(is(error, "auth") || (error as PaymentError).reason === "not_configured")) throw error;
+    return { id: p.externalId, reference: p.orderId, status: "encerrada", paidCents: null, qr: null };
+  }
+}
+
 // An answer about another order is never applied. (The restaurant's own authorization only reaches the
 // charges of its account, so whose they are needs no check.)
 function checked(p: OrderPayment, charge: Charge): Charge {
@@ -159,7 +170,7 @@ async function step(p: OrderPayment, deps: PaymentDeps): Promise<void> {
   }
   const charge = { ...p, externalId: p.externalId };
   if (p.state === "devolver") return refund(charge, deps);
-  const now = await withToken(p, deps, (provider, token) => read(provider, token, charge));
+  const now = await current(charge, deps);
   if (p.state === "criando" && now.qr) return recorded(p, now, deps);
   return conclude(charge, now, deps);
 }
@@ -216,12 +227,13 @@ export async function restartPayment(orderId: string, method: OnlineMethod, deps
   const result = await run(payment, deps, async (p) => {
     if (!p.card || over(p, deps) || (p.state !== "pendente" && p.state !== "recusado")) return step(p, deps);
     if (p.externalId !== null) {
-      const current = { ...p, externalId: p.externalId };
-      let charge = await withToken(p, deps, (provider, token) => read(provider, token, current));
+      const inPlace = { ...p, externalId: p.externalId };
+      let charge = await current(inPlace, deps);
       if (open(charge)) {
-        // The page that is open takes any card.
-        if (method === "cartao_online") return;
-        charge = await cancelCharge(current, charge, deps);
+        // The page that is open takes any card. (Refused with an open one: another server opened it while the
+        // first was giving up, and the customer never saw its address.)
+        if (method === "cartao_online" && p.state === "pendente") return;
+        charge = await cancelCharge(inPlace, charge, deps);
       }
       if (charge.status !== "encerrada") return apply(p, charge, deps);
     }

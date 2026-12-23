@@ -47,6 +47,27 @@ language sql stable security definer set search_path=public as $$
   and pix_state in ('criando','pendente','recusado','cancelar','devolver') and created_at>now()-interval '2 hours')
 $$;
 
+-- As in 030. What was still open with this account is asked about again right away, however many tries it used
+-- up while nobody could ask: a charge may have been paid meanwhile.
+create or replace function public.save_payment_connection(p_restaurant uuid,p_provider text,p_account text,p_live boolean,p_access text,p_access_expires timestamptz,p_refresh text,p_renew_after timestamptz) returns void
+language plpgsql security definer set search_path=public as $$
+declare previous payment_connections;
+begin
+ select * into previous from payment_connections where restaurant_id=p_restaurant for update;
+ -- Open charges belong to the account that created them.
+ if found and (previous.provider<>p_provider or previous.account_id<>p_account) and payments_open(p_restaurant) then raise exception 'PAYMENT_PENDING'; end if;
+ insert into payment_connections(restaurant_id,provider,account_id,live_mode,access_token,access_expires_at,refresh_token,renew_after)
+ values(p_restaurant,p_provider,p_account,p_live,p_access,p_access_expires,p_refresh,p_renew_after)
+ on conflict(restaurant_id) do update set provider=excluded.provider,account_id=excluded.account_id,connected_at=now();
+ -- The newest tokens serve every restaurant of this account; a renewal in progress loses its lease.
+ update payment_connections set live_mode=p_live,access_token=p_access,access_expires_at=p_access_expires,refresh_token=p_refresh,
+  renew_after=p_renew_after,refreshing_until=null,broken_at=null,updated_at=now()
+ where provider=p_provider and account_id=p_account;
+ update order_payments p set attempts=0,checked_at=null,updated_at=now() from orders o
+ where o.id=p.order_id and p.provider=p_provider and p.account_id=p_account and p.attempts>0
+  and o.pix_state in ('criando','pendente','recusado','cancelar','devolver');
+end $$;
+
 -- Owner only. The plan is checked where the card is offered and charged.
 create or replace function public.set_online_card(p_restaurant uuid,p_enabled boolean) returns void
 language plpgsql security definer set search_path=public as $$
@@ -235,7 +256,8 @@ end $$;
 
 do $$ declare f text; begin
  foreach f in array array[
-  'payments_open(uuid)','use_manual_pix(uuid)','claim_order_payments(integer,integer,integer,uuid,uuid)','find_order_payment(text,text,uuid)',
+  'payments_open(uuid)','save_payment_connection(uuid,text,text,boolean,text,timestamptz,text,timestamptz)','use_manual_pix(uuid)',
+  'claim_order_payments(integer,integer,integer,uuid,uuid)','find_order_payment(text,text,uuid)',
   'settle_order_payment(uuid,text,integer)','close_order_payment(uuid,text)','refuse_order_payment(uuid,text)',
   'restart_order_payment(uuid,text,text)'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);
