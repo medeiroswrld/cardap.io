@@ -44,6 +44,8 @@ export function CardPayment({
       await onChange();
     } catch (err) {
       setError((err as Error).message);
+      // The page that was open may have been closed before the failure.
+      await onChange();
     }
     setBusy(null);
   };
@@ -65,7 +67,7 @@ export function CardPayment({
         <>
           <p role="status">
             {order.card_opened === false
-              ? "A página do cartão não abriu. Tente de novo ou pague com Pix."
+              ? "Não deu para abrir o pagamento. Tente o cartão de novo ou pague com Pix."
               : "O pagamento não passou. Confira os dados do cartão, tente outro ou pague com Pix."}
           </p>
           <button

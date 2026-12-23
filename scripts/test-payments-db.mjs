@@ -682,6 +682,7 @@ await ok("a refused card leaves the order standing until the customer pays or th
   await refuse(dropped.id, dropped.charge);
   await advance(staff, dropped.id, "aguardando_pagamento", "cancelado", "Fechamos");
   assert.deepEqual(await state(dropped.id), ["cancelado", "cancelar"]);
+  assert.equal((await payment(dropped.id)).payer_email, null, "nothing else will need it");
   await close(dropped.id);
 
   // The provider never opened the page: no charge at all.
@@ -732,13 +733,58 @@ await ok("another card or Pix takes the place of the closed charge, within the s
   await refuse(order.id, "ORDsegunda");
   assert.equal(await restart(order.id, "ORDsegunda", "pix"), true);
   const pix = await payment(order.id);
-  assert.deepEqual([pix.past_ids, pix.payer_email], [[order.charge, "ORDsegunda"], null]);
+  assert.deepEqual([pix.past_ids, pix.payer_email], [[order.charge, "ORDsegunda"], "cliente@exemplo.com.br"]);
   assert.equal((await one("select payment_method from orders where id=$1", [order.id])).payment_method, "pix");
   assert.equal((await claim({ order: order.id }))[0].card, null);
   await record(order.id, "ORDterceira");
   assert.equal(await restart(order.id, "ORDterceira", "cartao_online"), false, "from Pix there is no way back");
   assert.equal(await settle(order.id, "ORDterceira"), "confirmado");
   assert.deepEqual(await state(order.id), ["recebido", "pago"]);
+});
+
+await ok("past the time to pay, an open screen does not use up the tries of a payment under review", async () => {
+  const late = await cardCharged();
+  const failed = (minutes) =>
+    db.query("update order_payments set expires_at=now()-interval '1 minute',attempts=8,lease_until=null,checked_at=now()-make_interval(mins=>$2) where order_id=$1", [late.id, minutes]);
+  await failed(50);
+  assert.equal((await claim({ order: late.id, age: 15 })).length, 0, "after so many failures, once an hour");
+  await failed(61);
+  assert.equal((await claim({ order: late.id, age: 15 })).length, 1);
+  await close(late.id);
+});
+
+await ok("when the provider makes no Pix, the fixed key takes over or, without one, the card the order came from", async () => {
+  const manual = async (id) => (await server("select use_manual_pix($1) as r", [id])).r;
+  const method = async (id) => (await one("select payment_method from orders where id=$1", [id])).payment_method;
+  const moved = async () => {
+    const order = await cardCharged();
+    assert.equal(await restart(order.id, order.charge, "pix"), true);
+    return order;
+  };
+  await root();
+  const { rows: keys } = await db.query("delete from restaurant_pix where restaurant_id=$1 returning *", [a]);
+  const back = await moved();
+  assert.equal(await manual(back.id), true);
+  assert.deepEqual([await state(back.id), await method(back.id)], [["aguardando_pagamento", "recusado"], "cartao_online"]);
+  assert.deepEqual([(await payment(back.id)).payer_email, (await payment(back.id)).past_ids], ["cliente@exemplo.com.br", [back.charge]]);
+  assert.equal(await restart(back.id, null, "cartao_online"), true, "and the customer may try the card again");
+  assert.equal(await manual(back.id), false, "a card waiting for its page is nobody's Pix");
+  await close(back.id);
+  const pix = await place();
+  assert.equal(await manual(pix.id), false, "it never was the card's");
+  assert.deepEqual([await state(pix.id), await method(pix.id)], [["aguardando_pagamento", "criando"], "pix"]);
+  await close(pix.id);
+
+  await root();
+  await db.query("insert into restaurant_pix(restaurant_id,pix_key,merchant_name,merchant_city) values($1,'chave@casa.com','Casa','Curitiba') on conflict do nothing", [a]);
+  const fixed = await moved();
+  assert.equal(await manual(fixed.id), true);
+  assert.deepEqual([await state(fixed.id), await method(fixed.id)], [["aguardando_pagamento", "manual"], "pix"]);
+  assert.equal((await payment(fixed.id)).payer_email, null);
+  await advance(staff, fixed.id, "aguardando_pagamento", "cancelado", "Fechamos");
+  await root();
+  await db.query("delete from restaurant_pix where restaurant_id=$1", [a]);
+  for (const key of keys) await db.query("insert into restaurant_pix select (jsonb_populate_record(null::restaurant_pix,$1)).*", [JSON.stringify(key)]);
 });
 
 await ok("a new try is refused when the order no longer waits, its time is over or it was tried too often", async () => {

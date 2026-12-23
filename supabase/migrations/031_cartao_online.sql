@@ -83,7 +83,7 @@ begin
  if new.status in ('cancelado','recusado') and old.status is distinct from new.status then
   if new.pix_state in ('criando','pendente','recusado') then
    new.pix_state:='cancelar';
-   update order_payments set attempts=0,checked_at=null,updated_at=now() where order_id=new.id;
+   update order_payments set attempts=0,checked_at=null,payer_email=null,updated_at=now() where order_id=new.id;
   elsif new.pix_state in ('pago','divergente') then
    new.pix_state:='devolver';
    update order_payments set attempts=0,checked_at=null,key_round=key_round+1,updated_at=now() where order_id=new.id;
@@ -107,8 +107,9 @@ language sql security definer set search_path=public as $$
    and (p.lease_until is null or p.lease_until<now())
    and (p.checked_at is null or p.checked_at<=now()-make_interval(secs=>greatest(coalesce(p_min_age_seconds,0),
      case when p.attempts=0 or (p_order is not null and coalesce(p_min_age_seconds,0)=0) then 0
-      -- Sooner while the customer is on the screen waiting for the code.
-      when p_order is not null then least(120,case when o.pix_state='criando' then 5 else 15 end*p.attempts)
+      -- Sooner while the customer is on the screen waiting for the code or for the answer. Past the time to
+      -- pay, a card under review can take days: its tries must last as long.
+      when p_order is not null and p.expires_at>now() then least(120,case when o.pix_state='criando' then 5 else 15 end*p.attempts)
       else least(3600,(15*power(2,least(p.attempts,8)))::integer) end)))
   order by p.checked_at nulls first
   limit greatest(coalesce(p_limit,1),1)
@@ -195,6 +196,7 @@ end $$;
 -- Another card, or Pix, in place of p_external_id, which the server has just closed at the provider (null:
 -- there was none). The new charge is created by the server; the time to pay stays the same. False: the
 -- order changed meanwhile (paid, cancelled, out of time) or too many cards were tried (Pix is still possible).
+-- The e-mail stays with a Pix too, until the payment ends: use_manual_pix may need it.
 create or replace function public.restart_order_payment(p_order uuid,p_external_id text,p_method text) returns boolean
 language plpgsql security definer set search_path=public as $$
 declare o orders; p order_payments;
@@ -207,15 +209,32 @@ begin
   or p.external_id is distinct from p_external_id or p.expires_at<=now()
   or (p_method='cartao_online' and cardinality(p.past_ids)>=10) then return false; end if;
  update order_payments set past_ids=case when external_id is null then past_ids else past_ids||external_id end,external_id=null,qr_code=null,
-  key_round=key_round+1,attempts=0,checked_at=null,last_error=null,
-  payer_email=case when p_method='cartao_online' then payer_email end,updated_at=now() where order_id=p_order;
+  key_round=key_round+1,attempts=0,checked_at=null,last_error=null,updated_at=now() where order_id=p_order;
  update orders set pix_state='criando',payment_method=p_method where id=p_order;
+ return true;
+end $$;
+
+-- What takes over when the provider makes no Pix: the restaurant's fixed key or, without one, the card the
+-- order came from (only then there is an e-mail), so that the customer still has a way to pay.
+create or replace function public.use_manual_pix(p_order uuid) returns boolean
+language plpgsql security definer set search_path=public as $$
+declare o orders;
+begin
+ select * into o from orders where id=p_order for update;
+ if not found or o.payment_method is distinct from 'pix' or o.pix_state is distinct from 'criando' or o.status<>'aguardando_pagamento'
+  or exists(select 1 from order_payments where order_id=p_order and external_id is not null) then return false; end if;
+ if exists(select 1 from restaurant_pix where restaurant_id=o.restaurant_id) then
+  update orders set pix_state='manual' where id=p_order;
+  update order_payments set payer_email=null,updated_at=now() where order_id=p_order;
+ elsif exists(select 1 from order_payments where order_id=p_order and payer_email is not null) then
+  update orders set pix_state='recusado',payment_method='cartao_online' where id=p_order;
+ else return false; end if;
  return true;
 end $$;
 
 do $$ declare f text; begin
  foreach f in array array[
-  'payments_open(uuid)','claim_order_payments(integer,integer,integer,uuid,uuid)','find_order_payment(text,text,uuid)',
+  'payments_open(uuid)','use_manual_pix(uuid)','claim_order_payments(integer,integer,integer,uuid,uuid)','find_order_payment(text,text,uuid)',
   'settle_order_payment(uuid,text,integer)','close_order_payment(uuid,text)','refuse_order_payment(uuid,text)',
   'restart_order_payment(uuid,text,text)'] loop
   execute format('revoke all on function public.%s from public, anon, authenticated', f);

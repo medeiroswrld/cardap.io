@@ -7,7 +7,8 @@
  * - Amount and status come from a read made with the restaurant's own authorization, never from a notice.
  * - An unpaid order is only closed once the provider says nobody can pay its charge any more, so money
  *   that lands at the last second is never lost.
- * - When the provider does not create a Pix, the order goes on with the fixed key, if there is one.
+ * - When the provider does not create a Pix, the order goes on with the fixed key, if there is one, or goes
+ *   back to the card it came from.
  * - A card that does not go through never ends the order before its time: the customer chooses another card
  *   or Pix (restartPayment). An order never has two charges that can be paid.
  */
@@ -176,8 +177,7 @@ async function failed(p: OrderPayment, error: PaymentError, deps: PaymentDeps): 
     if (p.card) await store.refuse(p.orderId, p.externalId);
     else await store.useFixedKey(p.orderId);
   }
-  // Nobody can check it any more, and its time is over: the QR no longer works.
-  if (p.state === "cancelar" && lost && deps.now() >= p.expiresAt) await store.close(p.orderId, reasonsOf(p).unpaid);
+  // A cancelled charge nobody can check waits for the owner to connect again: it may still be paid.
   if (p.state === "devolver" && (lost || refused || attempts >= REFUND_ATTEMPTS)) await store.finishRefund(p.orderId, false, error.reason);
 }
 
@@ -276,9 +276,12 @@ export async function handleNotice(externalId: string, orderHint: string | undef
   if (!p || p.state === "devolvido") return;
   const charge = await withToken(p, deps, (provider, token) => read(provider, token, { ...p, externalId: p.externalId ?? externalId }));
   if (p.externalId === null) {
-    // The address of the card's page is only in the answer of the creation, still on its way to the server
-    // that asked: recorded without it, the customer would have nothing to open.
-    if (p.card && open(charge)) return;
+    // A charge we have not recorded only counts when money came in, or when it is the Pix the customer is
+    // waiting for. Any other is dead, or was left without an answer before the customer changed the way to
+    // pay; and the address of the card's page is only in the answer of the creation, still on its way to
+    // the server that asked: recorded without it, the customer would have nothing to open.
+    const moved = charge.status === "paga" || charge.status === "devolvida";
+    if (!moved && (p.card || charge.qr === null || charge.status === "encerrada")) return;
     await deps.store.record(p.orderId, charge.id, charge.qr);
   }
   if (!open(charge)) await apply(p, charge, deps);

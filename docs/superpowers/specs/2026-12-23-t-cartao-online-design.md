@@ -44,8 +44,10 @@ Valem todas as do Pix automático (spec S). A mais, para o cartão:
 |---|---|
 | Cartão recusado dentro dos 30 minutos | O pedido continua de pé em `recusado`; o cliente escolhe outro cartão ou o Pix |
 | Outro cartão ou Pix no lugar | A cobrança anterior é encerrada no Mercado Pago **antes** de criar a nova. Se ela foi paga nesse instante, o pedido é confirmado e nada novo é criado |
+| Pix no lugar do cartão, e o Mercado Pago não gera o Pix | Entra a chave Pix fixa. Sem ela, o pedido volta para o cartão em `recusado`, para o cliente ter como pagar |
 | Aviso atrasado de uma cobrança deixada para trás | Não mexe no pedido. Se ela aparecer paga, o valor volta inteiro para o cliente |
 | Pagamento em análise no Mercado Pago | O pedido espera. Depois do prazo a equipe é chamada: confirma à mão ou cancela; se for aprovado depois, o aviso de dinheiro a devolver aparece no quadro |
+| Autorização perdida com uma cobrança cancelada em aberto | Ela espera o dono reconectar, porque ainda pode ser paga lá; o dinheiro que tiver entrado aparece no quadro |
 | Passaram 30 minutos sem pagar | A cobrança é encerrada lá e o pedido, cancelado aqui. Tentar de novo não renova o prazo |
 | O Mercado Pago não abriu o pagamento (3 tentativas) | O cliente é avisado e pode tentar de novo ou pagar com Pix. A chave Pix fixa nunca entra sozinha num pedido de cartão |
 | Compra contestada pelo cliente no banco dele | O pedido não muda. O restaurante responde no app do Mercado Pago |
@@ -55,7 +57,7 @@ Uma parcela só. Boleto, Pix e crédito do Mercado Pago ficam fora da página do
 ## Dados
 
 - Ao Mercado Pago vão: número e valor do pedido, e-mail, nome e telefone do cliente (nome e telefone ajudam a aprovar) e o nome do restaurante para a fatura. Endereço e itens não vão.
-- O e-mail fica só no servidor e é apagado quando o pagamento termina. Número do cartão, validade e código nunca chegam ao Fome Play.
+- O e-mail fica só no servidor e é apagado quando o pagamento termina ou o pedido é cancelado. Número do cartão, validade e código nunca chegam ao Fome Play.
 - A página de privacidade do restaurante passa a dizer isso.
 
 ## Estados e banco (migração 031, aplicada à mão depois da 030)

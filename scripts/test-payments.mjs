@@ -526,6 +526,42 @@ test("a notice that arrives before we recorded the charge still counts", async (
   assert.equal(callsOf("POST", CANCEL, mp.chargeOf(o.id)[0].id).length, 0);
 });
 
+test("a notice about a charge that was born refused does not end the order", async () => {
+  // Mercado Pago tells us before its own answer to the creation, and again later.
+  const refusedAtBirth = (h, o, qr = null) => {
+    const id = `ORD01DEAD${String(++serial).padStart(6, "0")}`;
+    mp.next("POST", CREATE, mp.refusal(402, "failed"), async () => {
+      mp.orders.set(id, { id, type: "online", processing_mode: "automatic", external_reference: o.id, total_amount: "50.00", total_paid_amount: null, user_id: h.account, status: "failed", status_detail: "failed", qr });
+      assert.equal((await deliver(id)).status, 200);
+    });
+    return async (expected) => {
+      assert.equal((await deliver(id)).status, 200);
+      assert.deepEqual([await state(o), (await payment(o)).external_id], [["aguardando_pagamento", expected], null]);
+    };
+  };
+  const h = await house({ key: false });
+  const o = await order(h);
+  const stands = refusedAtBirth(h, o, "a code nobody can pay");
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  await stands("criando");
+  assert.equal(await syncOrder(o.id, 0, deps), "ok", "without a fixed key, it keeps trying");
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+
+  const withKey = await house();
+  const fixed = await order(withKey);
+  const goesOn = refusedAtBirth(withKey, fixed);
+  await syncOrder(fixed.id, 0, deps);
+  await goesOn("manual");
+
+  const c = await cardHouse({ key: false });
+  const card = await opened(c);
+  const back = refusedAtBirth(c, card);
+  assert.equal(await again(card, "pix"), "unavailable");
+  await back("recusado");
+  assert.equal(await again(card), "ok");
+  assert.match((await payment(card)).qr_code, PAGE);
+});
+
 test("when Mercado Pago fails, the customer pays with the fixed key and the restaurant confirms", async () => {
   const h = await house();
   const refused = await order(h);
@@ -609,14 +645,17 @@ test("an authorization taken back stops the automatic Pix and asks to connect ag
   await overdue(open);
   assert.equal(await syncOrder(open.id, 0, deps), "unavailable");
   assert.deepEqual(await state(open), ["aguardando_pagamento", "pendente"]);
-  // Cancelled: with its time over nobody can pay it any more.
+  // Cancelled: its QR may still be alive there, so it waits for the owner to connect again.
   await cancel(h, open);
   assert.equal(await syncOrder(open.id, 0, deps), "unavailable");
-  assert.deepEqual(await state(open), ["cancelado", "cancelado"]);
+  assert.deepEqual(await state(open), ["cancelado", "cancelar"]);
 
   assert.equal(await connect(h), "conectado");
   assert.equal((await status(h)).broken, false);
   assert.equal((await order(h)).pix_auto, true);
+  assert.equal(await syncOrder(open.id, 0, deps), "ok");
+  assert.deepEqual(await state(open), ["cancelado", "cancelado"]);
+  assert.equal(mp.orders.get(open.charge).status, "canceled");
 });
 
 test("our own keys failing never disconnects a restaurant", async () => {
@@ -889,12 +928,13 @@ test("from the card to Pix: the card's charge is closed there before the Pix exi
   assert.equal(mp.orders.get(o.charge).status, "canceled");
   const row = await payment(o);
   const pix = mp.orders.get(row.external_id);
-  assert.deepEqual([row.qr_code, row.payer_email, await method(o)], [pix.qr, null, "pix"]);
+  assert.deepEqual([row.qr_code, await method(o)], [pix.qr, "pix"]);
   await deliver(o.charge);
   assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
   mp.pay(pix.id);
   await deliver(pix.id);
   assert.deepEqual(await state(o), ["recebido", "pago"]);
+  assert.equal((await payment(o)).payer_email, null);
   // From a refused card as well, and a Pix never goes back to the card.
   const other = await refusedCard(h);
   assert.equal(await again(other, "pix"), "ok");
@@ -984,6 +1024,22 @@ test("a card payment under review waits, and the truth counts whenever it comes"
   assert.deepEqual(await state(o), ["cancelado", "pago_cancelado"]);
 });
 
+test("under review, cancelled by the team and with the authorization gone: the money shows up when the owner connects again", async () => {
+  const h = await cardHouse();
+  const o = await opened(h);
+  mp.review(o.charge);
+  await overdue(o);
+  await cancel(h, o);
+  mp.revoke(h.account);
+  assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  mp.pay(o.charge);
+  await assert.rejects(() => deliver(o.charge), /PAYMENT_UNAVAILABLE/);
+  assert.equal(await connect(h), "conectado");
+  // Without another notice.
+  assert.equal(await syncOrder(o.id, 0, deps), "ok");
+  assert.deepEqual(await state(o), ["cancelado", "pago_cancelado"]);
+});
+
 test("nobody paid by card in 30 minutes: closed there first, then here, with the card's own reason", async () => {
   const h = await cardHouse();
   const waiting = await opened(h);
@@ -1056,6 +1112,68 @@ test("an authorization taken back: the card waits for the customer, and Pix goes
   assert.equal((await status(h)).broken, true);
   assert.equal(await again(o, "pix"), "unavailable");
   assert.deepEqual([await state(o), await method(o)], [["aguardando_pagamento", "manual"], "pix"]);
+});
+
+test("Pix chosen instead of the card, and Mercado Pago makes none: the fixed key or, without one, the card again", async () => {
+  const none = mp.refusal(400, "pix_key_not_found");
+  const keyless = await cardHouse({ key: false });
+  for (const start of [opened, refusedCard]) {
+    const o = await start(keyless);
+    mp.next("POST", CREATE, none);
+    assert.equal(await again(o, "pix"), "unavailable");
+    assert.deepEqual([await state(o), await method(o)], [["aguardando_pagamento", "recusado"], "cartao_online"], "never left without a way to pay");
+    assert.equal(await again(o), "ok");
+    const row = await payment(o);
+    assert.match(row.qr_code, PAGE);
+    assert.deepEqual([row.payer_email, row.past_ids], [EMAIL, [o.charge]]);
+    assert.equal(createdFor(o).at(-1).body.payer.email, EMAIL);
+    mp.pay(row.external_id);
+    await deliver(row.external_id);
+    assert.deepEqual(await state(o), ["recebido", "pago"]);
+    assert.equal((await payment(o)).payer_email, null);
+  }
+  // A Pix we never heard of does not become the card's page.
+  const lost = await opened(keyless);
+  for (let i = 0; i < 3; i++) mp.next("POST", CREATE, "lost");
+  await again(lost, "pix");
+  for (let i = 0; i < 2; i++) await syncOrder(lost.id, 0, deps);
+  assert.deepEqual([await state(lost), await method(lost)], [["aguardando_pagamento", "recusado"], "cartao_online"]);
+  assert.equal((await deliver(mp.chargeOf(lost.id).at(-1).id)).status, 200);
+  assert.deepEqual([(await payment(lost)).external_id, (await payment(lost)).qr_code], [null, null]);
+
+  const h = await cardHouse();
+  const o = await opened(h);
+  mp.next("POST", CREATE, none);
+  assert.equal(await again(o, "pix"), "unavailable");
+  assert.deepEqual([await state(o), await method(o)], [["aguardando_pagamento", "manual"], "pix"]);
+  assert.equal((await payment(o)).payer_email, null, "nothing else will need it");
+  // An order that never was the card's keeps trying, as before.
+  const pix = await order(keyless);
+  mp.next("POST", CREATE, none);
+  assert.equal(await syncOrder(pix.id, 0, deps), "unavailable");
+  assert.deepEqual([await state(pix), await method(pix)], [["aguardando_pagamento", "criando"], "pix"]);
+});
+
+test("a page whose answers were lost, left for Pix, is never taken for the Pix", async () => {
+  const h = await cardHouse();
+  const o = await cardOrder(h);
+  for (let i = 0; i < 3; i++) {
+    mp.next("POST", CREATE, "lost");
+    assert.equal(await syncOrder(o.id, 0, deps), "unavailable");
+  }
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "recusado"]);
+  const [page] = mp.chargeOf(o.id);
+  let heard = false;
+  mp.next("POST", CREATE, "then", async () => {
+    assert.equal((await deliver(page.id)).status, 200);
+    heard = true;
+  });
+  assert.equal(await again(o, "pix"), "ok");
+  assert.ok(heard);
+  const row = await payment(o);
+  assert.equal(row.qr_code, mp.orders.get(row.external_id).qr);
+  assert.notEqual(row.external_id, page.id);
+  assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
 });
 
 test("a lost answer asks for the same page again; a used key opens another", async () => {

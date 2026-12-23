@@ -257,7 +257,7 @@ test("paying by card: the page, what to do when it does not go through, and only
     assert.deepEqual(buttons(refused), ["Tentar outro cartão", "Pagar com Pix"]);
   }
   const unopened = cardScreen({ pix_state: "recusado", card_url: null, card_opened: false });
-  assert.match(unopened, /não abriu/);
+  assert.match(unopened, /Não deu para abrir o pagamento/);
   assert.deepEqual(buttons(unopened), ["Tentar de novo", "Pagar com Pix"]);
   assert.match(cardScreen({ pix_state: "criando", card_url: null, pix_seconds_left: 1799 }), /Abrindo a página do cartão/);
   // Nothing to pay any more.
@@ -504,6 +504,11 @@ test("another card or Pix: only the customer of the order, and only what really 
   assert.match(down.error, /não respondeu.*análise/);
   const again = await ask("cartao_online", { result: "unavailable" });
   assert.equal(again.http, 503);
+  assert.match(again.error, /página do cartão não abriu.*Pix/);
+  // The page was closed, the provider made no Pix and there is no fixed key: back to the card.
+  const noPix = await ask("pix", { from: { ...start, pix_state: "pendente" }, result: "unavailable", then: { pix_state: "recusado" } });
+  assert.equal(noPix.http, 503);
+  assert.match(noPix.error, /Pix não pôde ser gerado.*cartão.*restaurante/);
   const spent = await ask("cartao_online");
   assert.equal(spent.http, 409);
   assert.match(spent.error, /Pix/);

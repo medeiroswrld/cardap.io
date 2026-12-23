@@ -41,16 +41,17 @@ async function handlePOST(request: Request, { params }: Context) {
       order = await current();
     }
     // Paid or closed meanwhile also answers the tap: the screen shows it.
-    if (waitsForPix(order) && (order.payment_method !== method || order.pix_state === "recusado"))
-      return Response.json(
-        {
-          error:
-            result === "ok"
-              ? "Não dá mais para usar cartão neste pedido. Pague com Pix ou fale com o restaurante."
-              : "Não deu para trocar agora: o Mercado Pago não respondeu ou este pagamento ainda está em análise. Tente de novo em instantes.",
-        },
-        { status: result === "ok" ? 409 : 503, headers: noStore },
-      );
+    if (waitsForPix(order) && (order.payment_method !== method || order.pix_state === "recusado")) {
+      const error =
+        result === "ok"
+          ? "Não dá mais para usar cartão neste pedido. Pague com Pix ou fale com o restaurante."
+          : order.pix_state !== "recusado"
+            ? "Não deu para trocar agora: o Mercado Pago não respondeu ou este pagamento ainda está em análise. Tente de novo em instantes."
+            : method === "pix"
+              ? "O Pix não pôde ser gerado agora. Tente de novo em instantes, use o cartão ou fale com o restaurante."
+              : "A página do cartão não abriu agora. Tente de novo em instantes ou pague com Pix.";
+      return Response.json({ error }, { status: result === "ok" ? 409 : 503, headers: noStore });
+    }
     return Response.json(
       { status: order.status, payment_method: order.payment_method, ...(await paymentForCustomer(client, id, order)) },
       { headers: noStore },
