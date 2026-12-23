@@ -289,9 +289,11 @@ export async function handleNotice(externalId: string, orderHint: string | undef
 
 // The customer left this charge for another card or for Pix, and it was closed before the new one existed.
 // If the provider ever says it was paid after all, the whole amount goes back: the order has its own charge.
+// Nothing here keeps the tries: the provider repeats its notice, and each hour's is a new request.
 async function returnLeftBehind(p: OrderPayment, externalId: string, deps: PaymentDeps): Promise<void> {
   await withToken(p, deps, async (provider, token) => {
     const charge = await read(provider, token, { ...p, externalId });
-    if (charge.status === "paga") await provider.refund(token, externalId, `${p.orderId}-devolver-${externalId}`);
+    if (charge.status !== "paga") return;
+    await provider.refund(token, externalId, `${p.orderId}-devolver-${externalId}-${Math.floor(deps.now() / 3_600_000)}`);
   });
 }

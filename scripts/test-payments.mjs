@@ -984,6 +984,19 @@ test("a charge left behind that turns out paid is returned whole, and the order 
   assert.equal(mp.orders.get(o.charge).status, "refunded");
   assert.equal(callsOf("POST", REFUND, o.charge).length, 2);
   assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  // Refused (no balance): the notice repeated hours later is a new request, not the same "no" again.
+  const poor = await opened(h);
+  await again(poor, "pix");
+  mp.pay(poor.charge);
+  const notice = async (hours) => {
+    const n = mp.notice(poor.charge);
+    return handlePaymentWebhook(n.url, n.body, n.headers, { ...deps, now: () => Date.now() + hours * 3_600_000 });
+  };
+  mp.next("POST", REFUND, mp.refusal(400, "insufficient_balance"));
+  await assert.rejects(() => notice(0), /PAYMENT_UNAVAILABLE/);
+  assert.equal((await notice(6)).status, 200);
+  assert.equal(mp.orders.get(poor.charge).status, "refunded");
+  assert.equal(new Set(callsOf("POST", REFUND, poor.charge).map((c) => c.key)).size, 2);
 });
 
 test("two taps at the same time make one new charge", async () => {
@@ -1202,6 +1215,14 @@ test("a notice that arrives before we recorded the page does not leave the custo
   assert.equal(await syncOrder(o.id, 0, deps), "ok");
   assert.match((await payment(o)).qr_code, PAGE);
   assert.deepEqual(await state(o), ["aguardando_pagamento", "pendente"]);
+  // Money always counts, recorded or not.
+  const paid = await cardOrder(h);
+  mp.next("POST", CREATE, "lost");
+  await syncOrder(paid.id, 0, deps);
+  const [page] = mp.chargeOf(paid.id);
+  mp.pay(page.id);
+  assert.equal((await deliver(page.id)).status, 200);
+  assert.deepEqual([await state(paid), (await payment(paid)).external_id], [["recebido", "pago"], page.id]);
 });
 
 test("the customer is only ever sent to an address of Mercado Pago", async () => {
