@@ -42,7 +42,16 @@ import {
   type PlatformNotice,
 } from "@/lib/order-board";
 import type { Plan } from "@/lib/plans";
-import { cancelRefunds, pixStuck, pixTeamNote, pixWaitingNote, waitsForPix, type PixState } from "@/lib/pix-state";
+import {
+  cancelRefunds,
+  paidByCard,
+  paymentNoun,
+  pixStuck,
+  pixTeamNote,
+  pixWaitingNote,
+  waitsForPix,
+  type PixState,
+} from "@/lib/pix-state";
 import { whatsappConfirmationLink } from "@/lib/online-order";
 import { money } from "@/lib/utils";
 import { benefitLine, changeToBring, documentLabel, needsDeliveryCode, readOrderInfo } from "@/lib/marketplaces/info";
@@ -56,7 +65,7 @@ import { PlatformCancelDialog, platformError } from "./platform-cancel-dialog";
 
 const NO_LINKS: MarketplaceLink[] = [];
 const NO_NOTICES: PlatformNotice[] = [];
-type PixProblem = { id: string; number: number; total_cents: number; pix_state: PixState };
+type PixProblem = { id: string; number: number; total_cents: number; pix_state: PixState; payment_method?: string | null };
 const NO_PROBLEMS: PixProblem[] = [];
 
 type Change = (
@@ -85,6 +94,7 @@ export function OrderBoard({
   onDismissPlatformAlert,
   pixProblems = NO_PROBLEMS,
   pixDisconnected = false,
+  cardDisconnected = false,
 }: {
   orders: RealOrder[];
   busy: boolean;
@@ -106,9 +116,11 @@ export function OrderBoard({
   // Platform cancellations and refused cancellations seen while the board is open.
   platformAlerts?: PlatformNotice[];
   onDismissPlatformAlert?: (id: string) => void;
-  // Automatic Pix: money still to be settled with a customer, and an account that needs connecting again.
+  // Paid on the menu, by Pix or card: money still to be settled with a customer, and an account that needs
+  // connecting again (the card leaves the menu meanwhile).
   pixProblems?: PixProblem[];
   pixDisconnected?: boolean;
+  cardDisconnected?: boolean;
 }) {
   const [selected, setSelected] = useState<RealOrder | null>(null);
   const [status, setStatus] = useState<OrderStatus>("em_preparo");
@@ -122,7 +134,7 @@ export function OrderBoard({
   const [confirmReturn, setConfirmReturn] = useState<string | null>(null);
   const [platformDetail, setPlatformDetail] = useState("");
   const [platformCancel, setPlatformCancel] = useState<{ order: RealOrder; refuse: boolean } | null>(null);
-  // What Mercado Pago answered the last time the team checked an order's Pix, by order.
+  // What Mercado Pago answered the last time the team checked an order's payment, by order.
   const [pixAnswers, setPixAnswers] = useState<Record<string, string>>({});
   // Ticks every second only while a platform order waits for acceptance (countdown) or for the
   // platform's answer to our cancellation (stale after 15 minutes).
@@ -199,7 +211,12 @@ export function OrderBoard({
   const checkPix = (order: RealOrder) =>
     void act(`pix:${order.id}`, async () => {
       const answer = await pixPost(order.id, "check").then(
-        (now) => (waitsForPix(now) ? "O Mercado Pago ainda não mostra este Pix como pago." : ""),
+        (now) =>
+          !waitsForPix(now)
+            ? ""
+            : paidByCard(order)
+              ? "O Mercado Pago ainda não mostra este pagamento como aprovado."
+              : "O Mercado Pago ainda não mostra este Pix como pago.",
         (err: Error) => err.message,
       );
       setPixAnswers((prev) => ({ ...prev, [order.id]: answer }));
@@ -249,8 +266,8 @@ export function OrderBoard({
       )}
       {pixDisconnected && (
         <p role="status" className="notice">
-          O Mercado Pago foi desconectado e o Pix parou de se confirmar sozinho. O dono precisa conectar de novo em
-          Configurações.
+          O Mercado Pago foi desconectado e o Pix parou de se confirmar sozinho
+          {cardDisconnected && ", e o cartão saiu do cardápio"}. O dono precisa conectar de novo em Configurações.
         </p>
       )}
       {pixProblems.length > 0 && (
@@ -259,21 +276,21 @@ export function OrderBoard({
             <div key={problem.id} className="notice delivery-issue">
               <p>
                 <strong>Pedido #{problem.number}:</strong>{" "}
-                {pixTeamNote({ status: "cancelado", pix_state: problem.pix_state }, money(problem.total_cents))?.text}
+                {pixTeamNote({ ...problem, status: "cancelado" }, money(problem.total_cents))?.text}
               </p>
               <div className="connected-order-actions">
                 <Button
                   variant="outline"
                   disabled={busy || !!acting}
-                  aria-label={`Devolver o Pix do pedido #${problem.number}`}
+                  aria-label={`Devolver o ${paymentNoun(problem)} do pedido #${problem.number}`}
                   onClick={() => settlePix(problem, "refund")}
                 >
-                  {acting === `pix:${problem.id}` ? "Enviando…" : "Devolver Pix"}
+                  {acting === `pix:${problem.id}` ? "Enviando…" : `Devolver ${paymentNoun(problem)}`}
                 </Button>
                 <Button
                   variant="ghost"
                   disabled={busy || !!acting}
-                  aria-label={`O Pix do pedido #${problem.number} já foi resolvido com o cliente`}
+                  aria-label={`O ${paymentNoun(problem)} do pedido #${problem.number} já foi resolvido com o cliente`}
                   onClick={() => settlePix(problem, "resolved")}
                 >
                   Já resolvi
@@ -413,13 +430,14 @@ export function OrderBoard({
                       </p>
                       {order.status === "aguardando_pagamento" && (
                         <p className="status-pill">
-                          Pix de {money(order.total_cents)} · esperando há{" "}
+                          {paidByCard(order) ? "Cartão ·" : "Pix de"} {money(order.total_cents)} · esperando há{" "}
                           {minutesWaiting(order.created_at, Date.now())} min
                         </p>
                       )}
                       {autoPix && (
                         <p role="status" className={stuckPix ? "notice" : undefined}>
-                          {pixAnswers[order.id] || pixWaitingNote(order, Date.now())}
+                          {/* A refused card says so itself, also after the team asked. */}
+                          {(order.pix_state !== "recusado" && pixAnswers[order.id]) || pixWaitingNote(order, Date.now())}
                         </p>
                       )}
                       {pixNote && (
@@ -666,7 +684,7 @@ export function OrderBoard({
                               disabled={busy || !!acting}
                               onClick={() => open(order, "cancelado")}
                             >
-                              {cancelRefunds(order.pix_state) ? "Cancelar e devolver o Pix" : "Cancelar"}
+                              {cancelRefunds(order.pix_state) ? `Cancelar e devolver o ${paymentNoun(order)}` : "Cancelar"}
                             </Button>
                           </div>
                         </div>
@@ -718,17 +736,17 @@ export function OrderBoard({
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
-                              aria-label={`Conferir o Pix do pedido #${order.number}`}
+                              aria-label={`Conferir o ${paymentNoun(order)} do pedido #${order.number}`}
                               onClick={() => checkPix(order)}
                             >
-                              {acting === `pix:${order.id}` ? "Conferindo…" : "Conferir Pix"}
+                              {acting === `pix:${order.id}` ? "Conferindo…" : `Conferir ${paymentNoun(order)}`}
                             </Button>
                           )}
                           {autoPix && (pixAnswers[order.id] || stuckPix) && (
                             <Button
                               variant="outline"
                               disabled={busy || !!acting}
-                              aria-label={`Confirmar à mão o Pix do pedido #${order.number}`}
+                              aria-label={`Confirmar à mão o ${paymentNoun(order)} do pedido #${order.number}`}
                               onClick={() => open(order, "recebido")}
                             >
                               Confirmar à mão
@@ -792,7 +810,7 @@ export function OrderBoard({
                               disabled={busy}
                               onClick={() => open(order, "cancelado")}
                             >
-                              {cancelRefunds(order.pix_state) ? "Cancelar e devolver o Pix" : "Cancelar pedido"}
+                              {cancelRefunds(order.pix_state) ? `Cancelar e devolver o ${paymentNoun(order)}` : "Cancelar pedido"}
                             </Button>
                           )}
                         </div>
@@ -895,7 +913,9 @@ export function OrderBoard({
                   maxLength={300}
                 />
                 {cancelRefunds(selected.pix_state) && (
-                  <small className="field-help">O Pix volta para o cliente pelo Mercado Pago.</small>
+                  <small className="field-help">
+                    O {paymentNoun(selected)} volta para o cliente pelo Mercado Pago.
+                  </small>
                 )}
               </label>
             ) : (
@@ -906,8 +926,9 @@ export function OrderBoard({
                 </p>
                 {waitsForPix(selected) && (
                   <p className="notice">
-                    O Mercado Pago não mostra este Pix como pago. Confirme só se o dinheiro já entrou de outro jeito: o
-                    código deste pedido deixa de valer.
+                    {paidByCard(selected)
+                      ? "O Mercado Pago não mostra este pagamento como aprovado. Confirme só se o dinheiro já entrou de outro jeito: a página do cartão deste pedido deixa de valer."
+                      : "O Mercado Pago não mostra este Pix como pago. Confirme só se o dinheiro já entrou de outro jeito: o código deste pedido deixa de valer."}
                   </p>
                 )}
                 {kind === "accept" && (

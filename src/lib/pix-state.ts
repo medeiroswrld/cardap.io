@@ -100,11 +100,11 @@ export function pixTeamNote(order: PixOrder, total: string): { text: string; att
     case "devolvido":
       return { text: `O ${payment} foi devolvido ao cliente.`, attention: !["cancelado", "recusado"].includes(order.status) };
     case "pago_cancelado":
-      return { text: `O ${payment} entrou depois do cancelamento.`, attention: true };
+      return { text: `O cliente pagou ${paidByCard(order) ? `${total} no cartão` : `o Pix de ${total}`} depois do cancelamento.`, attention: true };
     case "devolucao_recusada":
       return { text: `O Mercado Pago não devolveu o ${payment} ao cliente.`, attention: true };
     case "resolvido":
-      return { text: `O ${payment} já foi resolvido com o cliente.`, attention: false };
+      return { text: `${payment.replace(/^p/, "P")} já resolvido com o cliente.`, attention: false };
     default:
       return null;
   }
@@ -131,7 +131,10 @@ export function pixCustomerNote(order: PixOrder, total: string): { text: string;
         help: false,
       };
     case "pago_cancelado":
-      return { text: `O seu ${payment} entrou depois que o pedido foi cancelado. O restaurante já foi avisado para devolver.`, help: true };
+      return {
+        text: `O seu ${payment} ${paidByCard(order) ? "entrou" : "caiu"} depois que o pedido foi cancelado. O restaurante já foi avisado para devolver.`,
+        help: true,
+      };
     case "devolucao_recusada":
       return { text: `A devolução do seu ${payment} ainda não saiu. O restaurante já foi avisado.`, help: true };
     case "resolvido":

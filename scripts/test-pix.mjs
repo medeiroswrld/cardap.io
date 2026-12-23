@@ -183,8 +183,12 @@ test("nobody could tell whether it was paid: past its time, the order calls the 
   for (const left of [0, -181]) assert.doesNotMatch(card({ pix_seconds_left: left }), /Copiar código Pix|Pague R/);
 });
 
-test("on an order paid by card nobody reads about Pix", () => {
+test("on an order paid by card nobody reads about Pix, and a Pix one reads as it always did", () => {
   const total = "R$ 32,00";
+  const byPix = (state) => ({ ...order("cancelado", state), payment_method: "pix" });
+  assert.equal(states.pixTeamNote(byPix("pago_cancelado"), total).text, "O cliente pagou o Pix de R$ 32,00 depois do cancelamento.");
+  assert.equal(states.pixTeamNote(byPix("resolvido"), total).text, "Pix de R$ 32,00 já resolvido com o cliente.");
+  assert.equal(states.pixCustomerNote(byPix("pago_cancelado"), total).text, "O seu Pix de R$ 32,00 caiu depois que o pedido foi cancelado. O restaurante já foi avisado para devolver.");
   const byCard = (status, state, minutes) => ({ ...order(status, state, minutes), payment_method: "cartao_online" });
   for (const state of ["pago_cancelado", "devolver", "devolvido", "devolucao_recusada", "resolvido"])
     for (const note of [states.pixTeamNote(byCard("cancelado", state), total), states.pixCustomerNote(byCard("cancelado", state), total)]) {
@@ -221,6 +225,97 @@ test("the customer only reads that it was paid when it was", () => {
   assert.match(card({ status: "recebido", pix_state: "pago" }), /Pagamento recebido/);
   // The order was closed between the two reads of the route.
   for (const pix_state of ["cancelar", "cancelado"]) assert.doesNotMatch(card({ pix_state }), /recebido|cozinha|QR-DO-PEDIDO/, pix_state);
+});
+
+// The same screen when the order is paid by card: Mercado Pago's page, another try, or Pix instead.
+const PAGE = "https://www.mercadopago.com.br/checkout/v1/redirect?order_id=ORD1";
+const { CardPayment } = loader({ "@/lib/client-api": {}, "@/lib/copy-text": {} })("src/components/card-payment.tsx");
+const cardScreen = (over, returned = false) =>
+  renderToStaticMarkup(
+    createElement(CardPayment, {
+      order: { ...order("aguardando_pagamento", "pendente"), payment_method: "cartao_online", total_cents: 5000, card_url: PAGE, card_opened: true, pix_seconds_left: 1200, ...over },
+      restaurantId: uuid(1),
+      returned,
+      onChange: async () => {},
+    }),
+  );
+const buttons = (html) => [...html.matchAll(/<(?:a|button)[^>]*>([^<]*)</g)].map((match) => match[1]);
+
+test("paying by card: the page, what to do when it does not go through, and only what is true", () => {
+  const open = cardScreen({});
+  assert.ok(open.includes(`href="${PAGE}"`) && !open.includes("_blank"), "same tab, so the customer comes back to the order");
+  assert.deepEqual(buttons(open), ["Pagar com cartão", "Pagar com Pix"]);
+  assert.match(open, /20 min/);
+  // Back from Mercado Pago: nothing says it was paid until it was.
+  const back = cardScreen({}, true);
+  assert.match(back, /Conferindo o seu pagamento/);
+  assert.doesNotMatch(back, /aprovado\.|recebido|confirmado/);
+  assert.deepEqual(buttons(back), ["Voltar para a página do cartão", "Pagar com Pix"]);
+  for (const returned of [false, true]) {
+    const refused = cardScreen({ pix_state: "recusado", card_url: null }, returned);
+    assert.match(refused, /não passou/);
+    assert.deepEqual(buttons(refused), ["Tentar outro cartão", "Pagar com Pix"]);
+  }
+  const unopened = cardScreen({ pix_state: "recusado", card_url: null, card_opened: false });
+  assert.match(unopened, /não abriu/);
+  assert.deepEqual(buttons(unopened), ["Tentar de novo", "Pagar com Pix"]);
+  assert.match(cardScreen({ pix_state: "criando", card_url: null, pix_seconds_left: 1799 }), /Abrindo a página do cartão/);
+  // Nothing to pay any more.
+  for (const [over, text] of [
+    [{ pix_seconds_left: 0 }, /tempo para pagar acabou.*confirmação chega em instantes/],
+    [{ pix_seconds_left: -181 }, /tempo para pagar acabou.*confere o pagamento/],
+    [{ pix_state: "recusado", card_url: null, pix_seconds_left: -5 }, /tempo para pagar acabou/],
+    [{ status: "recebido", pix_state: "pago" }, /Pagamento recebido/],
+    [{ pix_state: "divergente" }, /valor diferente/],
+  ]) {
+    const over_ = cardScreen({ ...over, pix_whatsapp: "https://wa.me/5541991314989?text=oi" });
+    assert.match(over_, text);
+    assert.deepEqual(buttons(over_), ["Preciso de ajuda com o pagamento"]);
+  }
+});
+
+test("checkout: the card and its e-mail only appear where the restaurant takes it", () => {
+  const { FulfillmentFields, FulfillmentTotals } = load("src/components/fulfillment-fields.tsx");
+  const draftLib = load("src/lib/fulfillment-draft.ts");
+  const screen = (over, payment) => {
+    const options = { pickup: true, delivery: false, minimum: 0, zones: [], ...over };
+    const draft = { ...draftLib.initialDraft(options), payment };
+    const props = { options, draft, onChange() {}, subtotal: 3000 };
+    return renderToStaticMarkup(createElement(FulfillmentFields, props)) + renderToStaticMarkup(createElement(FulfillmentTotals, props));
+  };
+  const plain = screen({}, "dinheiro");
+  assert.match(plain, /Pagamento na retirada/);
+  assert.doesNotMatch(plain, /pelo cardápio|E-mail/i);
+  const pixOnly = screen({ pixOnline: true }, "pix");
+  assert.match(pixOnly, /Pix na próxima tela/);
+  assert.doesNotMatch(pixOnly, /Cartão de crédito agora|type="email"/);
+  const both = { pixOnline: true, cardOnline: true };
+  assert.match(screen(both, "pix"), /Cartão de crédito agora, pelo cardápio/);
+  assert.doesNotMatch(screen(both, "pix"), /type="email"/);
+  const card = screen(both, "cartao_online");
+  assert.match(card, /type="email"/);
+  assert.match(card, /página segura do Mercado Pago/);
+  assert.match(card, /cartão na próxima tela/);
+  // Turned off while the checkout was open.
+  const gone = screen({ pixOnline: true }, "cartao_online");
+  assert.match(gone, /deixou de estar disponível/);
+  assert.doesNotMatch(gone, /type="email"|Cartão de crédito agora|cartão na próxima tela/);
+});
+
+test("the owner only finds the card's switch where it can work", () => {
+  const { PaymentConnection } = loader({ "@/lib/client-api": {} })("src/components/payment-connection.tsx");
+  const screen = (payments, over) =>
+    renderToStaticMarkup(createElement(PaymentConnection, { restaurantId: "r", payments: { available: true, connected: true, live: true, broken: false, ...payments }, inPlan: true, hasKey: true, busy: false, onChanged: async () => {}, ...over }));
+  const SWITCH = /Aceitar cartão de crédito pelo cardápio/;
+  assert.match(screen({ card: false }), SWITCH);
+  assert.doesNotMatch(screen({ card: false }), /checked=""/);
+  assert.match(screen({ card: true }), /checked=""/);
+  assert.match(screen({ card: false }), /taxa[\s\S]*contestar/);
+  for (const html of [screen({}), screen({ card: true, broken: true }), screen({ card: true, available: false }), screen({ card: true }, { inPlan: false }), screen({ connected: false, card: false })])
+    assert.doesNotMatch(html, SWITCH);
+  // Before migration 031 nothing on this screen speaks of the card.
+  assert.doesNotMatch(screen({}) + screen({ connected: false }) + screen({ broken: true }), /cart[ãa]o/i);
+  assert.match(screen({ connected: false, card: false }), /cartão de crédito/);
 });
 
 // The real routes over a stand-in database.
@@ -287,7 +382,6 @@ test("a failed read never shows the fixed key on an order with its own QR", asyn
 });
 
 const byCard = { ...tracked, payment_method: "cartao_online" };
-const PAGE = "https://www.mercadopago.com.br/checkout/v1/redirect?order_id=ORD1";
 const charged = (over) => ({ qr_code: PAGE, external_id: "ORD1", expires_at: inTenMinutes(), ...over });
 
 test("the customer of a card order gets Mercado Pago's page while it can be used, and never a Pix", async () => {

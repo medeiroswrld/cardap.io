@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { copyText } from "@/lib/copy-text";
 import { money } from "@/lib/utils";
-import { pixCustomerNote, pixPaid, waitsForPix } from "@/lib/pix-state";
+import { paymentNoun, pixCustomerNote, pixPaid, waitsForPix } from "@/lib/pix-state";
 import type { RealOrder } from "@/lib/connected-types";
 
 // Whoever orders on the phone pays on it: the copy button comes first, the QR is for a second device.
@@ -46,31 +46,31 @@ const PIX_SECONDS = 30 * 60;
 // A last payment is confirmed (or the order closed) within a minute or two of the end of its time.
 const LATE_SECONDS = 180;
 
-function timeLeft(seconds: number) {
+export function timeLeft(seconds: number) {
   return seconds < 60 ? "menos de 1 minuto" : `${Math.floor(seconds / 60)} min`;
+}
+
+/** What the customer reads once nothing is left to pay, by Pix or card; null while it can still be paid. */
+export function nothingToPay(order: RealOrder): string | null {
+  const note = pixCustomerNote(order, money(order.total_cents));
+  if (note) return note.text;
+  // The order changed while this answer was being made: the next one, seconds from now, says it all.
+  if (!waitsForPix(order))
+    return pixPaid(order.pix_state) ? "Pagamento recebido. Seu pedido já vai para a cozinha." : "Atualizando o seu pedido…";
+  const left = order.pix_seconds_left ?? null;
+  if (left === null || left > 0) return null;
+  return `O tempo para pagar acabou. Se você já pagou, ${
+    left > -LATE_SECONDS
+      ? "aguarde: a confirmação chega em instantes."
+      : `fale com o restaurante: ele confere o ${paymentNoun(order)} e libera o pedido.`
+  }`;
 }
 
 // The restaurant's payment account confirms it: no receipt to send, nobody to wait for.
 function AutomaticPix({ order }: { order: RealOrder }) {
   const left = order.pix_seconds_left ?? null;
-  const note = pixCustomerNote(order, money(order.total_cents));
-  if (note) return <p role="status">{note.text}</p>;
-  // The order changed while this answer was being made: the next one, seconds from now, says it all.
-  if (!waitsForPix(order))
-    return (
-      <p role="status">
-        {pixPaid(order.pix_state) ? "Pagamento recebido. Seu pedido já vai para a cozinha." : "Atualizando o seu pedido…"}
-      </p>
-    );
-  if (left !== null && left <= 0)
-    return (
-      <p role="status">
-        O tempo para pagar acabou. Se você já pagou,{" "}
-        {left > -LATE_SECONDS
-          ? "aguarde: a confirmação chega em instantes."
-          : "fale com o restaurante: ele confere o Pix e libera o pedido."}
-      </p>
-    );
+  const over = nothingToPay(order);
+  if (over) return <p role="status">{over}</p>;
   if (!order.pix_code)
     return (
       <p role="status">

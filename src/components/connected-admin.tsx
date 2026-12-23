@@ -545,6 +545,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
                     onDismissPlatformAlert={alerts.dismissPlatformNotice}
                     pixProblems={data.pix_problems}
                     pixDisconnected={data.payments?.broken}
+                    cardDisconnected={data.payments?.broken && data.payments.card}
                   />
                 </>
               )}

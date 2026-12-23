@@ -191,7 +191,7 @@ export function FinanceCash({
                 <dd>{money(report.sold_cents)}</dd>
               </div>
               <div>
-                <dt>Taxa da maquininha (estimada)</dt>
+                <dt>Taxas de cartão e Pix (estimadas)</dt>
                 <dd>−{money(report.machine_fee_cents)}</dd>
               </div>
               {platformFeeLine(report) && (

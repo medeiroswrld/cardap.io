@@ -201,7 +201,7 @@ await ok("members see whether it is connected, never the account or the tokens",
   const { r } = await one("select payment_status($1) as r", [a]);
   assert.deepEqual(Object.keys(r).sort(), ["broken", "card", "connected", "connected_at", "live", "provider"]);
   assert.deepEqual([r.connected, r.provider, r.live, r.broken, r.card], [true, "mercadopago", true, false, false]);
-  assert.deepEqual((await (await login(owner), one("select payment_status($1) as r", [b]))).r, { connected: false });
+  assert.deepEqual((await (await login(owner), one("select payment_status($1) as r", [b]))).r, { connected: false, card: false });
   await login(stranger);
   await rejects(() => db.query("select payment_status($1)", [a]), "FORBIDDEN");
 });

@@ -26,6 +26,8 @@ export function PaymentFeesSettings({
 }) {
   const [card, setCard] = useState("");
   const [pix, setPix] = useState("");
+  // The card paid on the menu; null before migration 031, when there is none.
+  const [online, setOnline] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
@@ -38,6 +40,7 @@ export function PaymentFeesSettings({
         if (!active) return;
         setCard(show(Number(fees.card_fee_percent)));
         setPix(show(Number(fees.pix_fee_percent)));
+        setOnline(fees.online_card_fee_percent === undefined ? null : show(Number(fees.online_card_fee_percent)));
         setLoadFailed(false);
         setError("");
         setReady(true);
@@ -57,11 +60,17 @@ export function PaymentFeesSettings({
     setError("");
     const cardFee = parsePercent(card.trim() === "" ? "0" : card);
     const pixFee = parsePercent(pix.trim() === "" ? "0" : pix);
-    if (cardFee === null || pixFee === null) {
+    const onlineFee = online === null ? undefined : parsePercent(online.trim() === "" ? "0" : online);
+    if (cardFee === null || pixFee === null || onlineFee === null) {
       return setError("Informe taxas de 0 a 15%, com até 2 casas, ex.: 2,99.");
     }
     try {
-      await save({ action: "save_payment_fees", card_fee_percent: cardFee, pix_fee_percent: pixFee });
+      await save({
+        action: "save_payment_fees",
+        card_fee_percent: cardFee,
+        pix_fee_percent: pixFee,
+        online_card_fee_percent: onlineFee,
+      });
     } catch (err) {
       setError((err as Error).message);
     }
@@ -69,12 +78,18 @@ export function PaymentFeesSettings({
 
   return (
     <form className="admin-panel connected-panel form-stack" onSubmit={(e) => void submit(e)}>
-      <h2>Taxas da maquininha</h2>
+      <h2>Taxas de cartão e Pix</h2>
       <p className="field-help">Usamos só para estimar quanto sobra no caixa. Não muda o preço dos pedidos.</p>
       <label className="form-label">
-        Taxa do cartão (%)
+        {online === null ? "Taxa do cartão (%)" : "Taxa do cartão na maquininha (%)"}
         <input inputMode="decimal" value={card} placeholder="0" onChange={(e) => setCard(e.target.value)} />
       </label>
+      {online !== null && (
+        <label className="form-label">
+          Taxa do cartão pelo cardápio (%)
+          <input inputMode="decimal" value={online} placeholder="0" onChange={(e) => setOnline(e.target.value)} />
+        </label>
+      )}
       <label className="form-label">
         Taxa do Pix (%)
         <input inputMode="decimal" value={pix} placeholder="0" onChange={(e) => setPix(e.target.value)} />

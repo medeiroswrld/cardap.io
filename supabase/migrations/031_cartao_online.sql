@@ -62,7 +62,7 @@ declare c payment_connections;
 begin
  if not is_member(p_restaurant) then raise exception 'FORBIDDEN'; end if;
  select * into c from payment_connections where restaurant_id=p_restaurant;
- if not found then return jsonb_build_object('connected',false); end if;
+ if not found then return jsonb_build_object('connected',false,'card',false); end if;
  return jsonb_build_object('connected',true,'provider',c.provider,'live',c.live_mode,'broken',c.broken_at is not null,'connected_at',c.connected_at,'card',c.card_enabled);
 end $$;
 

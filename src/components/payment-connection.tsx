@@ -10,7 +10,7 @@ const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", stri
   conectado: "Mercado Pago conectado. Faça um pedido pequeno no Pix para conferir: ele se confirma sozinho.",
   recusado: "O Mercado Pago não aceitou a autorização. Conecte de novo.",
   andamento:
-    "Há pedidos esperando o Pix na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
+    "Há pedidos esperando o pagamento na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
   teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
   cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
   expirado: "O prazo para conectar acabou. Comece de novo.",
@@ -20,7 +20,7 @@ const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", stri
 export const pixReturnMessage = (code: string | null) =>
   code !== null && Object.hasOwn(PIX_RETURN, code) ? PIX_RETURN[code as keyof typeof PIX_RETURN] : "";
 
-/** The restaurant's own Mercado Pago account: with it, the Pix of the menu confirms itself. */
+/** The restaurant's own Mercado Pago account: with it, the Pix of the menu confirms itself and the card can be taken. */
 export function PaymentConnection({
   restaurantId,
   payments,
@@ -42,6 +42,7 @@ export function PaymentConnection({
   const [error, setError] = useState("");
   const endpoint = `/api/restaurants/${restaurantId}/payments`;
   const disabled = busy || working;
+  const accountWorks = inPlan && payments.available && payments.connected && !payments.broken;
 
   async function run(work: () => Promise<void>) {
     setError("");
@@ -65,17 +66,27 @@ export function PaymentConnection({
     const after = hasKey
       ? "Os próximos pedidos com Pix usam a sua chave e a equipe confirma cada um."
       : "No cardápio, o Pix volta a ser pago na entrega ou na retirada.";
-    if (!window.confirm(`Desconectar o Mercado Pago? ${after}`)) return;
+    const card = payments.card ? " O cartão pelo cardápio também para." : "";
+    if (!window.confirm(`Desconectar o Mercado Pago? ${after}${card}`)) return;
     void run(async () => {
       await requestJson(endpoint, {}, "DELETE");
       await onChanged();
       setWorking(false);
     });
   };
+  const takeCard = (card: boolean) =>
+    void run(async () => {
+      await requestJson(endpoint, { card }, "PATCH");
+      await onChanged();
+      setWorking(false);
+    });
 
   return (
     <section className="admin-panel connected-panel form-stack" aria-labelledby="payment-connection-title">
-      <h2 id="payment-connection-title">Pix que se confirma sozinho</h2>
+      {/* The card came with migration 031. */}
+      <h2 id="payment-connection-title">
+        {payments.card === undefined ? "Pix que se confirma sozinho" : "Pix e cartão pelo cardápio"}
+      </h2>
       {payments.connected ? (
         <>
           <p>
@@ -92,18 +103,42 @@ export function PaymentConnection({
           ) : payments.broken ? (
             <p role="alert" className="form-error">
               O Mercado Pago não aceita mais a autorização do restaurante. Conecte de novo para o Pix voltar a se
-              confirmar sozinho.
+              confirmar sozinho{payments.card && " e o cartão voltar ao cardápio"}.
             </p>
           ) : inPlan ? (
             <p className="field-help">
               O cliente paga e o pedido vai direto para a cozinha. O dinheiro cai na conta do restaurante no Mercado
-              Pago. Pedido pago e cancelado tem o Pix devolvido por aqui.
+              Pago. Pedido pago e cancelado tem o {payments.card ? "dinheiro" : "Pix"} devolvido por aqui.
             </p>
           ) : (
             <p className="notice">
               O Pix que se confirma sozinho faz parte do plano Profissional. No plano atual, os pedidos usam a chave Pix
               abaixo.
             </p>
+          )}
+          {/* Absent before migration 031. */}
+          {accountWorks && payments.card !== undefined && (
+            <>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={payments.card}
+                  disabled={disabled}
+                  onChange={(e) => takeCard(e.target.checked)}
+                />
+                <span>Aceitar cartão de crédito pelo cardápio</span>
+              </label>
+              <div className="field-help payment-help">
+                <p>
+                  O cliente paga na página do Mercado Pago e o pedido vai direto para a cozinha. Vale para retirada e
+                  entrega. No débito, só o cartão virtual da Caixa funciona pela internet.
+                </p>
+                <p>
+                  A taxa do cartão é maior que a do Pix e depende do prazo para receber: confira no app do Mercado Pago.
+                  Se o cliente contestar a compra no banco dele, o valor pode sair da conta do restaurante.
+                </p>
+              </div>
+            </>
           )}
         </>
       ) : (
@@ -118,6 +153,9 @@ export function PaymentConnection({
             Recebe no Nubank ou em outro banco? Use uma conta do Mercado Pago só para receber e transfira o saldo para o
             seu banco. Ou receba direto nele com a chave Pix abaixo: aí a equipe confirma cada pagamento.
           </p>
+          {payments.card !== undefined && (
+            <p>Com a conta conectada, dá para aceitar também cartão de crédito pelo cardápio.</p>
+          )}
         </div>
       )}
       {error && (

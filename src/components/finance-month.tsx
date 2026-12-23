@@ -130,9 +130,9 @@ export function FinanceMonthPanel({
               </small>
             </article>
             <article className="admin-panel fin-card">
-              <span>Taxa da maquininha</span>
+              <span>Taxas de cartão e Pix</span>
               <strong>{money(report.sales.machine_fee_cents)}</strong>
-              <small>Estimada</small>
+              <small>Estimadas</small>
             </article>
             {platformFeeLine(report.sales) && (
               <article className="admin-panel fin-card">

@@ -8,8 +8,10 @@ import { ConnectedTracking } from "@/components/connected-tracking";
 export const dynamic = "force-dynamic";
 export default async function Page({
   params,
+  searchParams,
 }: {
   params: Promise<{ slug: string; id: string }>;
+  searchParams: Promise<{ pagamento?: string | string[] }>;
 }) {
   const { slug, id } = await params;
   if (slug === "demo")
@@ -21,6 +23,9 @@ export default async function Page({
   if (!isCatalogSlug(slug)) notFound();
   const catalog = await readCatalog(slug);
   if (!catalog) notFound();
+  // Back from Mercado Pago's page (success_url and pending_url, payments/mercadopago.ts). It only changes
+  // what the screen says while it waits: whatever else comes in the address is never read.
+  const returned = [(await searchParams).pagamento].flat().includes("feito");
   return (
     <>
       <OwnThemeFlag theme={catalog.restaurant.menu_theme} />
@@ -29,6 +34,7 @@ export default async function Page({
         slug={slug}
         id={id}
         theme={catalog.restaurant.menu_theme}
+        returned={returned}
       />
     </>
   );

@@ -35,13 +35,19 @@ export default async function Page({
         atendimento (como preferências) para atender você melhor. Você pode pedir
         ao restaurante a exclusão desses dados a qualquer momento.
       </p>
-      <h2>Pagamento por Pix</h2>
+      <h2>Pagamento pelo cardápio</h2>
       <p>
         Quando o restaurante recebe por uma conta de pagamento conectada (hoje,
         o Mercado Pago), o número e o valor do pedido são enviados a ela para
         gerar o Pix e confirmar o pagamento. Seu nome, telefone e endereço não
         são enviados. Os dados do pagamento que você faz no app do seu banco
         ficam com o banco e com essa conta, conforme as regras deles.
+      </p>
+      <p>
+        No cartão pelo cardápio, você paga na página do Mercado Pago, que recebe
+        também seu nome, telefone e e-mail, exigidos para processar o cartão. Os
+        dados do cartão são digitados somente lá: nem o Fome Play nem o
+        restaurante os recebem. O e-mail é usado apenas para esse pagamento.
       </p>
       <h2>Ofertas são opcionais</h2>
       <p>

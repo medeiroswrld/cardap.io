@@ -1,8 +1,9 @@
 "use client";
 import { money } from "@/lib/utils";
 import { missingForMinimum, orderTotals } from "@/lib/online-order";
-import { paymentLabel, paymentNames, type PaymentMethod } from "@/lib/order-flow";
+import { paymentLabel } from "@/lib/order-flow";
 import {
+  paymentMethods,
   unavailableModeMessage,
   type FulfillmentDraft,
   type OnlineOptions,
@@ -139,9 +140,11 @@ export function FulfillmentFields({
       )}
       <fieldset className="choice-group fulfillment-choice">
         <legend>
-          Pagamento na {draft.fulfillment === "entrega" ? "entrega" : "retirada"}
+          {options.pixOnline || options.cardOnline
+            ? "Como você quer pagar?"
+            : `Pagamento na ${draft.fulfillment === "entrega" ? "entrega" : "retirada"}`}
         </legend>
-        {(Object.keys(paymentNames) as PaymentMethod[]).map((method) => (
+        {paymentMethods(options).map((method) => (
           <label className="checkbox-label" key={method}>
             <input
               type="radio"
@@ -157,6 +160,26 @@ export function FulfillmentFields({
         <p className="field-help">
           Você paga pelo Pix na próxima tela. O pedido vai para a cozinha assim que o pagamento for confirmado.
         </p>
+      )}
+      {draft.payment === "cartao_online" && options.cardOnline && (
+        <>
+          <p className="field-help">
+            Você paga na página segura do Mercado Pago, na próxima tela. O pedido vai para a cozinha assim que o
+            pagamento for aprovado.
+          </p>
+          <label className="form-label">
+            Seu e-mail (o Mercado Pago pede para o cartão)
+            <input
+              required
+              type="email"
+              autoComplete="email"
+              maxLength={128}
+              placeholder="nome@exemplo.com.br"
+              value={draft.email}
+              onChange={(e) => set({ email: e.target.value })}
+            />
+          </label>
+        </>
       )}
       {draft.payment === "dinheiro" && (
         <label className="form-label">
@@ -207,7 +230,11 @@ export function FulfillmentTotals({
           Total •{" "}
           {draft.payment === "pix" && options.pixOnline
             ? "Pix na próxima tela"
-            : `pagamento na ${draft.fulfillment === "entrega" ? "entrega" : "retirada"}`}
+            : draft.payment === "cartao_online"
+              ? options.cardOnline
+                ? "cartão na próxima tela"
+                : "escolha como pagar"
+              : `pagamento na ${draft.fulfillment === "entrega" ? "entrega" : "retirada"}`}
         </span>
         <strong>{money(totals.total - (discount?.cents ?? 0))}</strong>
       </div>

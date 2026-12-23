@@ -9,7 +9,7 @@ import { COUPON_PRICE_CHANGED_TEXT } from "@/lib/coupons";
 import { ensureGuestSession, forgetGuestSession } from "@/lib/guest-session";
 import { onlineOptions } from "@/lib/fulfillment-draft";
 import { isRestaurantOpen } from "@/lib/opening-hours";
-import { CHECKOUT_INVALID_TEXT, phoneForOrder } from "@/lib/phone";
+import { checkoutInvalidText, phoneForOrder } from "@/lib/phone";
 import { clearStoredCoupon, readStoredOrigin } from "@/lib/campaign-params";
 export function ConnectedMenuProvider({
   catalog: initialCatalog,
@@ -189,6 +189,12 @@ export function ConnectedMenuProvider({
     }
     const origin = readStoredOrigin(catalog.restaurant.slug);
     if (origin) campaign.origin = origin;
+    const payment = data.online && {
+      payment_method: data.online.payment,
+      change_for_cents: data.online.changeFor,
+      // Only with the card: Mercado Pago asks for it.
+      ...(data.online.email ? { payer_email: data.online.email } : {}),
+    };
     let body: Record<string, unknown>;
     if (!data.online) {
       const table = catalog.tables.find(
@@ -199,8 +205,7 @@ export function ConnectedMenuProvider({
     } else if (data.online.fulfillment === "retirada") {
       body = {
         fulfillment: "retirada",
-        payment_method: data.online.payment,
-        change_for_cents: data.online.changeFor,
+        ...payment,
         ...customer,
         ...campaign,
         items,
@@ -209,8 +214,7 @@ export function ConnectedMenuProvider({
       const a = data.online.address;
       body = {
         fulfillment: "entrega",
-        payment_method: data.online.payment,
-        change_for_cents: data.online.changeFor,
+        ...payment,
         expected_fee_cents: data.online.expectedFee,
         address: {
           zone_id: a.zoneId,
@@ -270,7 +274,7 @@ export function ConnectedMenuProvider({
         error.message.startsWith("INVALID_INPUT")
       )
         throw new ApiRequestError(
-          CHECKOUT_INVALID_TEXT,
+          checkoutInvalidText(data.online?.payment === "cartao_online"),
           error.status,
           error.requestId,
           "INVALID_INPUT",
@@ -337,7 +341,7 @@ export function ConnectedMenuProvider({
         ready,
         session: "",
         error,
-        online: onlineOptions(catalog.restaurant, catalog.zones, catalog.pixOnline),
+        online: onlineOptions(catalog.restaurant, catalog.zones, catalog.pixOnline, catalog.cardOnline),
         update,
         add,
         checkout,

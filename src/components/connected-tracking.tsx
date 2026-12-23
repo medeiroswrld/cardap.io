@@ -13,11 +13,12 @@ import {
   statusTone,
 } from "@/lib/order-flow";
 import { money } from "@/lib/utils";
-import { requestJson } from "@/lib/client-api";
+import { ApiRequestError, requestJson } from "@/lib/client-api";
 import { loadGuestOrders } from "@/lib/guest-orders";
 import { GoogleReviewInvite, ProductFeedbackModal } from "./product-feedback";
+import { CardPayment } from "./card-payment";
 import { PixPayment } from "./pix-payment";
-import { pixCustomerNote, pixPaid } from "@/lib/pix-state";
+import { paidByCard, pixCustomerNote, pixPaid } from "@/lib/pix-state";
 import { ModeToggle } from "./mode-toggle";
 import { useMenuTheme } from "./use-menu-theme";
 import { hasOwnStyle, type MenuTheme } from "@/lib/menu-theme";
@@ -99,11 +100,14 @@ export function ConnectedTracking({
   slug,
   id,
   theme,
+  returned = false,
 }: {
   restaurantId: string;
   slug: string;
   id?: string;
   theme?: MenuTheme;
+  // Back from Mercado Pago's page, after paying by card.
+  returned?: boolean;
 }) {
   useMenuTheme(theme);
   const [orders, setOrders] = useState<RealOrder[]>([]);
@@ -137,11 +141,16 @@ export function ConnectedTracking({
           JSON.stringify(stored().filter((orderId) => !gone.includes(orderId))),
         );
     } catch (err) {
-      setError((err as Error).message);
+      setError(
+        // Mercado Pago's app opens the phone's own browser to come back, which may not be the one of the order.
+        returned && err instanceof ApiRequestError && err.status === 401
+          ? "Se o pagamento foi aprovado, o restaurante já recebeu o seu pedido. Para acompanhar, volte ao navegador ou aplicativo em que você fez o pedido."
+          : (err as Error).message,
+      );
     } finally {
       setLoading(false);
     }
-  }, [restaurantId, id]);
+  }, [restaurantId, id, returned]);
   useEffect(() => {
     queueMicrotask(() => void refresh());
     const timer = setInterval(() => {
@@ -156,6 +165,8 @@ export function ConnectedTracking({
       document.removeEventListener("visibilitychange", visible);
     };
   }, [refresh]);
+  // Whoever comes back from paying is not at a table, even when the order cannot be shown here.
+  const away = returned || orders.some((o) => o.fulfillment !== "mesa");
   return (
     <main className="standalone connected-tracking">
       <div className="tracking-top">
@@ -165,14 +176,12 @@ export function ConnectedTracking({
         {!hasOwnStyle(theme) && <ModeToggle compact className="tracking-mode-toggle" />}
       </div>
       <span className="eyebrow">
-        {orders.some((o) => o.fulfillment !== "mesa")
-          ? "Da cozinha para você"
-          : "Da cozinha para sua mesa"}
+        {away ? "Da cozinha para você" : "Da cozinha para sua mesa"}
       </span>
       <h1>{id ? "Acompanhe seu pedido" : "Meus pedidos"}</h1>
       <p>
         Atualização automática a cada 5 segundos.
-        {orders.some((o) => o.fulfillment !== "mesa") ? "" : " Pagamento no local."}
+        {away ? "" : " Pagamento no local."}
       </p>
       {loading && <p role="status">Buscando seu pedido…</p>}
       {error && (
@@ -230,7 +239,12 @@ export function ConnectedTracking({
             </ol>
           )}
           {order.status === "saiu_para_entrega" && <DeliveryProgress order={order} />}
-          {order.status === "aguardando_pagamento" && <PixPayment order={order} />}
+          {order.status === "aguardando_pagamento" &&
+            (paidByCard(order) ? (
+              <CardPayment order={order} restaurantId={restaurantId} returned={returned} onChange={refresh} />
+            ) : (
+              <PixPayment order={order} />
+            ))}
           {order.status !== "aguardando_pagamento" && paysFirst(order) &&
             !["cancelado", "recusado"].includes(order.status) &&
             (order.pix_state === "pago" || !pixPaid(order.pix_state)) && (

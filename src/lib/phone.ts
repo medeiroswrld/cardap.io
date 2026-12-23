@@ -22,8 +22,8 @@ export function phoneForOrder(input: string): string {
 }
 
 // Shown when the server rejects the checkout data (it never names the field).
-export const CHECKOUT_INVALID_TEXT =
-  "Confira seus dados: nome, WhatsApp com DDD e endereço de entrega.";
+export const checkoutInvalidText = (byCard: boolean) =>
+  `Confira seus dados: nome, WhatsApp com DDD${byCard ? ", e-mail" : ""} e endereço de entrega.`;
 
 // Phone stored on an order -> what the courier app links to. Platform orders may store the
 // platform's relay number plus a localizer ("0800 705 0505 ID: 12345678", see the iFood adapter):

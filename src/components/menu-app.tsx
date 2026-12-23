@@ -1216,6 +1216,10 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
         {useOnline &&
           draft?.fulfillment === "entrega" &&
           "O endereço é usado apenas para entregar este pedido. "}
+        {useOnline &&
+          online?.cardOnline &&
+          draft?.payment === "cartao_online" &&
+          "No cartão, seu nome, WhatsApp e e-mail vão para o Mercado Pago, que processa o pagamento. "}
         <Link href="/privacidade">Entenda sua privacidade</Link>.
       </p>
       {error && (
