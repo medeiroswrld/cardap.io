@@ -53,7 +53,7 @@ import { CouriersAdmin } from "./couriers/couriers-admin";
 import { CourierSettlement } from "./couriers/courier-settlement";
 import { MenuThemeSettings } from "./menu-theme-settings";
 import { PixSettings } from "./pix-settings";
-import { PaymentConnection, pixReturnMessage } from "./payment-connection";
+import { PaymentConnection, pixReturnNotice } from "./payment-connection";
 import { BagSuggestionsSettings } from "./bag-suggestions-settings";
 import { CustomersPanel } from "./crm/customers-panel";
 import { CampaignPanel } from "./crm/campaign-panel";
@@ -130,7 +130,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
   const documentRejected = search.get("pagamento") === "documento";
   // Back from Mercado Pago (callback route): the answer shows once, over the settings it is about.
   const pixAnswer = search.get("pix");
-  const [pixReturn, setPixReturn] = useState(() => pixReturnMessage(pixAnswer));
+  const [pixReturn, setPixReturn] = useState(() => pixReturnNotice(pixAnswer, search.get("codigo")));
   const [openPage, setPage] = useState<PageKey>(pixReturn ? "configuracoes" : "resumo");
   useEffect(() => {
     if (pixAnswer) window.history.replaceState(null, "", window.location.pathname);
@@ -427,9 +427,9 @@ export function ConnectedAdmin({ id }: { id: string }) {
             </div>
           )}
           {pixReturn && page === "configuracoes" && (
-            <div role="status" className="notice">
-              <p>{pixReturn}</p>
-              <Button variant="ghost" onClick={() => setPixReturn("")}>
+            <div role="status" className={pixReturn.connected ? "notice" : "notice pix-return-failed"}>
+              <p>{pixReturn.message}</p>
+              <Button variant="ghost" onClick={() => setPixReturn(null)}>
                 Entendi
               </Button>
             </div>
@@ -571,7 +571,7 @@ export function ConnectedAdmin({ id }: { id: string }) {
                       hasKey={!!data.pix}
                       busy={busy}
                       onChanged={async () => {
-                        setPixReturn("");
+                        setPixReturn(null);
                         await refresh();
                       }}
                     />

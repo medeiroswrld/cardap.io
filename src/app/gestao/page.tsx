@@ -1,11 +1,12 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { isConfigured, serverClient } from "@/lib/supabase/server";
+import { pixReturnQuery } from "@/lib/pix-state";
 export const dynamic = "force-dynamic";
 export default async function Page({
   searchParams,
 }: {
-  searchParams: Promise<{ pagamento?: string | string[]; pix?: string | string[] }>;
+  searchParams: Promise<Partial<Record<"pagamento" | "pix" | "codigo", string | string[]>>>;
 }) {
   if (!isConfigured()) redirect("/login");
   const client = await serverClient();
@@ -31,9 +32,9 @@ export default async function Page({
       </main>
     );
   // Keep the notice that the subscription form or the payment account's callback sends along.
-  const { pagamento, pix } = await searchParams;
+  const { pagamento, pix, codigo } = await searchParams;
   const notice =
-    pagamento === "documento" ? "?pagamento=documento" : pix === "expirado" || pix === "erro" ? `?pix=${pix}` : "";
+    pagamento === "documento" ? "?pagamento=documento" : pix === "expirado" || pix === "erro" ? pixReturnQuery(pix, codigo) : "";
   if (members?.length) redirect(`/gestao/${members[0].restaurant_id}${notice}`);
   // No restaurant yet: accounts are created by the subscription form.
   redirect("/assinar");

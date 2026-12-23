@@ -6,9 +6,10 @@ import { invalidateCatalog } from "@/lib/catalog-cache";
 import { finishPaymentConnect, takePaymentConnect } from "@/lib/payments/connection";
 import { paymentDeps } from "@/lib/payments/server";
 import type { PendingConnect } from "@/lib/payments/types";
+import { pixReturnQuery } from "@/lib/pix-state";
 
 // Where Mercado Pago sends the owner back (lib/payments/connection.ts, steps 2 and 3). It always goes on
-// to the admin, which says how it went (?pix=). Never log the address: it carries the code.
+// to the admin, which says how it went (pixReturnQuery). Never log the address: it carries the code.
 async function handleGET(request: Request) {
   const url = new URL(request.url);
   const go = (path: string) => NextResponse.redirect(new URL(path, url.origin));
@@ -21,17 +22,19 @@ async function handleGET(request: Request) {
     if (!user) return go("/login");
     setLogUser(user.id);
     const deps = paymentDeps();
-    pending = await takePaymentConnect(url.searchParams.get("state"), user.id, deps);
-    if (!pending) return go("/gestao?pix=expirado");
+    const state = url.searchParams.get("state");
+    pending = await takePaymentConnect(state, user.id, deps);
+    if (!pending) return go(`/gestao${pixReturnQuery("expirado", state ? "unknown_state" : "no_state")}`);
     const { supabase } = await requireMember(pending.restaurantId, true);
     const code = url.searchParams.get("code");
-    // Without a code the owner did not authorize.
-    const result = code ? await finishPaymentConnect(pending, code, deps) : "cancelado";
+    // Without a code the owner did not authorize, or Mercado Pago did not let them.
+    if (!code) return go(`/gestao/${pending.restaurantId}${pixReturnQuery("cancelado", url.searchParams.get("error"))}`);
+    const { result, reason } = await finishPaymentConnect(pending, code, deps);
     if (result === "conectado") await invalidateCatalog(supabase, pending.restaurantId);
-    return go(`/gestao/${pending.restaurantId}?pix=${result}`);
+    return go(`/gestao/${pending.restaurantId}${pixReturnQuery(result, reason)}`);
   } catch (error) {
     logger.warn("dependency.failed", { operation: "payments.sync", errorCode: errorCode(error) });
-    return go(pending ? `/gestao/${pending.restaurantId}?pix=erro` : "/gestao?pix=erro");
+    return go(`/gestao${pending ? `/${pending.restaurantId}` : ""}${pixReturnQuery("erro", (error as { reason?: unknown } | null)?.reason)}`);
   }
 }
 

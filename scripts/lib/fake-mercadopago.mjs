@@ -13,7 +13,8 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
   const codes = new Map();
   const overrides = [];
   const calls = [];
-  const testers = new Set(); // test accounts: their tokens look like any other
+  const testers = new Set();
+  const people = new Map(); // test accounts: their tokens look like any other
   let serial = 0;
   let lagging = false;
 
@@ -155,7 +156,7 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     const token = (headers.Authorization ?? "").replace("Bearer ", "");
     const account = access.get(token);
     if (!account) return refusal(401, "invalid_credentials");
-    if (method === "GET" && url.pathname === "/users/me") return { status: 200, body: { id: Number(account), site_id: "MLB", tags: testers.has(account) ? ["normal", "test_user"] : ["normal"] } };
+    if (method === "GET" && url.pathname === "/users/me") return { status: 200, body: { id: Number(account), site_id: "MLB", tags: ["normal"], ...people.get(account) } };
     if (method === "GET" && url.pathname === "/v1/orders") {
       if (!url.searchParams.get("begin_date") || !url.searchParams.get("end_date")) return { status: 400, body: { errorKey: "required_search_params" } };
       const data = [...orders.values()].filter((o) => o.user_id === account && o.external_reference === url.searchParams.get("external_reference"));
@@ -223,7 +224,12 @@ export function fakeMercadoPago({ clientId = "app-1", clientSecret = "app-secret
     keys: { MERCADOPAGO_CLIENT_ID: clientId, MERCADOPAGO_CLIENT_SECRET: clientSecret, MERCADOPAGO_WEBHOOK_SECRET: webhookSecret },
     grant,
     /** Makes it one of Mercado Pago's test accounts. */
-    testAccount: (account) => testers.add(account),
+    testAccount(account, data = { tags: ["normal", "test_user"] }) {
+      testers.add(account);
+      people.set(account, data);
+    },
+    /** What /users/me says of a real account. */
+    describe: (account, data) => people.set(account, data),
     /** The owner authorizes on Mercado Pago's page: the code it sends back. */
     authorize(account, link) {
       const params = new URL(link).searchParams;

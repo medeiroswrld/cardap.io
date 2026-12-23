@@ -18,6 +18,12 @@ export type PixState =
   | "devolucao_recusada"
   | "resolvido";
 
+/** A provider's short code: the only part of its answers that goes in an address or on the screen. */
+export const isShortCode = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9_]{1,60}$/i.test(value);
+
+/** Where the owner lands back from Mercado Pago: how the connection went and, when there is one, the code for why. */
+export const pixReturnQuery = (result: string, reason?: unknown) => `?pix=${result}${isShortCode(reason) ? `&codigo=${reason}` : ""}`;
+
 type Maybe = PixState | null | undefined;
 type PixOrder = { status: string; pix_state?: Maybe; payment_method?: string | null };
 

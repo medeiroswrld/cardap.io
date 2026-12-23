@@ -54,7 +54,8 @@ async function house({ key = true, connected = true } = {}) {
   if (connected) assert.equal(await connect(h), "conectado");
   return h;
 }
-async function connect(h, { account = h.account, code } = {}) {
+const connect = async (h, options) => (await connectAnswer(h, options)).result;
+async function connectAnswer(h, { account = h.account, code } = {}) {
   const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
   const pending = await takePaymentConnect(new URL(url).searchParams.get("state"), h.owner, deps);
   return finishPaymentConnect(pending, code ?? mp.authorize(account, url), deps);
@@ -120,7 +121,8 @@ test("the owner connects on Mercado Pago's own page: one use, only that person, 
   const { url } = await startPaymentConnect({ restaurantId: h.id, userId: h.owner }, deps);
   const link = new URL(url);
   const query = Object.fromEntries(link.searchParams);
-  assert.equal(link.origin + link.pathname, "https://auth.mercadopago.com/authorization");
+  // The address without .br first asks for the country, in Spanish.
+  assert.equal(link.origin + link.pathname, "https://auth.mercadopago.com.br/authorization");
   assert.equal(query.client_id, "app-1");
   assert.equal(query.response_type, "code");
   assert.equal(query.platform_id, "mp");
@@ -137,7 +139,7 @@ test("the owner connects on Mercado Pago's own page: one use, only that person, 
   const pending = await takePaymentConnect(query.state, h.owner, deps);
   assert.equal(pending.restaurantId, h.id);
   assert.equal(await takePaymentConnect(query.state, h.owner, deps), null, "single use");
-  assert.equal(await finishPaymentConnect(pending, mp.authorize(h.account, url), deps), "conectado");
+  assert.deepEqual(await finishPaymentConnect(pending, mp.authorize(h.account, url), deps), { result: "conectado" });
   const saved = await one("select * from payment_connections where restaurant_id=$1", [h.id]);
   assert.equal(saved.account_id, h.account);
   assert.equal(saved.live_mode, true);
@@ -150,7 +152,7 @@ test("the owner connects on Mercado Pago's own page: one use, only that person, 
 
 test("a refused code, a denied authorization and an unknown return never connect", async () => {
   const h = await house({ connected: false });
-  assert.equal(await connect(h, { code: "TG-made-up" }), "recusado");
+  assert.deepEqual(await connectAnswer(h, { code: "TG-made-up" }), { result: "recusado", reason: "invalid_grant" });
   assert.equal(await takePaymentConnect("x".repeat(43), h.owner, deps), null);
   assert.equal(await takePaymentConnect("", h.owner, deps), null);
   assert.equal((await status(h)).connected, false);
@@ -173,7 +175,7 @@ test("a test account connects only to the test restaurant, which takes no other"
   try {
     assert.equal(await connect(h), "real", "no real money here");
     mp.next("GET", /users/, "timeout");
-    assert.equal(await connect(h, { account: tester }), "real", "nor without knowing");
+    await assert.rejects(() => connect(h, { account: tester }), { kind: "temporary", reason: "account_unknown" });
     assert.equal((await status(h)).connected, false);
 
     assert.equal(await connect(h, { account: tester }), "conectado");
@@ -188,6 +190,53 @@ test("a test account connects only to the test restaurant, which takes no other"
   } finally {
     delete deps.env.MERCADOPAGO_TEST_RESTAURANT;
   }
+});
+
+test("a test account is known by any of its marks, and a real one is never taken for it", async () => {
+  const h = await house({ connected: false });
+  const marks = [{ nickname: "TESTUSER7990021" }, { email: "test_user_7990031@testuser.com" }, { tags: ["normal", "test_user"] }];
+  for (const [i, data] of marks.entries()) {
+    mp.testAccount(`79910${i}`, data);
+    assert.equal(await connect(h, { account: `79910${i}` }), "teste", JSON.stringify(data));
+  }
+  mp.describe(h.account, { nickname: "TESTEDOSABOR", email: "testuser.com@example.com" });
+  assert.equal(await connect(h), "conectado");
+});
+
+test("back from Mercado Pago: the address says how it went and why, and only short codes get in", async () => {
+  const pending = { restaurantId: "1a000000-0000-4000-8000-0000000000a1", provider: "mercadopago", verifier: "v" };
+  let user = { id: "2a000000-0000-4000-8000-000000000001" };
+  let finish = async () => ({ result: "conectado" });
+  const { GET } = loader({
+    "@/lib/supabase/server": { serverClient: async () => ({ auth: { getUser: async () => ({ data: { user } }) } }), requireMember: async () => ({ supabase: {} }) },
+    "@/lib/catalog-cache": { invalidateCatalog: async () => {} },
+    "@/lib/payments/server": { paymentDeps: () => ({}) },
+    "@/lib/payments/connection": { takePaymentConnect: async (state) => (state === "known" ? pending : null), finishPaymentConnect: (...args) => finish(...args) },
+  })("src/app/api/payments/mercadopago/callback/route.ts");
+  const back = async (query) => {
+    const answer = await GET(new Request(`https://fomeplay.com.br/api/payments/mercadopago/callback${query}`));
+    const { pathname, search } = new URL(answer.headers.get("location"));
+    return pathname + search;
+  };
+  const home = `/gestao/${pending.restaurantId}`;
+  assert.equal(await back("?state=known&code=TG-1"), `${home}?pix=conectado`);
+  assert.equal(await back("?code=TG-1"), "/gestao?pix=expirado&codigo=no_state");
+  assert.equal(await back("?state=other&code=TG-1"), "/gestao?pix=expirado&codigo=unknown_state");
+  assert.equal(await back("?state=known"), `${home}?pix=cancelado`);
+  assert.equal(await back("?state=known&error=access_denied&error_description=Some+text"), `${home}?pix=cancelado&codigo=access_denied`);
+  assert.equal(await back("?state=known&error=%3Cb%3E+call+us"), `${home}?pix=cancelado`);
+  finish = async () => ({ result: "recusado", reason: "invalid_grant" });
+  assert.equal(await back("?state=known&code=TG-1"), `${home}?pix=recusado&codigo=invalid_grant`);
+  finish = async () => {
+    throw Object.assign(new Error("PAYMENT_UNAVAILABLE"), { name: "PaymentError", kind: "temporary", reason: "account_unknown" });
+  };
+  assert.equal(await back("?state=known&code=TG-1"), `${home}?pix=erro&codigo=account_unknown`);
+  finish = async () => {
+    throw new Error("the database said something long");
+  };
+  assert.equal(await back("?state=known&code=TG-1"), `${home}?pix=erro`);
+  user = null;
+  assert.equal(await back("?state=known&code=TG-1"), "/login");
 });
 
 test("a real restaurant connects even when the account's data does not come", async () => {

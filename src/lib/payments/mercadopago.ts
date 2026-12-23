@@ -22,7 +22,8 @@ const text = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" 
 const API = "https://api.mercadopago.com";
 // The "Fome Play" app at Mercado Pago. Its number is public: it goes in the address the owner opens to authorize.
 const APP_NUMBER = "6424010646628417";
-const AUTHORIZE_URL = "https://auth.mercadopago.com/authorization";
+// Without the .br it first asks for the country, in Spanish.
+const AUTHORIZE_URL = "https://auth.mercadopago.com.br/authorization";
 const CALLBACK_PATH = "/api/payments/mercadopago/callback";
 // Mercado Pago waits 22 s for the answer to a notice, which takes up to three of these calls.
 const TIMEOUT_MS = 6_000;
@@ -141,6 +142,9 @@ function cardBody(input: NewCharge, card: CardOrder, appUrl: string | undefined)
   };
 }
 
+const isTestAccount = (me: Obj) =>
+  list(me.tags).includes("test_user") || /^TESTUSER\d+$/i.test(text(me.nickname)) || /@testuser\.com$/i.test(text(me.email));
+
 // The customer is sent to this address, so it has to be Mercado Pago's own.
 function pageOf(value: unknown): string {
   const address = URL.canParse(text(value)) ? new URL(text(value)) : null;
@@ -249,9 +253,9 @@ export function createMercadoPago(deps: { fetch: FetchLike; env: Env; now: () =>
         code_verifier: verifier,
       });
       // A test account's tokens look like any other (the Orders API refuses the credentials of
-      // test_token): the account's own data says what it is. Without an answer it counts as real.
-      const me = await call("GET", "/users/me", { token: grant.access }).catch((): Obj => ({}));
-      return { ...grant, live: grant.live && !list(me.tags).includes("test_user") };
+      // test_token): the account's own data says what it is.
+      const me = await call("GET", "/users/me", { token: grant.access }).catch(() => null);
+      return { ...grant, live: grant.live && (me ? !isTestAccount(me) : null) };
     },
     async refresh(refreshToken) {
       try {

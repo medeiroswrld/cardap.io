@@ -10,6 +10,7 @@ import { readBilling } from "@/lib/billing-server";
 import { allows } from "@/lib/plans";
 import { syncRestaurant } from "@/lib/marketplaces/process";
 import { afterResponse, marketplaceDeps } from "@/lib/marketplaces/server";
+import { isTestRestaurant } from "@/lib/payments/connection";
 import { mercadoPagoAvailable } from "@/lib/payments/mercadopago";
 import { sweepOpenPix } from "@/lib/payments/server";
 import { PIX_PROBLEMS, pixOpen } from "@/lib/pix-state";
@@ -276,7 +277,7 @@ async function handleGET(
         zones: zones.data,
         orders: (orders.data || []).map((order) => withPlatformType(withCourierRun(order))),
         marketplace_status: marketplaceStatus.error ? [] : (marketplaceStatus.data ?? []),
-        ...(paymentStatus.error ? {} : { payments: { available: mercadoPagoAvailable(process.env), ...paymentStatus.data } }),
+        ...(paymentStatus.error ? {} : { payments: { available: mercadoPagoAvailable(process.env), test: isTestRestaurant(id, process.env), ...paymentStatus.data } }),
         pix_problems: pixProblems.data ?? [],
         metrics,
         photoMetrics,

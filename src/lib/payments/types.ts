@@ -55,8 +55,8 @@ export type NewCharge = {
 };
 
 export type Tokens = { access: string; refresh: string; expiresAt: number };
-/** `live` is false for one of the provider's test accounts. */
-export type Grant = Tokens & { account: string; live: boolean };
+/** `live` is false for one of the provider's test accounts, and null when it did not say. */
+export type Grant = Tokens & { account: string; live: boolean | null };
 
 export interface PaymentProvider {
   /** Whether the provider takes Fome Play's own keys: "aceito" or its short code. */

@@ -79,25 +79,27 @@ export async function takePaymentConnect(state: string | null, userId: string, d
  */
 export type ConnectResult = "conectado" | "recusado" | "andamento" | "teste" | "real";
 
-/** Step 3: trades the code for the account's tokens and saves them. */
-export async function finishPaymentConnect(pending: PendingConnect, code: string, deps: PaymentDeps): Promise<ConnectResult> {
+/** Step 3: trades the code for the account's tokens and saves them. `reason` is the provider's short code for a no. */
+export async function finishPaymentConnect(pending: PendingConnect, code: string, deps: PaymentDeps): Promise<{ result: ConnectResult; reason?: string }> {
   let grant: Grant;
   try {
     grant = await providerOf(pending.provider, deps).exchange({ code, verifier: pending.verifier });
   } catch (error) {
-    if (error instanceof PaymentError && error.kind === "refused") return "recusado";
+    if (error instanceof PaymentError && error.kind === "refused") return { result: "recusado", reason: error.reason };
     throw error;
   }
   const test = isTestRestaurant(pending.restaurantId, deps.env);
-  if (grant.live === test) return test ? "real" : "teste";
+  // Without knowing what the account is, a real restaurant goes on; the test one would risk real money.
+  if (test && grant.live === null) throw new PaymentError("temporary", "account_unknown");
+  if ((grant.live === false) !== test) return { result: test ? "real" : "teste" };
   const ref = { provider: pending.provider, accountId: grant.account };
   try {
-    await deps.store.saveConnection(pending.restaurantId, ref, grant.live, seal(ref, grant, deps));
+    await deps.store.saveConnection(pending.restaurantId, ref, !test, seal(ref, grant, deps));
   } catch (error) {
-    if ((error as { message?: unknown } | null)?.message === "PAYMENT_PENDING") return "andamento";
+    if ((error as { message?: unknown } | null)?.message === "PAYMENT_PENDING") return { result: "andamento" };
     throw error;
   }
-  return "conectado";
+  return { result: "conectado" };
 }
 
 export const pause = (ms: number, deps: PaymentDeps): Promise<void> =>

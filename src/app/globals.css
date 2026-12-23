@@ -5800,6 +5800,16 @@ html[data-app="gestao"] .notice {
   color: var(--muted);
   border-radius: var(--radius);
 }
+/* Back from Mercado Pago without connecting: the owner has to see why. */
+html[data-app="gestao"] .notice.pix-return-failed {
+  justify-content: space-between;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: 14px;
+}
+html[data-app="gestao"] .notice.pix-return-failed p {
+  color: inherit;
+}
 html[data-app="gestao"] .form-error {
   background: var(--danger-bg);
   color: var(--danger-text);

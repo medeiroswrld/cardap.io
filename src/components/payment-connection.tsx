@@ -3,23 +3,27 @@ import { useState } from "react";
 import { requestJson } from "@/lib/client-api";
 import type { Workspace } from "@/lib/connected-types";
 import type { ConnectResult } from "@/lib/payments/connection";
+import { isShortCode } from "@/lib/pix-state";
 import { Button } from "./ui/button";
 
-/** What the owner reads when Mercado Pago sends them back (?pix=, from the callback route). */
+/** What the owner reads when Mercado Pago sends them back (?pix= and ?codigo=, from the callback route). */
 const PIX_RETURN: Record<ConnectResult | "cancelado" | "expirado" | "erro", string> = {
   conectado: "Mercado Pago conectado. Faça um pedido pequeno no Pix para conferir: ele se confirma sozinho.",
   recusado: "O Mercado Pago não aceitou a autorização. Conecte de novo.",
   andamento:
     "Há pedidos esperando o pagamento na conta atual. Espere esses pedidos terminarem e conecte a outra conta. Se não param de chegar, pause os pedidos antes.",
   teste: "Essa é uma conta de teste do Mercado Pago. Conecte a conta de verdade do restaurante.",
-  real: "Este é o restaurante de teste, sem dinheiro de verdade. Entre no Mercado Pago com a conta de teste.",
+  real: "O Mercado Pago entrou com uma conta de verdade, e este restaurante só aceita a conta de teste. Abra uma janela anônima, entre no Fome Play por ela e conecte com a conta de teste.",
   cancelado: "A autorização foi cancelada no Mercado Pago. Nada mudou.",
   expirado: "O prazo para conectar acabou. Comece de novo.",
   erro: "Não foi possível concluir a conexão com o Mercado Pago. Tente de novo em instantes.",
 };
 
-export const pixReturnMessage = (code: string | null) =>
-  code !== null && Object.hasOwn(PIX_RETURN, code) ? PIX_RETURN[code as keyof typeof PIX_RETURN] : "";
+export function pixReturnNotice(result: string | null, reason: string | null) {
+  if (result === null || !Object.hasOwn(PIX_RETURN, result)) return null;
+  const message = PIX_RETURN[result as keyof typeof PIX_RETURN];
+  return { connected: result === "conectado", message: isShortCode(reason) ? `${message} (código: ${reason})` : message };
+}
 
 /** The restaurant's own Mercado Pago account: with it, the Pix of the menu confirms itself and the card can be taken. */
 export function PaymentConnection({
@@ -149,6 +153,14 @@ export function PaymentConnection({
             </>
           )}
         </>
+      ) : payments.test ? (
+        <div className="field-help payment-help">
+          <p>Este é o restaurante de teste, sem dinheiro de verdade: ele só aceita a conta de teste do Mercado Pago.</p>
+          <p>
+            Conecte por uma janela anônima. Na janela comum, o Mercado Pago usa a conta que já estiver aberta no
+            navegador.
+          </p>
+        </div>
       ) : (
         <div className="field-help payment-help">
           <p>

@@ -229,6 +229,8 @@ export type Workspace = {
   // card: the owner's switch; absent before migration 031.
   payments?: {
     available: boolean;
+    /** The restaurant for tests, which takes only a test account. */
+    test?: boolean;
     connected: boolean;
     broken?: boolean;
     live?: boolean;
