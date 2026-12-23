@@ -160,14 +160,12 @@ O teste de 22/12/2026 na loja de teste (pedido #8634, entrega própria) mostrou 
 
 O código pode ir ao ar antes de tudo isto: sem as chaves e sem a 030, nada muda e o Pix com chave fixa continua igual. Desenho: `docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md`.
 
-1. **Aplicar `supabase/migrations/030_pix_automatico.sql` no Supabase de produção** (SQL Editor, depois da 029; pode ser rodada de novo). Conferir: `select count(*) from information_schema.tables where table_name in ('payment_connections','payment_connect_states','order_payments')` deve dar `3`.
-2. **Criar a aplicação "Fome Play" no Mercado Pago** (Suas integrações), na conta de quem responde pelo Fome Play. Só essa pessoa entra e aceita os termos. Na aplicação:
-   - pagamento online, Checkout Transparente com a API de **Orders**;
-   - URL de redirecionamento, exatamente `https://fomeplay.com.br/api/payments/mercadopago/callback`;
-   - fluxo de autorização com **PKCE** ligado;
-   - Webhooks, evento **Order (Mercado Pago)**, com a URL `https://fomeplay.com.br/api/payments/mercadopago/webhook` em Teste e em Produção. Salvar gera a assinatura secreta;
-   - ativar as credenciais de produção.
-3. **Configurar na Vercel** `MERCADOPAGO_CLIENT_ID`, `MERCADOPAGO_CLIENT_SECRET` e `MERCADOPAGO_WEBHOOK_SECRET` (a assinatura secreta do passo 2), como Sensitive, e fazer o Redeploy. Trocar o Client Secret depois obriga todos os restaurantes a conectar de novo, porque é ele que lacra os tokens no banco. "Redefinir assinatura secreta" no Mercado Pago pede a mesma troca na Vercel: até lá os avisos são recusados e só a conferência periódica confirma os pedidos.
+1. **Aplicar `supabase/migrations/030_pix_automatico.sql` no Supabase de produção** (SQL Editor, depois da 029; pode ser rodada de novo até a 031 entrar: depois dela, para com um erro e não muda nada). Conferir: `select count(*) from information_schema.tables where table_name in ('payment_connections','payment_connect_states','order_payments')` deve dar `3`.
+2. **Criar a aplicação "Fome Play" no Mercado Pago** (Integrações), na conta de quem responde pelo Fome Play. Só essa pessoa entra e aceita os termos. Feito em 23/12/2026; para conferir ou refazer, no menu lateral da aplicação:
+   - Configurações da aplicação: **Checkout Transparente** com a **API de Orders**; em "Configuração avançada", a URL de redirecionamento, exatamente `https://fomeplay.com.br/api/payments/mercadopago/callback`, o fluxo com **PKCE** em "Sim" e as três permissões (leitura, acesso offline e escrita);
+   - Configuração de webhooks, uma vez em **Teste** e outra em **Produção**: a URL `https://fomeplay.com.br/api/payments/mercadopago/webhook` e só o evento **Order (Mercado Pago)**. A assinatura secreta fica nessa mesma tela, escondida;
+   - a aba Produção só abre depois de ativada, com o setor (Bares / Restaurantes), o site e o aceite dos termos.
+3. **Configurar na Vercel** `MERCADOPAGO_CLIENT_ID` (o número da aplicação), `MERCADOPAGO_CLIENT_SECRET` (em Credenciais, Produção) e `MERCADOPAGO_WEBHOOK_SECRET` (a assinatura secreta do passo 2, na aba Produção), como Sensitive, e fazer o Redeploy. Trocar o Client Secret depois obriga todos os restaurantes a conectar de novo, porque é ele que lacra os tokens no banco. "Redefinir assinatura secreta" no Mercado Pago pede a mesma troca na Vercel: até lá os avisos são recusados e só a conferência periódica confirma os pedidos.
 4. **Testar com dinheiro de mentira**, antes de qualquer restaurante real:
    - criar no Mercado Pago um vendedor de teste e pôr na Vercel `MERCADOPAGO_TEST_RESTAURANT` com o id do restaurante de teste (o código no endereço `/gestao/<id>`), seguido de Redeploy. Só esse restaurante liga uma conta de teste; os outros continuam recusando contas de teste;
    - em Configurações, **Conectar Mercado Pago** com o vendedor de teste e fazer um pedido com Pix. O próprio Mercado Pago aprova o Pix de teste;
@@ -178,3 +176,22 @@ O código pode ir ao ar antes de tudo isto: sem as chaves e sem a 030, nada muda
 **Se algo der errado:** "Desconectar", em Configurações, volta na hora para a chave fixa (só não deixa enquanto houver Pix em aberto: se os pedidos não param de chegar, pause-os antes). Para desligar em todos de uma vez, apagar `MERCADOPAGO_CLIENT_ID` na Vercel e fazer o Redeploy: os pedidos novos passam na hora para a chave fixa. Restaurante sem chave fixa precisa se desconectar, senão o pedido dele espera 30 minutos e é cancelado. Sem as chaves o sistema também não confere nem devolve os Pix que estavam em aberto: esses se resolvem no app do Mercado Pago.
 
 **No dia a dia:** quando o quadro avisar que o Mercado Pago foi desconectado (senha trocada, aplicação removida), o dono reconecta em Configurações. Desconectar no Fome Play não apaga a permissão dentro do Mercado Pago: o dono a remove por lá, se quiser.
+
+## Publicação do cartão pelo cardápio (subprojeto T)
+
+Usa a mesma conta conectada, as mesmas chaves e o mesmo aviso do Pix automático, então vem depois dele. O código pode ir ao ar antes: sem a 031, nada muda. Com ela, o cartão só aparece no cardápio de quem tem a conta conectada, o plano Profissional e **ligou** a opção. O cliente paga na página do Mercado Pago e volta para o pedido: o Fome Play não recebe os dados do cartão. Desenho: `docs/superpowers/specs/2026-12-23-t-cartao-online-design.md`.
+
+1. **Aplicar `supabase/migrations/031_cartao_online.sql` no Supabase de produção** (SQL Editor, depois da 030; pode ser rodada de novo). Conferir: `select count(*) from information_schema.columns where (table_name,column_name) in (('payment_connections','card_enabled'),('order_payments','past_ids'),('restaurant_finance_settings','online_card_fee_percent'))` deve dar `3`.
+2. **Testar com dinheiro de mentira**, no mesmo restaurante e com a mesma conta de teste do passo 4 do Pix:
+   - em Configurações, "Pix e cartão pelo cardápio", ligar **Aceitar cartão de crédito pelo cardápio**;
+   - fazer o pedido numa janela anônima, sem login no Mercado Pago, com um e-mail terminado em `@testuser.com` (a conta de teste não aceita outro);
+   - na página do Mercado Pago, usar o cartão de teste que ele publica: Mastercard `5480 8328 0103 3311`, CVV `123`, validade `11/30`, CPF `12345678909`. O nome escrito no cartão decide o resultado: `APRO` aprova, `OTHE` recusa, `CONT` deixa em análise;
+   - conferir que o aprovado volta para o pedido e entra sozinho em "Recebido"; que o recusado oferece "Tentar outro cartão" e "Pagar com Pix"; e que "Cancelar e devolver o pagamento" devolve;
+   - responder às duas dúvidas do desenho. A aplicação, criada como Checkout Transparente, pode abrir essa página? Se a tela disser "A página do cartão não abriu", trocar o produto da aplicação para Checkout Pro com a API de Orders e tentar de novo. O cartão sai aprovado ou recusado na hora? Se ficar em análise, o pedido espera e entra sozinho quando for aprovado.
+3. **Primeiro restaurante real:** o dono confere no app do Mercado Pago a taxa do cartão e o prazo para receber, escreve a taxa em Configurações, "Taxas de cartão e Pix" (é dela que o financeiro calcula quanto sobra), e só então liga o cartão. Fazer um pedido barato, pagar, conferir o extrato e devolver.
+
+**Débito:** pela internet, o Mercado Pago só aceita o cartão de débito virtual da Caixa. Os outros continuam na maquininha.
+
+**Compra contestada:** o cliente pode contestar a compra no banco dele, e o valor pode sair da conta do restaurante. O aviso e a defesa ficam no app do Mercado Pago; o quadro do Fome Play não mostra. Vale guardar o comprovante da entrega.
+
+**Se algo der errado:** desligar a opção em Configurações tira o cartão do cardápio na hora, e os pedidos já abertos seguem o caminho deles. Desconectar a conta também desliga o cartão.
