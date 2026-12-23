@@ -1,5 +1,6 @@
-// Migration 030: the automatic Pix at the database level. Each row of the money table of
-// docs/superpowers/specs/2026-12-23-s-pix-automatico-design.md has a check here.
+// Migrations 030 and 031: the automatic Pix and the card paid on the menu, at the database level. Each row
+// of the money tables of docs/superpowers/specs/2026-12-23-{s-pix-automatico,t-cartao-online}-design.md
+// has a check here.
 import assert from "node:assert/strict";
 import { applyMigration, createTestDatabase } from "./lib/test-db.mjs";
 
@@ -126,6 +127,7 @@ const record = async (order, id, qr = "00020126QR") => (await server("select rec
 const settle = async (order, id, cents = 5000) => (await server("select settle_order_payment($1,$2,$3) as r", [order, id, cents])).r;
 const close = async (order, reason = "Pix não pago em 30 minutos") => (await server("select close_order_payment($1,$2) as r", [order, reason])).r;
 const refunded = async (order, done, error = null) => (await server("select finish_order_refund($1,$2,$3) as r", [order, done, error])).r;
+const find = (id, reference = null) => server("select * from find_order_payment('mercadopago',$1,$2)", [id, reference]);
 async function claim({ limit = 10, lease = 30, age = 0, restaurant = null, order = null } = {}) {
   await root();
   await db.exec("set role service_role");
@@ -181,6 +183,8 @@ await ok("tables and server functions are closed to clients", async () => {
       `payments_open('${a}')`,
       `start_payment_connect('${a}','${owner}','mercadopago',repeat('a',64),'v',now())`,
       `take_payment_connect(repeat('a',64),'${owner}')`,
+      `refuse_order_payment('${order.id}','x')`,
+      `restart_order_payment('${order.id}','x','pix')`,
     ])
       await rejects(() => db.query(`select ${call}`), "permission denied");
   }
@@ -188,14 +192,15 @@ await ok("tables and server functions are closed to clients", async () => {
   await rejects(() => db.query("select payment_status($1)", [a]), "permission denied");
   await rejects(() => db.query("select disconnect_payments($1)", [a]), "permission denied");
   await rejects(() => db.query("select resolve_order_pix($1,$2,true)", [a, order.id]), "permission denied");
+  await rejects(() => db.query("select set_online_card($1,true)", [a]), "permission denied");
   await close(order.id);
 });
 
 await ok("members see whether it is connected, never the account or the tokens", async () => {
   await login(staff);
   const { r } = await one("select payment_status($1) as r", [a]);
-  assert.deepEqual(Object.keys(r).sort(), ["broken", "connected", "connected_at", "live", "provider"]);
-  assert.deepEqual([r.connected, r.provider, r.live, r.broken], [true, "mercadopago", true, false]);
+  assert.deepEqual(Object.keys(r).sort(), ["broken", "card", "connected", "connected_at", "live", "provider"]);
+  assert.deepEqual([r.connected, r.provider, r.live, r.broken, r.card], [true, "mercadopago", true, false, false]);
   assert.deepEqual((await (await login(owner), one("select payment_status($1) as r", [b]))).r, { connected: false });
   await login(stranger);
   await rejects(() => db.query("select payment_status($1)", [a]), "FORBIDDEN");
@@ -490,7 +495,6 @@ await ok("while the customer has no code yet, the next try comes sooner", async 
 
 await ok("a notice finds its charge by id, or by the order when it outran our record", async () => {
   const order = await place();
-  const find = (id, reference = null) => server("select * from find_order_payment('mercadopago',$1,$2)", [id, reference]);
   assert.equal(await find("ORDfast"), undefined);
   assert.equal((await find("ORDfast", order.id)).order_id, order.id);
   await record(order.id, "ORDfast");
@@ -560,9 +564,206 @@ await ok("a refused authorization stops new charges; connecting again brings the
   assert.deepEqual([(await place()).pix_auto, (await place({}, { restaurant: b })).pix_auto], [true, true]);
 });
 
+// --- The card paid on the menu (migration 031). Spec: docs/superpowers/specs/2026-12-23-t-cartao-online-design.md
+
+const byCard = (over = {}) => ({ payment_method: "cartao_online", payer_email: "cliente@exemplo.com.br", ...over });
+const PAGE = "https://www.mercadopago.com.br/checkout/v1/redirect?order_id=";
+async function setCard(enabled, { user = owner, restaurant = a } = {}) {
+  await login(user);
+  try {
+    await db.query("select set_online_card($1,$2)", [restaurant, enabled]);
+  } finally {
+    await root();
+  }
+}
+const refuse = async (order, id = null) => (await server("select refuse_order_payment($1,$2) as r", [order, id])).r;
+const restart = async (order, id, method) => (await server("select restart_order_payment($1,$2,$3) as r", [order, id, method])).r;
+// A card order whose payment page is already on the customer's screen.
+async function cardCharged(over) {
+  const order = await place(byCard(over));
+  const id = `ORDCARD${++serial}`;
+  assert.equal(await record(order.id, id, PAGE + id), "pendente");
+  return { ...order, charge: id };
+}
+
+await ok("the owner turns the card on; the menu offers it only with a working connection on Profissional", async () => {
+  const offered = async (restaurant = a) => {
+    await anon();
+    return (await one("select restaurant_card_enabled($1) as r", [restaurant])).r;
+  };
+  assert.equal(await offered(), false, "off until the owner says so");
+  await rejects(() => place(byCard()), "INVALID_PAYMENT");
+  for (const user of [staff, stranger]) await rejects(() => setCard(true, { user }), "FORBIDDEN");
+  await setCard(true);
+  assert.equal(await offered(), true);
+  await login(staff);
+  assert.equal((await one("select payment_status($1) as r", [a])).r.card, true);
+  // Another restaurant of the same account decides for itself.
+  assert.equal(await offered(b), false);
+  await rejects(() => place(byCard(), { restaurant: b }), "INVALID_PAYMENT");
+  await plan(a, "essencial");
+  assert.equal(await offered(), false);
+  await rejects(() => place(byCard()), "INVALID_PAYMENT");
+  await plan(a, "profissional");
+  await root();
+  await db.query("update payment_connections set broken_at=now() where restaurant_id=$1", [a]);
+  assert.equal(await offered(), false);
+  await rejects(() => place(byCard()), "INVALID_PAYMENT");
+  await connect(a, "111", "r5");
+  assert.equal(await offered(), true, "connecting again keeps the owner's choice");
+  await setCard(false);
+  await rejects(() => place(byCard()), "INVALID_PAYMENT");
+  assert.equal((await place()).pix_auto, true, "Pix does not depend on it");
+  await setCard(true);
+  // Without a connection there is nothing to turn on; a table never pays on the menu.
+  await db.query("update restaurant_members set role='owner' where restaurant_id=$1 and user_id=$2", [b, owner]);
+  await db.query("begin");
+  await db.query("delete from payment_connections where restaurant_id=$1", [b]);
+  await db.query("select set_config('request.jwt.claim.sub',$1,true)", [owner]);
+  await rejects(() => db.query("select set_online_card($1,true)", [b]), "NOT_FOUND");
+  await db.query("rollback");
+  const dineIn = await place({ ...byCard(), fulfillment: undefined, table_id: table });
+  assert.deepEqual([dineIn.status, dineIn.pix_auto], ["recebido", false]);
+});
+
+await ok("a card order waits for its payment, and the e-mail stays on the server until it ends", async () => {
+  for (const payer_email of [undefined, "", "sem-arroba", "nome@dominio", "com espaco@exemplo.com", "x".repeat(120) + "@exemplo.com"])
+    await rejects(() => place(byCard({ payer_email })), "INVALID_CUSTOMER");
+  const order = await place(byCard({ payer_email: " cliente@exemplo.com.br " }));
+  assert.deepEqual([order.status, order.pix_auto], ["aguardando_pagamento", true]);
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);
+  assert.equal((await payment(order.id)).payer_email, "cliente@exemplo.com.br");
+  const [claimed] = await claim({ order: order.id });
+  assert.deepEqual(claimed.card, {
+    email: "cliente@exemplo.com.br",
+    name: "Cliente Teste",
+    phone: "11988887777",
+    restaurant: "Casa A",
+    slug: "pag-a",
+  });
+  await close(order.id);
+  assert.equal((await payment(order.id)).payer_email, null);
+  // A Pix order never keeps one, whatever was sent.
+  const pix = await place({ payer_email: "cliente@exemplo.com.br" });
+  assert.equal((await payment(pix.id)).payer_email, null);
+  assert.equal((await claim({ order: pix.id }))[0].card, null);
+  await close(pix.id);
+});
+
+await ok("paid by card: confirmed once, and cancelling gives the money back", async () => {
+  const order = await cardCharged();
+  assert.equal(await settle(order.id, order.charge), "confirmado");
+  assert.equal(await settle(order.id, order.charge), "repetido");
+  assert.deepEqual(await state(order.id), ["recebido", "pago"]);
+  assert.equal((await payment(order.id)).payer_email, null);
+  await advance(staff, order.id, "recebido", "cancelado", "Acabou o gás");
+  assert.deepEqual(await state(order.id), ["cancelado", "devolver"]);
+  assert.equal(await refunded(order.id, true), "devolvido");
+});
+
+await ok("a refused card leaves the order standing until the customer pays or the time ends", async () => {
+  const order = await cardCharged();
+  assert.equal(await refuse(order.id, "ORDoutra"), "pendente", "another charge says nothing about this one");
+  assert.equal(await refuse(order.id, order.charge), "recusado");
+  assert.equal(await refuse(order.id, order.charge), "recusado");
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "recusado"]);
+  assert.equal((await server("select payments_open($1) as r", [a])).r, true, "the account is still needed");
+  assert.equal((await claim({ order: order.id }))[0].pix_state, "recusado", "still looked after");
+  assert.equal(await settle(order.id, order.charge), "confirmado", "the provider has the last word");
+  assert.equal(await refuse(order.id, order.charge), "pago");
+
+  const late = await cardCharged();
+  await refuse(late.id, late.charge);
+  assert.equal(await close(late.id, "Pagamento com cartão não concluído em 30 minutos"), "cancelado");
+  assert.deepEqual(await state(late.id), ["cancelado", "cancelado"]);
+  assert.equal((await payment(late.id)).payer_email, null);
+
+  const dropped = await cardCharged();
+  await refuse(dropped.id, dropped.charge);
+  await advance(staff, dropped.id, "aguardando_pagamento", "cancelado", "Fechamos");
+  assert.deepEqual(await state(dropped.id), ["cancelado", "cancelar"]);
+  await close(dropped.id);
+
+  // The provider never opened the page: no charge at all.
+  const unopened = await place(byCard());
+  assert.equal(await refuse(unopened.id), "recusado");
+  assert.equal(await server("select use_manual_pix($1) as r", [unopened.id]).then((row) => row.r), false);
+  await close(unopened.id);
+
+  // A Pix has no other card to try, and an order the team confirmed is not waiting for one.
+  const pix = await charged();
+  assert.equal(await refuse(pix.id, pix.charge), "pendente");
+  await close(pix.id);
+  const byHand = await cardCharged();
+  await advance(staff, byHand.id, "aguardando_pagamento", "recebido");
+  assert.equal(await refuse(byHand.id, byHand.charge), "pendente");
+  await close(byHand.id);
+  assert.deepEqual(await state(byHand.id), ["recebido", "cancelado"]);
+});
+
+await ok("another card or Pix takes the place of the closed charge, within the same 30 minutes", async () => {
+  const order = await cardCharged();
+  const before = await payment(order.id);
+  assert.equal(await restart(order.id, "ORDoutra", "pix"), false, "only the charge that was closed");
+  assert.equal(await restart(order.id, order.charge, "cartao_online"), true);
+  const again = await payment(order.id);
+  assert.deepEqual(
+    [again.external_id, again.qr_code, again.past_ids, again.key_round, again.attempts, again.checked_at, again.lease_until, again.payer_email],
+    [null, null, [order.charge], before.key_round + 1, 0, null, null, "cliente@exemplo.com.br"],
+  );
+  assert.deepEqual(again.expires_at, before.expires_at);
+  assert.deepEqual(await state(order.id), ["aguardando_pagamento", "criando"]);
+  assert.equal(await restart(order.id, null, "pix"), false, "not while the new one is being created");
+
+  // A late notice about the charge left behind is recognized, with or without the order it carries.
+  for (const reference of [null, order.id]) {
+    const old = await find(order.charge, reference);
+    assert.deepEqual([old.order_id, old.past], [order.id, true]);
+  }
+  const fresh = await find("ORDsegunda", order.id);
+  assert.deepEqual([fresh.order_id, fresh.past, fresh.card.email], [order.id, false, "cliente@exemplo.com.br"]);
+  assert.equal(await record(order.id, "ORDsegunda", PAGE + "ORDsegunda"), "pendente");
+  await rejects(() => settle(order.id, order.charge), "NOT_FOUND");
+  assert.deepEqual([(await find("ORDsegunda")).past, (await find(order.charge)).past], [false, true]);
+
+  await refuse(order.id, "ORDsegunda");
+  assert.equal(await restart(order.id, "ORDsegunda", "pix"), true);
+  const pix = await payment(order.id);
+  assert.deepEqual([pix.past_ids, pix.payer_email], [[order.charge, "ORDsegunda"], null]);
+  assert.equal((await one("select payment_method from orders where id=$1", [order.id])).payment_method, "pix");
+  assert.equal((await claim({ order: order.id }))[0].card, null);
+  await record(order.id, "ORDterceira");
+  assert.equal(await restart(order.id, "ORDterceira", "cartao_online"), false, "from Pix there is no way back");
+  assert.equal(await settle(order.id, "ORDterceira"), "confirmado");
+  assert.deepEqual(await state(order.id), ["recebido", "pago"]);
+});
+
+await ok("a new try is refused when the order no longer waits, its time is over or it was tried too often", async () => {
+  await rejects(() => restart(crypto.randomUUID(), null, "pix"), "NOT_FOUND");
+  const order = await cardCharged();
+  for (const method of ["dinheiro", null]) await rejects(() => restart(order.id, order.charge, method), "INVALID_PAYMENT");
+  await db.query("update order_payments set expires_at=now()-interval '1 second' where order_id=$1", [order.id]);
+  assert.equal(await restart(order.id, order.charge, "pix"), false);
+  await db.query("update order_payments set expires_at=now()+interval '10 minutes',past_ids=array(select 'ORDold'||n from generate_series(1,10) n) where order_id=$1", [order.id]);
+  assert.equal(await restart(order.id, order.charge, "pix"), false);
+  await db.query("update order_payments set past_ids='{}' where order_id=$1", [order.id]);
+  await settle(order.id, order.charge);
+  assert.equal(await restart(order.id, order.charge, "pix"), false, "it was paid meanwhile");
+  const cancelled = await cardCharged();
+  await advance(staff, cancelled.id, "aguardando_pagamento", "cancelado", "Fechamos");
+  assert.equal(await restart(cancelled.id, cancelled.charge, "pix"), false);
+  await close(cancelled.id);
+  // Never opened: the customer may try again too.
+  const unopened = await place(byCard());
+  await refuse(unopened.id);
+  assert.equal(await restart(unopened.id, null, "cartao_online"), true);
+  assert.deepEqual((await payment(unopened.id)).past_ids, []);
+  await close(unopened.id);
+});
+
 await ok("the account cannot change or go away while a Pix is in progress", async () => {
   await root();
-  await db.query("update orders set pix_state='cancelado',status='cancelado' where pix_state in ('criando','pendente','cancelar','devolver')");
+  await db.query("update orders set pix_state='cancelado',status='cancelado' where pix_state in ('criando','pendente','recusado','cancelar','devolver')");
   const order = await charged();
   const disconnect = async (user) => {
     await login(user);
@@ -591,7 +792,7 @@ await ok("the account cannot change or go away while a Pix is in progress", asyn
 await ok("the migration can run again without losing anything", async () => {
   await root();
   const before = await one("select count(*)::int as n from order_payments");
-  await applyMigration(db, "030_pix_automatico.sql");
+  await applyMigration(db, "031_cartao_online.sql");
   assert.deepEqual(await one("select count(*)::int as n from order_payments"), before);
   await login(owner);
   await rejects(() => db.query("select * from order_payments"), "permission denied");

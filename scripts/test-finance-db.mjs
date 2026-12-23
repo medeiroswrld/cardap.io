@@ -136,6 +136,22 @@ await ok("cash_day groups methods, timezone boundaries, sums, fee, net", async (
   assert.equal(r.net_cents, 21500 - 405 + 1500);
   assert.equal(r.day, D);
 });
+await order({ kind: "retirada", method: "cartao_online", total: 10000, at: "2026-04-10T12:00:00-03:00" });
+await login(ownerA);
+await ok("card paid on the menu: a line of its own, with the machine's fee until it has one", async () => {
+  const day = () => rpc("cash_day", a, "2026-04-10");
+  const online = async () => Number((await rpc("get_payment_fees", a)).online_card_fee_percent);
+  const first = await day();
+  assert.deepEqual(first.methods, [{ method: "cartao_online", orders: 1, total_cents: 10000 }]);
+  assert.deepEqual([first.machine_fee_cents, await online()], [350, 3.5]);
+  await rpc("save_payment_fees", a, 3.5, 1, 4.98);
+  const own = await day();
+  assert.deepEqual([own.machine_fee_cents, own.net_cents, await online()], [498, 9502, 4.98]);
+  await rpc("save_payment_fees", a, 3.5, 1);
+  assert.equal(await online(), 4.98, "a screen without that field changes nothing in it");
+  await rejects(() => rpc("save_payment_fees", a, 3.5, 1, 15.01), "INVALID_INPUT");
+  await rejects(() => rpc("save_payment_fees", a, 3.5, 1, -1), "INVALID_INPUT");
+});
 await ok("cash_day empty day", async () => {
   const r = await rpc("cash_day", a, "2026-01-01");
   assert.equal(r.sold_cents, 0);
