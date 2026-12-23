@@ -324,7 +324,10 @@ const context = { params: Promise.resolve({ id: uuid(1), orderId: uuid(2) }) };
 function database(rows) {
   const from = (table) => {
     let columns = "";
-    const chain = { select: (list) => ((columns = list), chain), eq: () => chain, gt: () => chain, maybeSingle: async () => rows[table](columns), single: async () => rows[table](columns) };
+    const where = {};
+    const filter = (column, value) => ((where[column] = value), chain);
+    const read = async () => rows[table](columns, where);
+    const chain = { select: (list) => ((columns = list), chain), eq: filter, gt: filter, maybeSingle: read, single: read };
     return chain;
   };
   return { from };
@@ -345,15 +348,15 @@ const house = (over) =>
     ...over,
   });
 const guest = { "next/headers": { cookies: async () => ({ get: () => ({ value: "guest" }) }) } };
-const trackingRoute = (client) =>
+const trackingRoute = (client, asked = []) =>
   loader({
     ...guest,
     ...quiet,
     "@/lib/supabase/server": { serviceClient: () => client },
     "@/lib/billing-server": {},
-    "@/lib/payments/server": { syncPayment: async () => "ok" },
+    "@/lib/payments/server": { syncPayment: async (...input) => void asked.push(input) },
     "@/lib/marketplaces/process": {},
-    "@/lib/marketplaces/server": { afterResponse: () => {} },
+    "@/lib/marketplaces/server": { afterResponse: (work) => void work() },
   })("src/app/api/restaurants/[id]/orders/[orderId]/route.ts");
 
 test("a failed read never shows the fixed key on an order with its own QR", async () => {
@@ -427,8 +430,29 @@ test("the customer of a card order gets Mercado Pago's page while it can be used
   assert.ok((await GET(new Request("https://fomeplay.com.br/"), context)).status >= 500);
 });
 
+test("while a payment is open the customer's screen also moves it on, without waiting for the routine", async () => {
+  const asked = [];
+  let pix_state;
+  const { GET } = trackingRoute(
+    house({ orders: (columns) => found(columns === "pix_state" ? { pix_state } : byCard), order_payments: () => found(charged()) }),
+    asked,
+  );
+  const during = async (state) => {
+    asked.length = 0;
+    pix_state = state;
+    assert.equal((await GET(new Request("https://fomeplay.com.br/"), context)).status, 200);
+    return asked.map(([order, seconds]) => (assert.equal(order, uuid(2)), seconds));
+  };
+  // Sooner while there is nothing to pay with yet.
+  assert.deepEqual(await during("criando"), [5]);
+  for (const state of ["pendente", "recusado", "cancelar", "devolver"]) assert.deepEqual(await during(state), [15], state);
+  for (const state of ["manual", "pago", "divergente", "pago_cancelado", "cancelado", "devolvido", "devolucao_recusada", "resolvido", null])
+    assert.deepEqual(await during(state), [], String(state));
+});
+
 test("another card or Pix: only the customer of the order, and only what really changed", async () => {
   let row;
+  const owner = { restaurant_id: uuid(1), guest_session_id: "s" };
   let before = found({ id: "s" });
   let answers;
   const calls = [];
@@ -442,7 +466,8 @@ test("another card or Pix: only the customer of the order, and only what really 
         serviceClient: () =>
           house({
             guest_sessions: () => before,
-            orders: () => found(row),
+            // Only what the filters asked for, as the database does.
+            orders: (_columns, where) => found(row && Object.entries(owner).every(([column, value]) => (where[column] ?? value) === value) ? row : null),
             order_payments: () => found(row?.payment_method === "pix" ? charged({ qr_code: "QR-NOVO" }) : charged({ qr_code: `${PAGE}2`, external_id: "ORD2" })),
           }),
       },
@@ -497,7 +522,11 @@ test("another card or Pix: only the customer of the order, and only what really 
   before = found(null);
   assert.deepEqual(Object.values(await ask("pix")).slice(0, 2), [401, 0]);
   before = found({ id: "s" });
-  assert.deepEqual(Object.values(await ask("pix", { from: null })).slice(0, 2), [404, 0], "another customer's order");
+  assert.deepEqual(Object.values(await ask("pix", { from: null })).slice(0, 2), [404, 0]);
+  owner.guest_session_id = "another customer";
+  assert.deepEqual(Object.values(await ask("pix")).slice(0, 2), [404, 0]);
+  Object.assign(owner, { guest_session_id: "s", restaurant_id: uuid(9) });
+  assert.deepEqual(Object.values(await ask("pix")).slice(0, 2), [404, 0]);
 });
 
 test("the owner turns the card on and off; turning it off never depends on the plan", async () => {
