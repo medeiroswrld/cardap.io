@@ -1,6 +1,6 @@
 // Kitchen/counter ticket for thermal printers (58 mm or 80 mm), printed from
 // the browser. Pure functions: the component only opens the print dialog.
-import { fulfillmentLabel, paymentNames, paysFirst, type Fulfillment, type PaymentMethod } from "./order-flow";
+import { fulfillmentLabel, staffPaymentLabel, type Fulfillment, type PaymentMethod } from "./order-flow";
 import type { AddOn } from "./product-options";
 import { documentLabel, readOrderInfo } from "./marketplaces/info";
 
@@ -166,13 +166,10 @@ export function ticketHtml(
       );
   }
   parts.push(`<div class="row big"><span>TOTAL</span><span>${brl(order.total_cents)}</span></div>`);
-  const prepaidPix =
-    order.payment_method === "pix" &&
-    paysFirst({ order_status_events: order.order_status_events ?? [] });
   if (order.payment_method === "online") {
     parts.push(`<div class="strong">Pagamento: ${e(`Pago online no ${platform ?? "aplicativo"}`)}</div>`);
   } else if (order.payment_method) {
-    parts.push(`<div>Pagamento: ${e(prepaidPix ? "Pix (pago pelo cardápio)" : paymentNames[order.payment_method])}</div>`);
+    parts.push(`<div>Pagamento: ${e(staffPaymentLabel(order.payment_method, order.order_status_events))}</div>`);
     if (order.change_for_cents)
       parts.push(
         `<div class="strong">Troco para ${brl(order.change_for_cents)} (levar ${brl(order.change_for_cents - (info?.cashDueCents ?? order.total_cents))})</div>`,

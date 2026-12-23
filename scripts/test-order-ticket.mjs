@@ -73,6 +73,11 @@ test("prepaid Pix orders do not say Pix na hora", () => {
   );
   assert.ok(prepaid.includes("Pix (pago pelo cardápio)"));
   assert.ok(!prepaid.includes("Pix na hora"));
+  // Printed by hand before the payment, or after a cancellation for lack of payment.
+  const printed = (...statuses) =>
+    ticket.ticketHtml({ ...pixOrder, order_status_events: statuses.map((status) => ({ status })) }, "Casa", 80);
+  assert.ok(printed("aguardando_pagamento").includes("Pix (aguardando pagamento)"));
+  assert.ok(printed("aguardando_pagamento", "cancelado").includes("Pix (não pago)"));
 });
 
 test("ticket shows the coupon discount line and the items subtotal", () => {

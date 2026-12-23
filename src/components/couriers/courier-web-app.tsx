@@ -2,9 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { contactPhone } from "@/lib/phone";
-import { MAX_LOCATION_POINTS } from "@/lib/courier";
-import { paymentNames } from "@/lib/order-flow";
-import { money } from "@/lib/utils";
+import { chargeText, MAX_LOCATION_POINTS } from "@/lib/courier";
 
 // Tokens live here: never log them or put them in a URL.
 const STORAGE_KEY = "fomeplay:courier:v1";
@@ -338,8 +336,6 @@ function OrderCard({
   const reasonOk = reason.trim().length >= 3 && reason.trim().length <= 200;
   const needsCode = order.delivery_code_required === true;
   const codeOk = /^\d{4,8}$/.test(code);
-  const cashDue = order.cash_due_cents ?? order.total_cents;
-  const toBring = order.change_for_cents && order.change_for_cents > cashDue ? order.change_for_cents - cashDue : 0;
 
   return (
     <li className="flex flex-col gap-3 rounded-2xl border p-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
@@ -354,13 +350,7 @@ function OrderCard({
         </p>
       )}
       <p className="text-base font-semibold">
-        {order.payment_method === "dinheiro"
-          ? `Cobrar ${money(cashDue)} em dinheiro${order.change_for_cents ? ` (troco para ${money(order.change_for_cents)}${toBring ? `: levar ${money(toBring)}` : ""})` : ""}`
-          : order.pix_paid || order.payment_method === "pix"
-            ? "Pix: já pago"
-            : order.payment_method === "online"
-              ? "Pago online na plataforma: não cobrar"
-              : `Pagamento: ${(order.payment_method && (paymentNames as Record<string, string>)[order.payment_method]) || "no local"}`}
+        {chargeText(order)}
       </p>
       {order.delivery_notes && (
         <p className="rounded-lg p-3 text-base" style={{ background: "var(--soft)" }}>

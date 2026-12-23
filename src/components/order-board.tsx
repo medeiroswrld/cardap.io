@@ -5,8 +5,7 @@ import type { RealOrder } from "@/lib/connected-types";
 import {
   canCancel,
   fulfillmentLabel,
-  paymentNames,
-  paysFirst,
+  staffPaymentLabel,
   statusLabel,
   statusTone,
   type OrderStatus,
@@ -280,11 +279,9 @@ export function OrderBoard({
                   const paymentLabel =
                     order.payment_method === "online"
                       ? onlinePaymentLabel(channel ?? "ifood")
-                      : order.payment_method === "pix" && paysFirst(order)
-                        ? "Pix (pago pelo cardápio)"
-                        : order.payment_method
-                          ? paymentNames[order.payment_method]
-                          : "";
+                      : order.payment_method
+                        ? staffPaymentLabel(order.payment_method, order.order_status_events)
+                        : "";
                   const toBring = changeToBring(order.change_for_cents, info?.cashDueCents ?? order.total_cents);
                   return (
                     <article

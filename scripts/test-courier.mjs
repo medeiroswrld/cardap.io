@@ -178,3 +178,24 @@ test("bestEffort yields null and reports the error instead of throwing", async (
   assert.deepEqual(await c.bestEffort(async () => ({ ok: 1 }), () => seen.push("no")), { ok: 1 });
   assert.equal(seen.length, 1);
 });
+
+test("chargeText: a Pix order is only paid when the menu payment was confirmed", () => {
+  const o = (over = {}) => ({ payment_method: "pix", total_cents: 5400, change_for_cents: null, pix_paid: false, ...over });
+  const text = (over) => norm(c.chargeText(o(over)));
+  // The restaurant has no Pix key in the menu: the customer pays at the door.
+  assert.equal(text(), "Cobrar R$ 54,00 no Pix");
+  assert.equal(text({ pix_paid: true }), "Pix: já pago");
+  assert.equal(text({ payment_method: "cartao" }), "Cobrar R$ 54,00 na maquininha");
+  assert.equal(text({ payment_method: "dinheiro" }), "Cobrar R$ 54,00 em dinheiro");
+  assert.equal(
+    text({ payment_method: "dinheiro", change_for_cents: 10000 }),
+    "Cobrar R$ 54,00 em dinheiro (troco para R$ 100,00: levar R$ 46,00)",
+  );
+  // Platform cash can be less than the order total.
+  assert.equal(
+    text({ payment_method: "dinheiro", change_for_cents: 5000, cash_due_cents: 3000 }),
+    "Cobrar R$ 30,00 em dinheiro (troco para R$ 50,00: levar R$ 20,00)",
+  );
+  assert.equal(text({ payment_method: "online" }), "Pago online na plataforma: não cobrar");
+  assert.equal(text({ payment_method: null }), "Pagamento: no local");
+});

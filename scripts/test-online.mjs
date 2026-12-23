@@ -82,8 +82,22 @@ test("WhatsApp text says Pix was paid through the menu for prepaid orders", () =
     items: [{ quantity: 1, product_name: "Burger" }], restaurantName: "Casa X",
   };
   const text = (o) => new URL(online.whatsappConfirmationLink(o)).searchParams.get("text");
+  const events = (...statuses) => ({ ...base, order_status_events: statuses.map((status) => ({ status })) });
   assert.match(text(base), /Pix na hora/);
-  assert.match(text({ ...base, order_status_events: [{ status: "aguardando_pagamento" }] }), /Pix \(pago pelo cardápio\)/);
+  assert.match(text(events("aguardando_pagamento", "recebido")), /Pix \(pago pelo cardápio\)/);
+  assert.doesNotMatch(text(events("aguardando_pagamento")), /pago pelo cardápio/);
+});
+
+test("the team only reads that Pix was paid after the payment was confirmed", () => {
+  const label = (...statuses) => flow.staffPaymentLabel("pix", statuses.map((status) => ({ status })));
+  assert.equal(label("recebido", "em_preparo"), "Pix na hora");
+  assert.equal(label("aguardando_pagamento"), "Pix (aguardando pagamento)");
+  assert.equal(label("aguardando_pagamento", "recebido", "em_preparo"), "Pix (pago pelo cardápio)");
+  assert.equal(label("aguardando_pagamento", "cancelado"), "Pix (não pago)");
+  // Cancelled after paying: the money came in and may have to go back.
+  assert.equal(label("aguardando_pagamento", "recebido", "cancelado"), "Pix (pago pelo cardápio)");
+  assert.equal(flow.staffPaymentLabel("dinheiro"), "Dinheiro");
+  assert.equal(flow.staffPaymentLabel("cartao", [{ status: "recebido" }]), "Cartão na maquininha");
 });
 
 test("WhatsApp link lists the coupon discount only when the order has one", () => {

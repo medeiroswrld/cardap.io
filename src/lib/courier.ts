@@ -39,6 +39,26 @@ export type CourierAlert = { kind: "atrasado" | "sem_sinal" | "problema"; courie
 
 const NO_SIGNAL_MS = 3 * 60 * 1000;
 
+// What the courier does about the payment at the door. pix_paid (courier_me) is true only for an
+// order paid in advance through the menu; any other Pix order is charged on delivery.
+export function chargeText(order: {
+  payment_method: string | null;
+  total_cents: number;
+  change_for_cents: number | null;
+  pix_paid: boolean;
+  cash_due_cents?: number | null;
+}): string {
+  if (order.payment_method === "online") return "Pago online na plataforma: não cobrar";
+  if (order.payment_method === "pix")
+    return order.pix_paid ? "Pix: já pago" : `Cobrar ${money(order.total_cents)} no Pix`;
+  if (order.payment_method === "cartao") return `Cobrar ${money(order.total_cents)} na maquininha`;
+  if (order.payment_method !== "dinheiro") return "Pagamento: no local";
+  const due = order.cash_due_cents ?? order.total_cents;
+  const change = order.change_for_cents;
+  const bring = change && change > due ? `: levar ${money(change - due)}` : "";
+  return `Cobrar ${money(due)} em dinheiro${change ? ` (troco para ${money(change)}${bring})` : ""}`;
+}
+
 // "Chega até": created_at + the order's estimate.
 export function expectedBy(order: Pick<LiveOrder, "created_at" | "estimate_minutes">): Date | null {
   if (order.estimate_minutes == null) return null;
