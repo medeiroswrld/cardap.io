@@ -55,6 +55,12 @@ Valem todas as do Pix automático (spec S). A mais, para o cartão:
 
 Uma parcela só. Boleto, Pix e crédito do Mercado Pago ficam fora da página do cartão.
 
+Casos raros que ficam como estão:
+
+- Uma cobrança deixada para trás aparece paga e o Mercado Pago recusa a devolução: cada aviso repetido por ele tenta de novo e o erro fica no log, mas a equipe não é avisada no quadro.
+- Um Pix que o Mercado Pago aceita sem mandar o código e depois falha: o pedido é cancelado na hora, mesmo com prazo sobrando (já era assim na spec S).
+- Um aviso antigo aplicado logo depois dos 30 minutos pode cancelar o pedido com a página nova ainda aberta: se ela for paga, o dinheiro a devolver aparece no quadro.
+
 ## Dados
 
 - Ao Mercado Pago vão: número e valor do pedido, e-mail, nome e telefone do cliente (nome e telefone ajudam a aprovar) e o nome do restaurante para a fatura. Endereço e itens não vão.
