@@ -715,6 +715,7 @@ export function OrderBoard({
                           )}
                           {autoPix && (
                             <Button
+                              variant="outline"
                               disabled={busy || !!acting}
                               aria-label={`Conferir o Pix do pedido #${order.number}`}
                               onClick={() => checkPix(order)}
