@@ -700,6 +700,7 @@ await ok("a refused card leaves the order standing until the customer pays or th
   assert.equal(await refuse(byHand.id, byHand.charge), "pendente");
   await close(byHand.id);
   assert.deepEqual(await state(byHand.id), ["recebido", "cancelado"]);
+  assert.equal((await payment(byHand.id)).payer_email, null);
 });
 
 await ok("another card or Pix takes the place of the closed charge, within the same 30 minutes", async () => {
