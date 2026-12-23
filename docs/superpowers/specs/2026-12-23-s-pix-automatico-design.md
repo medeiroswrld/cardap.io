@@ -1,6 +1,6 @@
-# S — Pix que confirma sozinho (Mercado Pago)
+# S — Pix que confirma sozinho
 
-Data: 23/12/2026 · Branch: `melhorias/pix-automatico` · **Aguardando aprovação do usuário**
+Data: 23/12/2026 · Branch: `melhorias/pix-automatico` · **Aprovado pelo usuário em 23/12/2026**
 
 ## Por que
 
@@ -10,6 +10,7 @@ Hoje o Pix pelo cardápio usa a chave fixa do restaurante. O cliente paga, manda
 
 - **19/12/2026:** fazer depois do iFood. Cada restaurante liga a própria conta, cada pedido gera um QR com o valor certo e o aviso do provedor tira o pedido de "Aguardando pagamento" sem clique.
 - **23/12/2026:** estudar os provedores, mostrar um desenho curto e só programar depois do OK.
+- **23/12/2026 (aprovação):** "Pode construir. Na verdade, tem que ter mais opção além do Mercado Pago, né? [...] às vezes usa o próprio banco, tipo no Nubank. Daí não tem muito o que fazer, a não ser que a gente coloque o Open Finance". Ou seja: construir com o Mercado Pago agora, com uma base que aceite outro provedor, e tratar "receber direto no meu banco" como a segunda opção.
 
 ## Provedores comparados
 
@@ -21,6 +22,31 @@ Hoje o Pix pelo cardápio usa a chave fixa do restaurante. O cliente paga, manda
 | Asaas | R$ 2,15 fixos | R$ 2,15 | Copia a chave de API, que o Asaas manda não entregar a terceiros | Nenhuma exigência encontrada | Token fixo no cabeçalho |
 
 O dinheiro cai direto na conta do restaurante e a taxa sai dela. O Fome Play não cobra nem recebe nada. A taxa do Mercado Pago veio da busca nas páginas dele (a leitura direta foi recusada); a da conta de cada restaurante aparece em "Seu negócio → Custos".
+
+## Mais de uma opção de recebimento
+
+| Opção | Quem confirma | Para quem | Situação |
+|---|---|---|---|
+| Mercado Pago | O sistema | Quem tem ou abre uma conta no Mercado Pago (dá para transferir para o Nubank depois) | Nesta entrega |
+| Chave Pix de qualquer banco | O restaurante, à mão | Nubank, Itaú, Caixa, qualquer um | Já existe e continua |
+| Direto no banco do restaurante, por Open Finance | O sistema | Nubank e outros bancos, sem conta nova | Segunda etapa: depende de preço e contrato |
+
+Não encontrei API oficial do Nubank para um sistema receber e confirmar Pix (pesquisa de 23/12/2026, sem confirmação do Nubank). O caminho para qualquer banco é o Open Finance, no modo **iniciação de pagamento**: o cliente escolhe o banco dele, informa o CPF, aprova no app do banco e o dinheiro cai direto na conta do restaurante; o provedor avisa o Fome Play.
+
+> **Correção.** Em 19/12 o Open Finance foi descartado olhando só o modo de leitura de extrato, que atrasa até um dia. A iniciação de pagamento é outro modo e serve para o checkout.
+
+O que muda em relação ao QR: o cliente tem mais passos (banco, CPF, aprovação) e quem contrata e paga o provedor é o Fome Play, não o restaurante.
+
+| Provedor | Recebe em qualquer banco | Preço | Observação |
+|---|---|---|---|
+| **Efí (primeira a consultar)** | Sim, por chave Pix ou conta | Não publicado para Open Finance | Contratação pelo site, ambiente de teste aberto, tem devolução na API |
+| Pluggy | Sim, por agência e conta | A partir de R$ 500 por mês | Aviso assinado; pagamentos liberados pelo comercial |
+| Iniciador | Sim, segundo o site | Sob consulta | Documentação fechada |
+| Belvo | Sim, por chave Pix | R$ 1.500 por mês | O plano inicial exclui o nosso segmento |
+
+**Perguntar à Efí antes de construir:** (1) quanto custa um pagamento por Open Finance; (2) se uma conta só do Fome Play pode iniciar pagamentos para contas de muitos restaurantes em outros bancos; (3) se a devolução funciona quando o dinheiro foi para outro banco.
+
+A base desta entrega já guarda qual provedor cada restaurante usa e isola tudo o que é do Mercado Pago num módulo. O segundo provedor entra com um módulo novo, a tela de escolha do banco e uma coluna para o endereço de aprovação; confirmação, prazo, cancelamento, devolução e painel são os mesmos.
 
 ## Como funciona
 
@@ -51,9 +77,10 @@ O dinheiro cai direto na conta do restaurante e a taxa sai dela. O Fome Play nã
 
 ## Por dentro
 
-- **Migração 030 (aplicada à mão):** conexão por restaurante (tokens lacrados, só o servidor lê), pagamento por pedido (código no provedor, valor, prazo, situação) e avisos recebidos, para não processar duas vezes. `place_guest_order` e `restaurant_pix_enabled` passam a considerar a conexão. Nenhum dado bancário ou CPF de quem paga é guardado.
-- **Conexão:** OAuth com `state` de uso único e PKCE, amarrado ao dono logado. Tokens lacrados como os do iFood (`secret-box.ts`), com chave derivada do segredo do app. Renovação por uma rotina diária na Vercel, como a que já existe.
+- **Migração 030 (aplicada à mão):** conexão por restaurante (provedor, conta e tokens lacrados, só o servidor lê) e cobrança por pedido (código no provedor, valor, prazo). A situação do Pix fica numa coluna do pedido (`orders.pix_state`), que é o que o painel lê. `place_guest_order` e `restaurant_pix_enabled` passam a considerar a conexão. Nenhum dado bancário ou CPF de quem paga é guardado. Avisos recebidos não são guardados: confirmar duas vezes não muda nada, porque a função do banco só confirma uma vez.
+- **Conexão:** OAuth com `state` de uso único e PKCE, amarrado ao dono logado. Tokens lacrados como os do iFood (`secret-box.ts`), com chave derivada do segredo do app. Renovação 30 dias antes de vencer (o token dura 180), pela rotina de 1 minuto que já existe. Restaurantes com a mesma conta do Mercado Pago dividem o token.
 - **Cobrança:** o pedido nasce no banco e a cobrança é criada em seguida, com o valor do banco e o id do pedido como chave de repetição, para uma nova tentativa nunca gerar dois QR.
+- **Rotina de conferência:** a rotina de 1 minuto, o painel aberto e a tela do cliente conferem as cobranças em aberto, vencem as de 30 minutos e repetem cancelamento ou devolução que falhou. Cancelar o pedido marca a cobrança dentro do banco, então nada se perde se o servidor cair no meio.
 - **Confirmação:** o aviso só diz "olhe este pagamento". O servidor confere a assinatura, consulta o Mercado Pago com a conta do restaurante, compara valor e pedido, e só então chama uma função do banco que trava a linha e confirma apenas a partir de `aguardando_pagamento`. Assinatura inválida recebe 401 e não muda nada.
 - **Clientes e cupons:** pedido ainda não pago deixa de contar em total gasto, número de pedidos e uso de cupom (hoje conta).
 - **Plano:** Profissional, como o iFood. O Pix com chave fixa continua em todos.
@@ -63,11 +90,13 @@ O dinheiro cai direto na conta do restaurante e a taxa sai dela. O Fome Play nã
 
 Cartão online, Pix gerado pelo entregador na porta, devolução parcial, pedidos de mesa e comissão do Fome Play por pedido (a API nova não tem esse campo; a antiga tem).
 
-## A confirmar no ambiente de teste, antes do resto
+## A confirmar no ambiente de teste, antes de ligar o primeiro restaurante
 
 1. A API de Orders aceita a conta conectada do restaurante. Se não aceitar, uso a de Payments, com as mesmas telas e tabelas.
-2. O aviso de uma conta conectada chega na URL do Fome Play. A documentação não diz com todas as letras; a consulta direta cobre se não chegar.
+2. O aviso de uma conta conectada chega na URL do Fome Play. A documentação não diz com todas as letras; a rotina de conferência cobre se não chegar.
 3. O Mercado Pago exige o e-mail de quem paga, e o cardápio não pede e-mail. A ideia é mandar um endereço técnico do Fome Play. Se ele recusar, a finalização pede o e-mail só de quem escolher esse Pix.
+
+O teste roda com um restaurante de teste marcado na Vercel (`MERCADOPAGO_TEST_RESTAURANT`): só ele liga em modo de teste, com Pix de mentira que o próprio Mercado Pago aprova. Os outros são sempre reais.
 
 ## O que só o usuário faz
 
@@ -86,4 +115,4 @@ Cartão online, Pix gerado pelo entregador na porta, devolução parcial, pedido
 
 ## Fontes
 
-Mercado Pago: [Pix](https://www.mercadopago.com.br/developers/en/docs/checkout-api-orders/payment-integration/websites/pix), [autorização](https://www.mercadopago.com.br/developers/en/docs/security/oauth/creation), [cancelar e devolver](https://www.mercadopago.com.br/developers/en/docs/checkout-api-orders/payment-management/refunds-cancellations), [ir para produção](https://www.mercadopago.com.br/developers/pt/docs/checkout-api-orders/go-to-production), [validação do aviso no SDK oficial](https://github.com/mercadopago/sdk-nodejs/blob/master/docs/webhooks.md), [taxas](https://www.mercadopago.com.br/ferramentas-para-vender/aceitar-pix). Efí: [tarifas](https://sejaefi.com.br/tarifas), [aviso](https://dev.efipay.com.br/docs/api-pix/webhooks). PagBank: [taxas](https://pagbank.com.br/para-seu-negocio/online/checkout), [homologação](https://developer.pagbank.com.br/docs/solicitar-homologacao.md). Asaas: [Pix](https://www.asaas.com/pix-asaas), [chaves de API](https://docs.asaas.com/docs/chaves-de-api.md).
+Mercado Pago: [Pix](https://www.mercadopago.com.br/developers/en/docs/checkout-api-orders/payment-integration/websites/pix), [autorização](https://www.mercadopago.com.br/developers/en/docs/security/oauth/creation), [cancelar e devolver](https://www.mercadopago.com.br/developers/en/docs/checkout-api-orders/payment-management/refunds-cancellations), [ir para produção](https://www.mercadopago.com.br/developers/pt/docs/checkout-api-orders/go-to-production), [validação do aviso no SDK oficial](https://github.com/mercadopago/sdk-nodejs/blob/master/docs/webhooks.md), [taxas](https://www.mercadopago.com.br/ferramentas-para-vender/aceitar-pix). Efí: [tarifas](https://sejaefi.com.br/tarifas), [aviso](https://dev.efipay.com.br/docs/api-pix/webhooks). PagBank: [taxas](https://pagbank.com.br/para-seu-negocio/online/checkout), [homologação](https://developer.pagbank.com.br/docs/solicitar-homologacao.md). Open Finance: [Efí](https://sejaefi.com.br/open-finance), [API da Efí](https://dev.efipay.com.br/docs/api-open-finance/pagamentos-imediatos), [Pluggy](https://www.pluggy.ai/precos), [Belvo](https://belvo.com/pt-br/planos-precos/), [Iniciador](https://www.iniciador.com.br/produtos/pague-com-seu-banco). Asaas: [Pix](https://www.asaas.com/pix-asaas), [chaves de API](https://docs.asaas.com/docs/chaves-de-api.md).
