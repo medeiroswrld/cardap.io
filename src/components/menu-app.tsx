@@ -55,12 +55,21 @@ import {
   FulfillmentFields,
   FulfillmentTotals,
   MinimumNotice,
+  TableOnlyNotice,
 } from "./fulfillment-fields";
 import type { Product } from "@/lib/types";
 import { BagOffers, useBagOffers } from "./bag-offers";
 import { CouponField, useCoupon } from "./coupon-field";
 import { isCouponRefreshCode } from "@/lib/coupons";
-import { apiErrorCode } from "@/lib/client-api";
+import { apiErrorCode, apiErrorMessages } from "@/lib/client-api";
+import {
+  menuProducts,
+  rememberTable,
+  rememberedTable,
+  tableNumber,
+  tableOnlyNames,
+  withoutTableOnly,
+} from "@/lib/table-only";
 import { captureCampaignParams } from "@/lib/campaign-params";
 const categoryIcons: Record<string, typeof Hamburger> = {
   burger: Hamburger,
@@ -68,7 +77,8 @@ const categoryIcons: Record<string, typeof Hamburger> = {
   drink: GlassWater,
   dessert: IceCreamBowl,
 };
-export function MenuApp() {
+/** linkTable: the table of the QR code, so that the page already comes with its menu. */
+export function MenuApp({ linkTable = null }: { linkTable?: number | null }) {
   const { state, ready, add, notify, mode, slug, online } = useDemo();
   useMenuTheme(state.settings.theme);
   const rawCover = state.settings.theme?.cover_url;
@@ -89,8 +99,8 @@ export function MenuApp() {
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [newsOpen, setNewsOpen] = useState(false);
-  const [table, setTable] = useState(mode === "demo" ? 4 : 1);
-  const [hasTable, setHasTable] = useState(false);
+  const [table, setTable] = useState(linkTable ?? (mode === "demo" ? 4 : 1));
+  const [hasTable, setHasTable] = useState(linkTable !== null);
   // The list is costly to lay out the first time (text and images of every
   // dish). While the reels are open it is built once in the background,
   // invisible ("warming"), then parked with content-visibility so it costs
@@ -129,28 +139,39 @@ export function MenuApp() {
     // Campaign links: keep ?cupom=/?origem= for the session and clean the URL.
     if (mode === "connected") captureCampaignParams(slug);
     queueMicrotask(() => {
-      const value = Number(
-        new URLSearchParams(window.location.search).get("mesa"),
-      );
-      if (value > 0 && Number.isInteger(value)) {
-        setTable(value);
+      const known =
+        tableNumber(new URLSearchParams(window.location.search).get("mesa")) ??
+        (mode === "connected" ? rememberedTable(slug) : null);
+      if (known !== null) {
+        setTable(known);
         setHasTable(true);
+        rememberTable(slug, known);
       }
     });
   }, [mode, slug]);
+  // Came by the QR code of a table, picked one, or the restaurant only serves tables. Everybody else is
+  // ordering for pickup or delivery, and does not see what is only served at the table.
+  const atTable = hasTable || !online;
+  const products = useMemo(() => menuProducts(state.products, atTable), [state.products, atTable]);
+  // Null: "Não estou na mesa".
+  const sitAt = (number: number | null) => {
+    setHasTable(number !== null);
+    if (number !== null) setTable(number);
+    rememberTable(slug, number);
+  };
   const categories = state.categories.filter(
     (c) =>
       c.visible &&
-      state.products.some((p) => p.categoryId === c.id && p.published),
+      products.some((p) => p.categoryId === c.id && p.published),
   );
   const thumbs = useMemo(
     () =>
       new Map(
-        state.categories.map((c) => [c.id, categoryThumb(state.products, c.id)] as const),
+        state.categories.map((c) => [c.id, categoryThumb(products, c.id)] as const),
       ),
-    [state.categories, state.products],
+    [state.categories, products],
   );
-  const items = state.products.filter(
+  const items = products.filter(
     (p) =>
       p.published &&
       categories.some((c) => c.id === p.categoryId) &&
@@ -163,7 +184,7 @@ export function MenuApp() {
   const total = state.bag.reduce((sum, i) => sum + i.quantity * i.price, 0);
   const closedMessage =
     state.settings.closedMessage ?? "Estamos com os pedidos pausados.";
-  const videoItems = state.products.filter(
+  const videoItems = products.filter(
     (p) =>
       p.published && p.video && categories.some((c) => c.id === p.categoryId),
   );
@@ -242,7 +263,7 @@ export function MenuApp() {
           {!hasOwnStyle(state.settings.theme) && <ModeToggle compact />}
           <button className="table-pill" onClick={() => setInfoOpen(true)}>
             <MapPin size={16} />
-            <span>Mesa {String(table).padStart(2, "0")}</span>
+            <span>{atTable ? `Mesa ${String(table).padStart(2, "0")}` : "Na mesa?"}</span>
             <ChevronDown size={14} />
           </button>
           <button
@@ -465,20 +486,22 @@ export function MenuApp() {
             </div>
           </section>
           <aside className="bag-aside">
-            <Bag onCheckout={() => setCheckoutOpen(true)} />
+            <Bag atTable={atTable} onCheckout={() => setCheckoutOpen(true)} />
             <div className="payment-note">
               <Check size={16} />
               <span>Peça por aqui. Pague no local.</span>
             </div>
-            <div className="table-service">
-              <Utensils size={17} />
-              <div>
-                <strong>
-                  Você está na mesa {String(table).padStart(2, "0")}
-                </strong>
-                <p>A gente leva o pedido até você.</p>
+            {atTable && (
+              <div className="table-service">
+                <Utensils size={17} />
+                <div>
+                  <strong>
+                    Você está na mesa {String(table).padStart(2, "0")}
+                  </strong>
+                  <p>A gente leva o pedido até você.</p>
+                </div>
               </div>
-            </div>
+            )}
           </aside>
         </div>
       </main>
@@ -515,7 +538,7 @@ export function MenuApp() {
           name={state.settings.name}
           demo={mode === "demo"}
           count={count}
-          table={table}
+          table={atTable ? table : 0}
           accepting={state.settings.accepting}
           closedMessage={closedMessage}
           startId={reelsStart}
@@ -551,6 +574,7 @@ export function MenuApp() {
       <Modal open={bagOpen} onOpenChange={setBagOpen} title="Sua sacola">
         <Bag
           inModal
+          atTable={atTable}
           onCheckout={() => {
             setBagOpen(false);
             setCheckoutOpen(true);
@@ -567,7 +591,7 @@ export function MenuApp() {
             : "Confira seus dados. O pagamento é feito no local."
         }
       >
-        <Checkout table={table} hasTable={hasTable} />
+        <Checkout table={table} hasTable={hasTable} onSit={sitAt} />
       </Modal>
       <Modal
         open={!!selected}
@@ -619,9 +643,10 @@ export function MenuApp() {
         <label className="form-label">
           Sua mesa
           <select
-            value={table}
-            onChange={(e) => setTable(Number(e.target.value))}
+            value={atTable ? table : ""}
+            onChange={(e) => sitAt(tableNumber(e.target.value))}
           >
+            {online && <option value="">{atTable ? "Não estou na mesa" : "Escolha sua mesa"}</option>}
             {Array.from({ length: state.settings.tables }, (_, i) => (
               <option key={i} value={i + 1}>
                 Mesa {String(i + 1).padStart(2, "0")}
@@ -668,15 +693,17 @@ let upsellPromptShown = false;
 
 export function Bag({
   onCheckout,
+  atTable,
   inModal = false,
 }: {
   onCheckout: () => void;
+  atTable: boolean;
   inModal?: boolean;
 }) {
   const { state, update, notify, ready } = useDemo();
   const count = state.bag.reduce((s, i) => s + i.quantity, 0);
   const total = state.bag.reduce((s, i) => s + i.quantity * i.price, 0);
-  const offers = useBagOffers();
+  const offers = useBagOffers(atTable);
   const [prompting, setPrompting] = useState(false);
   const showPrompt = prompting && count > 0;
   const change = (index: number, delta: number) => {
@@ -972,9 +999,18 @@ function ProductDetail({
     </div>
   );
 }
-function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
+function Checkout({
+  table,
+  hasTable,
+  onSit,
+}: {
+  table: number;
+  hasTable: boolean;
+  /** The table picked here counts for the menu too. */
+  onSit: (table: number) => void;
+}) {
   const router = useRouter();
-  const { state, checkout, mode, slug, online, restaurantId } = useDemo();
+  const { state, update, checkout, mode, slug, online, restaurantId } = useDemo();
   // The customer picks Mesa, Retirada or Entrega; a catalog refresh never
   // switches the choice by itself. A QR code link (?mesa=) starts on Mesa.
   const canTable = state.settings.tables > 0;
@@ -990,10 +1026,22 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
     if (reconciled !== draft) setDraft(reconciled);
   }
   const onlineGone = !onTable && !online;
+  const tableOnly = useOnline ? tableOnlyNames(state.bag, state.products) : [];
+  const removeTableOnly = () => {
+    try {
+      update((s) => ({ ...s, bag: withoutTableOnly(s.bag, s.products) }));
+      setError("");
+    } catch {
+      setError("Não foi possível atualizar a sacola. Tente novamente.");
+    }
+  };
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
-  // Without a QR code the customer picks the table on purpose (no silent "Mesa 01").
-  const [chosenTable, setChosenTable] = useState(() => (hasTable || !online ? table : 0));
+  // Without a QR code, or with one of a table that is gone, the customer picks the table on purpose (no
+  // silent "Mesa 01").
+  const [chosenTable, setChosenTable] = useState(() =>
+    (hasTable || !online) && table <= state.settings.tables ? table : 0,
+  );
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1014,7 +1062,10 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
       <select
         required
         value={chosenTable || ""}
-        onChange={(e) => setChosenTable(Number(e.target.value))}
+        onChange={(e) => {
+          setChosenTable(Number(e.target.value));
+          onSit(Number(e.target.value));
+        }}
       >
         {!chosenTable && <option value="">Escolha sua mesa</option>}
         {Array.from({ length: state.settings.tables }, (_, i) => (
@@ -1046,6 +1097,7 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
               );
             const unavailable = unavailableModeMessage(draft, online);
             if (unavailable) throw new Error(unavailable);
+            if (tableOnly.length > 0) throw new Error(apiErrorMessages.TABLE_ONLY);
             if (
               draft.fulfillment === "entrega" &&
               missingForMinimum(total, online.minimum) > 0
@@ -1148,6 +1200,12 @@ function Checkout({ table, hasTable }: { table: number; hasTable: boolean }) {
           draft={draft}
           onChange={setDraft}
           table={canTable ? { chosen: onTable, onChoose: setOnTable } : undefined}
+          notice={
+            <TableOnlyNotice
+              names={tableOnly}
+              onRemove={withoutTableOnly(state.bag, state.products).length > 0 ? removeTableOnly : undefined}
+            />
+          }
         />
       )}
       {onTable && online && tableSelect}

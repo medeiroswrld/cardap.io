@@ -34,6 +34,7 @@ export function BagSuggestionsSettings({ data, save, busy }: { data: Workspace; 
               onChange={() => toggle(p.id)}
             />
             {p.name} · {money(p.price_cents)}
+            {p.table_only && " · só na mesa"}
           </label>
         ))}
       </fieldset>

@@ -81,6 +81,8 @@ export type ProductRow = {
   photo_url: string | null;
   published: boolean;
   available: boolean;
+  /** Only in orders for a table. Absent before migration 032. */
+  table_only?: boolean;
   archived: boolean;
   position: number;
 };
@@ -322,6 +324,7 @@ export function catalogState(catalog: Catalog): {
           : undefined,
         published: p.published,
         available: p.available,
+        tableOnly: p.table_only === true,
       };
     }),
     categories: catalog.categories.map((c, i) => ({

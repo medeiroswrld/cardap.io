@@ -397,6 +397,16 @@ button:hover:not(:disabled) {
   gap: 30px;
   border-bottom: 1px solid var(--border);
 }
+/* On a narrow phone the buttons shrink first; then the name, which ends in "…". The logo never does. */
+.customer-header .header-actions {
+  flex-shrink: 99;
+}
+.customer-header .brand {
+  min-width: 0;
+}
+.customer-header .brand > :first-child {
+  flex: none;
+}
 .brand {
   display: flex;
   align-items: center;

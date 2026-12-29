@@ -26,6 +26,8 @@ const product = z.object({
   photo_url: z.url().nullable(),
   published: z.boolean(),
   available: z.boolean(),
+  // The screen only sends it once migration 032 is there.
+  table_only: z.boolean().optional(),
   position: z.number().int().min(0).max(10000),
 });
 const financeDate = z
@@ -257,6 +259,8 @@ async function handlePOST(
         .eq("restaurant_id", id)
         .maybeSingle();
       const payload = { ...body.product, restaurant_id: id };
+      // Unmarked is the default: a new product only names the column (migration 032) to be marked.
+      if (!existing && !payload.table_only) delete payload.table_only;
       const result = existing
         ? await supabase
             .from("products")

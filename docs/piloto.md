@@ -205,3 +205,10 @@ Usa a mesma conta conectada, as mesmas chaves e o mesmo aviso do Pix automático
 **Compra contestada:** o cliente pode contestar a compra no banco dele, e o valor pode sair da conta do restaurante. O aviso e a defesa ficam no app do Mercado Pago; o quadro do Fome Play não mostra. Vale guardar o comprovante da entrega.
 
 **Se algo der errado:** desligar a opção em Configurações tira o cartão do cardápio na hora, e os pedidos já abertos seguem o caminho deles. Desconectar a conta também desliga o cartão.
+
+## Publicação dos produtos só para a mesa
+
+O dono marca um produto como **Só para pedidos na mesa** (Cardápio, Produtos, Editar produto). Ele aparece para quem abre o cardápio pelo QR code da mesa, para quem escolhe a mesa em "Na mesa?" (no alto da lista ou ao lado do nome da casa, no vídeo) ou no fechamento do pedido, e em restaurante sem retirada nem entrega. O cardápio lembra a mesa por 3 horas na mesma aba, para a segunda rodada. Quem pede retirada ou entrega não vê, e o banco recusa (`TABLE_ONLY`). Os pedidos do iFood não passam por aqui: o cardápio de lá é outro.
+
+1. **Aplicar `supabase/migrations/032_so_para_mesas.sql` no Supabase de produção** (SQL Editor, depois da 031; pode ser rodada de novo). O código pode ir ao ar antes: sem ela, a opção não aparece para quem já tem produtos, e o cardápio continua mostrando tudo. Se a 031 for rodada outra vez, rodar a 032 de novo em seguida.
+2. Conferir: `select count(*) from information_schema.columns where table_name='products' and column_name='table_only'` deve dar `1`. Marcar um produto e abrir o cardápio pelo QR code de uma mesa (ele aparece) e, em outra aba, pelo link comum (ele some). Na mesma aba não serve: o cardápio ainda lembra a mesa.

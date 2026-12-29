@@ -788,6 +788,8 @@ function Products({
     state: string;
   } | null>(null);
   const [query, setQuery] = useState("");
+  // The column came with migration 032: without it the choice would not be saved.
+  const canMarkTableOnly = data.products.every((p) => p.table_only !== undefined);
   function create() {
     setFile(null);
     setUploaded(null);
@@ -848,6 +850,7 @@ function Products({
                 <p>
                   {product.published ? "Publicado" : "Rascunho"} ·{" "}
                   {product.available ? "Disponível" : "Indisponível"}
+                  {product.table_only && " · Só na mesa"}
                 </p>
                 <Button
                   variant="outline"
@@ -938,6 +941,7 @@ function Products({
                     photo_url: photo,
                     published: edit.published,
                     available: edit.available,
+                    table_only: canMarkTableOnly ? edit.table_only === true : undefined,
                     position: edit.position,
                   },
                 });
@@ -1092,6 +1096,23 @@ function Products({
               />{" "}
               Disponível para pedidos
             </label>
+            {canMarkTableOnly && (
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={edit.table_only === true}
+                  onChange={(e) =>
+                    setEdit({ ...edit, table_only: e.target.checked })
+                  }
+                />{" "}
+                <span>
+                  Só para pedidos na mesa{" "}
+                  <small>
+                    Aparece para quem abre o cardápio pelo QR code da mesa. Quem pede retirada ou entrega não vê.
+                  </small>
+                </span>
+              </label>
+            )}
             {error && (
               <p role="alert" className="form-error">
                 {error}

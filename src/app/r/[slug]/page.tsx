@@ -7,6 +7,7 @@ import { OwnThemeFlag } from "@/components/own-theme-flag";
 import { DemoProvider } from "@/components/demo-provider";
 import { ConnectedMenuProvider } from "@/components/connected-menu-provider";
 import { DEMO_METADATA, restaurantMetadata } from "@/lib/restaurant-metadata";
+import { tableNumber } from "@/lib/table-only";
 export const dynamic = "force-dynamic";
 export async function generateMetadata({
   params,
@@ -26,14 +27,17 @@ export async function generateMetadata({
 }
 export default async function Page({
   params,
+  searchParams,
 }: {
   params: Promise<{ slug: string }>;
+  searchParams: Promise<{ mesa?: string | string[] }>;
 }) {
   const { slug } = await params;
+  const linkTable = tableNumber((await searchParams).mesa);
   if (slug === "demo")
     return (
       <DemoProvider>
-        <MenuApp />
+        <MenuApp linkTable={linkTable} />
       </DemoProvider>
     );
   if (!isCatalogSlug(slug)) notFound();
@@ -43,7 +47,7 @@ export default async function Page({
     <>
       <OwnThemeFlag theme={catalog.restaurant.menu_theme} />
       <ConnectedMenuProvider catalog={catalog}>
-        <MenuApp />
+        <MenuApp linkTable={linkTable} />
       </ConnectedMenuProvider>
     </>
   );

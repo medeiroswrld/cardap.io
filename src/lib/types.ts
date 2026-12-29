@@ -29,6 +29,8 @@ export type Product = {
   };
   published: boolean;
   available: boolean;
+  /** Only in orders for a table. */
+  tableOnly?: boolean;
   featured?: boolean;
   tag?: string;
 };

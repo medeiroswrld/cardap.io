@@ -51,6 +51,7 @@ export function ImmersiveMenu({
   name: string;
   demo: boolean;
   count: number;
+  /** 0 when it is not known: the customer came without the QR code of a table. */
   table: number;
   accepting: boolean;
   closedMessage: string;
@@ -211,7 +212,8 @@ export function ImmersiveMenu({
                         <Flame size={16} />
                       </span>
                       {name}
-                      <span className="immersive-dot">·</span>Mesa {table}
+                      <span className="immersive-dot">·</span>
+                      {table > 0 ? `Mesa ${table}` : "Na mesa?"}
                     </button>
                     <button
                       className="immersive-product"

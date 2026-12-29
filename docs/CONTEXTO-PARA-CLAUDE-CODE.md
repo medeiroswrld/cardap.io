@@ -132,6 +132,8 @@ Se o cliente abrir o QR do restaurante B, passa a navegar em B; não deve levar 
 
 NFC simplesmente abre o mesmo endereço. Gravar a tag exige equipamento/etapa física externa ao aplicativo.
 
+**Produto só para a mesa** (`products.table_only`, migração 032): some do cardápio de quem não veio pelo QR de uma mesa, porque essa pessoa pede retirada ou entrega, e `place_guest_order` o recusa nesses pedidos (`TABLE_ONLY`). Quem está na mesa sem o QR escolhe o número em "Na mesa?" ou no fechamento do pedido; a escolha vale por 3 horas na mesma aba (`sessionStorage`). Regra em `src/lib/table-only.ts`, testes em `scripts/test-table-only.mjs`.
+
 ## 8. Curtidas, comentários e Google Meu Negócio
 
 A decisão final do usuário é permitir curtir e comentar **antes da compra**. Houve uma versão anterior que exigia pedido entregue: não reintroduzir essa restrição.

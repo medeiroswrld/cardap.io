@@ -4,15 +4,16 @@ import { useDemo } from "./demo-provider";
 import { Button } from "./ui/button";
 import { money } from "@/lib/utils";
 import { applyCombo, bagSuggestions, comboOffers, suggestionItem } from "@/lib/bag-upsell";
+import { menuProducts } from "@/lib/table-only";
 import type { Product } from "@/lib/types";
 
-export function useBagOffers() {
+export function useBagOffers(atTable: boolean) {
   const { state, update, add, notify } = useDemo();
   // Upsell (combo offers and bag suggestions) is a Profissional feature.
   const upsell = state.settings.plan !== "essencial";
   const combos = upsell ? comboOffers(state.bag, state.products) : [];
   const suggestions = upsell
-    ? bagSuggestions(state.bag, state.products, state.categories, state.settings.bagSuggestions)
+    ? bagSuggestions(state.bag, menuProducts(state.products, atTable), state.categories, state.settings.bagSuggestions)
     : [];
   const acceptCombo = (index: number, optionId: string) => {
     try {

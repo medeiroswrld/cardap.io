@@ -1,4 +1,6 @@
 "use client";
+import type { ReactNode } from "react";
+import { Button } from "./ui/button";
 import { money } from "@/lib/utils";
 import { missingForMinimum, orderTotals } from "@/lib/online-order";
 import { paymentLabel } from "@/lib/order-flow";
@@ -14,12 +16,15 @@ export function FulfillmentFields({
   draft,
   onChange,
   table,
+  notice,
 }: {
   options: OnlineOptions;
   draft: FulfillmentDraft;
   onChange: (draft: FulfillmentDraft) => void;
   // When given, "Mesa" is offered next to pickup/delivery (order at the table, pay there).
   table?: { chosen: boolean; onChoose: (chosen: boolean) => void };
+  // What the customer has to know about the choice, right under it.
+  notice?: ReactNode;
 }) {
   const atTable = !!table?.chosen;
   const set = (patch: Partial<FulfillmentDraft>) => onChange({ ...draft, ...patch });
@@ -73,6 +78,7 @@ export function FulfillmentFields({
           )}
         </div>
       </fieldset>
+      {notice}
       {atTable ? null : (
         <>
       {unavailable && (
@@ -248,6 +254,30 @@ export function DiscountRow({ discount }: { discount?: { code: string; cents: nu
     <div className="discount-row">
       <span>Desconto ({discount.code})</span>
       <strong>−{money(discount.cents)}</strong>
+    </div>
+  );
+}
+
+/** The bag has something the restaurant only serves at the table, and this is for pickup or delivery. */
+export function TableOnlyNotice({
+  names,
+  onRemove,
+}: {
+  names: string[];
+  /** Absent when nothing else would be left in the bag. */
+  onRemove?: () => void;
+}) {
+  if (!names.length) return null;
+  return (
+    <div className="notice small" role="alert">
+      <span>
+        {`Só para quem está na mesa: ${names.join(", ")}. ${onRemove ? "Para retirada ou entrega, tire da sacola." : "Para pedir, escolha Mesa."}`}
+      </span>
+      {onRemove && (
+        <Button type="button" variant="outline" onClick={onRemove}>
+          Tirar da sacola
+        </Button>
+      )}
     </div>
   );
 }

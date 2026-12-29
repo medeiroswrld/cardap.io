@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createTestDatabase } from "./lib/test-db.mjs";
+import { applyMigration, createTestDatabase } from "./lib/test-db.mjs";
 
 const db = await createTestDatabase();
 let count = 0;
@@ -356,6 +356,34 @@ await ok("removing the Pix key turns Pix back into pay-on-delivery", async () =>
   assert.equal((await db.query("select restaurant_pix_enabled($1) as on", [a])).rows[0].on, false);
   const r = await place(await guest(), { ...base, fulfillment: "retirada", payment_method: "pix", items: items(1) });
   assert.equal(r.status, "recebido");
+});
+
+await ok("an item only for tables goes to a table, never to pickup or delivery", async () => {
+  const juice = "40000000-0000-4000-8000-0000000000a2";
+  await login(ownerA);
+  await db.query(
+    "insert into products(id,restaurant_id,category_id,name,price_cents,published,table_only) values($1,$2,$3,'Suco de laranja',1200,true,true)",
+    [juice, a, ca],
+  );
+  const both = [...items(2), { product_id: juice, quantity: 1, expected_price: 1200, note: "" }];
+  assert.equal((await place(await guest(), { ...base, table_id: table, items: both })).total_cents, 6200);
+  const token = await guest();
+  await rejects(() => place(token, { ...base, fulfillment: "retirada", payment_method: "dinheiro", items: both }), "TABLE_ONLY");
+  await rejects(() => place(token, delivery({ items: both })), "TABLE_ONLY");
+  assert.equal((await place(token, delivery())).total_cents, 5700, "the rest of the bag still goes");
+  // The public menu reads the mark to hide the item, and the products from before are not marked.
+  await anon();
+  assert.deepEqual((await db.query("select name,table_only from products where restaurant_id=$1 order by name", [a])).rows, [
+    { name: "Burger", table_only: false },
+    { name: "Suco de laranja", table_only: true },
+  ]);
+  // The script can be run again, and keeps what the owner chose.
+  await root();
+  await applyMigration(db, "032_so_para_mesas.sql");
+  await rejects(() => place(token, delivery({ items: both })), "TABLE_ONLY");
+  await login(ownerA);
+  await db.query("update products set table_only=false where id=$1", [juice]);
+  assert.equal((await place(token, delivery({ items: both }))).total_cents, 6900);
 });
 
 await db.close();

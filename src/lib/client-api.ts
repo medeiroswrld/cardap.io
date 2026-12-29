@@ -22,6 +22,8 @@ export const apiErrorMessages: Record<string, string> = {
     "Um ingrediente ou adicional mudou. Remova o item da sacola e escolha novamente.",
   UNAVAILABLE:
     "Um produto não está mais disponível. Revise sua sacola.",
+  TABLE_ONLY:
+    "Tem item na sacola que é só para pedidos na mesa. Escolha Mesa ou tire o item da sacola.",
   CLOSED: "O restaurante não está recebendo pedidos agora.",
   PICKUP_DISABLED: "Este restaurante não está aceitando pedidos para retirada agora.",
   DELIVERY_DISABLED: "Este restaurante não está fazendo entregas agora.",
